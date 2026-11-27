@@ -462,6 +462,9 @@ pub struct ParseOptions {
     /// chooses its own static-library file names, which the parser cannot
     /// know, so `-l static` bypasses.
     pub custom_target_search: bool,
+    /// The invocation's `--target` names the compiler's host triple. Such a
+    /// link uses the host's linker and sysroot, so it is a host link.
+    pub target_is_host: bool,
 }
 
 impl ParseOptions {
@@ -477,6 +480,12 @@ impl ParseOptions {
     /// to a custom specification.
     pub fn with_custom_target_search(mut self, enabled: bool) -> Self {
         self.custom_target_search = enabled;
+        self
+    }
+
+    /// Options that also say whether `--target` names the host triple.
+    pub fn with_target_is_host(mut self, target_is_host: bool) -> Self {
+        self.target_is_host = target_is_host;
         self
     }
 }
@@ -2391,12 +2400,13 @@ impl Parser<'_> {
 
     /// Whether this invocation links an artifact for the host.
     ///
-    /// An explicit `--target` bypasses even when it spells the host triple:
-    /// rustc without one links for the host by construction, which is the
-    /// cheapest description of "the linker this adapter can identify", and
-    /// cargo omits it for host builds anyway.
+    /// rustc without `--target` links for the host by construction. A
+    /// `--target` that names the host triple, as `-Zbuild-std` requires, links
+    /// with the same default linker and sysroot. A custom specification of
+    /// that name may choose another linker, so it does not count.
     fn links_a_native_artifact(&self) -> bool {
-        self.target.is_none()
+        (self.target.is_none()
+            || (self.options.target_is_host && !self.options.custom_target_search))
             // A compilation that emits no linked artifact did not link, so it
             // needs no linker to describe it. `cargo check --tests` asks for
             // metadata alone, and reading that as a link would send it looking

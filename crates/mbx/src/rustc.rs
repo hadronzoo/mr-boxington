@@ -215,7 +215,10 @@ pub(crate) fn compile(
             .is_some_and(|name| session::is_cargo_build_script(&name));
     let options =
         ParseOptions::caching_native_links(cache_native_links || execution_only_build_script)
-            .with_custom_target_search(custom_target_may_resolve(rustc, scanned));
+            .with_custom_target_search(custom_target_may_resolve(rustc, scanned))
+            .with_target_is_host(flag_value(scanned, "--target").is_some_and(|target| {
+                compiler_identity(rustc).is_ok_and(|identity| identity.host == target)
+            }));
     // Appended before anything parses: the debug-map rule inside the parser is
     // exactly what this flag satisfies, so an invocation that would bypass
     // without it has to carry it going in.
@@ -3366,10 +3369,9 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
         if argument.contains("-oso_prefix,") {
             return Cow::Borrowed(arguments);
         }
-        // Only a host link is ld64's to read. An explicit `--target` never
-        // classifies as one -- wasm links in particular stay cacheable -- and
-        // handing those invocations this flag would turn it into the
-        // unmodeled link argument that bypasses them.
+        // Only a host link is ld64's to read. An invocation with an explicit
+        // `--target` gets no flag: for a wasm link it would be the unmodeled
+        // link argument that bypasses it.
         if argument == "--target" || argument.starts_with("--target=") {
             return Cow::Borrowed(arguments);
         }

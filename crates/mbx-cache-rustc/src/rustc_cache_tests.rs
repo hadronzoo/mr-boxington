@@ -2569,22 +2569,35 @@ fn a_debug_native_program_caches_its_pdb() {
     );
 }
 
-/// rustc without `--target` links for the host by construction, which is the
-/// only linker this adapter can identify. Naming the host triple explicitly is
-/// not the same statement, so it is not assumed to be one.
+/// A `--target` that names the compiler's host triple, as `-Zbuild-std`
+/// requires, links like a host build. Any other triple, or a host triple
+/// that may resolve to a custom specification, still bypasses.
 #[test]
-fn an_explicit_target_is_never_a_native_link() {
-    let arguments = args(&[
-        "--test",
-        "--emit=dep-info,link",
-        "--target=x86_64-unknown-linux-gnu",
-        "src/lib.rs",
-    ]);
+fn an_explicit_target_links_natively_only_for_the_host() {
+    let arguments = |target: &str| {
+        args(&[
+            "--test",
+            "--emit=dep-info,link",
+            &format!("--target={target}"),
+            "src/lib.rs",
+        ])
+    };
+    let host = || native_links().with_target_is_host(true);
 
-    assert_eq!(
-        RustcInvocation::parse_with(&arguments, native_links()),
-        Err(BypassReason::UnsupportedCrateType("test".into()))
-    );
+    assert!(RustcInvocation::parse_with(&arguments("x86_64-unknown-linux-gnu"), host()).is_ok());
+    for (target, options) in [
+        ("x86_64-unknown-linux-gnu", native_links()),
+        (
+            "x86_64-unknown-linux-gnu",
+            host().with_custom_target_search(true),
+        ),
+    ] {
+        assert_eq!(
+            RustcInvocation::parse_with(&arguments(target), options),
+            Err(BypassReason::UnsupportedCrateType("test".into())),
+            "{target}"
+        );
+    }
 }
 
 /// Everything here would either embed a path this checkout owns, depend on a
