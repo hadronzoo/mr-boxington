@@ -68,6 +68,7 @@ use stats::{
 
 pub const RUSTC_SHIM_STEM: &str = "mbx-rustc";
 pub const RUSTDOC_SHIM_STEM: &str = "mbx-rustdoc";
+pub const MIRI_SHIM_STEM: &str = "mbx-miri";
 /// File stem of the C shim, which build scripts inherit as an absolute path.
 ///
 /// It deliberately does not end in `-cc` or `-gcc`. Those suffixes name a
@@ -127,6 +128,7 @@ const PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV: &str = "MBX_PREVIOUS_RUSTC_WORKSPACE
 /// The bypass kind of a workspace crate a wrapper compiles instead of rustc.
 const WORKSPACE_WRAPPER_BYPASS: &str = "workspace-wrapper";
 const REAL_RUSTDOC_ENV: &str = "MBX_REAL_RUSTDOC";
+const REAL_MIRI_ENV: &str = "MBX_REAL_MIRI";
 pub(crate) const BYPASS_LOG_ENV: &str = "MBX_BYPASS_LOG";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(unix)]
@@ -223,6 +225,7 @@ pub struct CacheSession {
     rustc_shim: PathBuf,
     /// Held for the session's lifetime so collection keeps `rustc_shim`.
     _rustc_shim_lease: shims::ShimLease,
+    miri_shim: PathBuf,
     rustdoc_shim: PathBuf,
     cc_shims: Option<CcShims>,
     cmake_shims_dir: PathBuf,
@@ -324,7 +327,11 @@ impl CacheSession {
         min_free: Option<MinFree>,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
-        let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
+        let (shim, miri_shim, rustdoc_shim) = (
+            session_shims.rustc,
+            session_shims.miri,
+            session_shims.rustdoc,
+        );
         let rustc_shim_lease = session_shims.lease;
         let cc_shims = if config.cc {
             // Build systems such as CMake persist HOST_CC as an absolute
@@ -384,6 +391,7 @@ impl CacheSession {
             socket,
             rustc_shim: shim,
             _rustc_shim_lease: rustc_shim_lease,
+            miri_shim,
             rustdoc_shim,
             cc_shims,
             cmake_shims_dir: session_shims.native,
@@ -620,6 +628,15 @@ impl CacheSession {
                 PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV.into(),
                 previous.clone(),
             );
+        }
+        // cargo-miri ignores RUSTC_WRAPPER and runs the Miri driver named by
+        // `MIRI` for every compilation, so that driver is the shim. A driver
+        // the caller chose stays the one the shim runs.
+        let miri_shim = self.miri_shim.to_string_lossy().into_owned();
+        if let Some(previous) = environment.insert("MIRI".into(), miri_shim.clone())
+            && previous != miri_shim
+        {
+            environment.insert(REAL_MIRI_ENV.into(), previous);
         }
         let rustdoc = configured_rustdoc(environment);
         environment.insert(REAL_RUSTDOC_ENV.into(), rustdoc);
@@ -1817,6 +1834,37 @@ fn run_transparent_cc(compiler: OsString, arguments: Vec<OsString>) -> ExitCode 
     }
 }
 
+/// Whether this process was invoked as the Miri driver shim.
+pub fn is_miri_shim() -> bool {
+    std::env::args_os()
+        .next()
+        .as_deref()
+        .map(Path::new)
+        .and_then(Path::file_stem)
+        .is_some_and(|stem| stem == OsStr::new(MIRI_SHIM_STEM))
+}
+
+/// Ultra-early argv0 path used by cargo-miri's `MIRI` integration.
+///
+/// cargo-miri runs the driver with the arguments of a rustc call and sets
+/// `MIRI_BE_RUSTC`, so the shim treats the real driver as the compiler.
+/// Without a driver the caller chose, it is the `miri` beside the `cargo`
+/// that runs the build, which is where cargo-miri itself looks for it.
+pub fn run_miri_shim() -> ExitCode {
+    reserve_stderr_for_compiler();
+    let miri = std::env::var_os(REAL_MIRI_ENV).unwrap_or_else(|| {
+        std::env::var_os("CARGO")
+            .map(PathBuf::from)
+            .and_then(|cargo| {
+                let name = Path::new("miri").with_extension(std::env::consts::EXE_EXTENSION);
+                Some(cargo.parent()?.join(name).into_os_string())
+            })
+            .unwrap_or_else(|| "miri".into())
+    });
+    let arguments = std::env::args_os().skip(1).collect();
+    run_compiler_shim(miri, arguments)
+}
+
 /// Ultra-early argv0 path used by cargo's `RUSTC_WRAPPER` integration.
 ///
 /// Cargo invokes this thousands of times per build, so it runs before any
@@ -1832,7 +1880,12 @@ pub fn run_rustc_shim() -> ExitCode {
         report_shim_error("the rustc shim expected the rustc executable as its first argument");
         return ExitCode::from(1);
     };
-    let mut arguments = arguments.collect::<Vec<_>>();
+    run_compiler_shim(rustc, arguments.collect())
+}
+
+/// Compile through the cache with `rustc` as the compiler, or run it
+/// transparently when the call is not cacheable.
+fn run_compiler_shim(rustc: OsString, mut arguments: Vec<OsString>) -> ExitCode {
     // `cargo fix` runs the primary units through its own proxy, which starts
     // the compiler with only the workspace wrapper. `mbx` names this shim as
     // that wrapper too, so it can arrive as `shim shim rustc` for a workspace

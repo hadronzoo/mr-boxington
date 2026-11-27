@@ -141,6 +141,24 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "tls-model",
 ];
 
+/// The sanitizer names rustc accepts in `-Zsanitizer`.
+const SANITIZERS: &[&str] = &[
+    "address",
+    "cfi",
+    "dataflow",
+    "hwaddress",
+    "kcfi",
+    "kernel-address",
+    "kernel-hwaddress",
+    "leak",
+    "memory",
+    "memtag",
+    "realtime",
+    "safestack",
+    "shadow-call-stack",
+    "thread",
+];
+
 const NATIVE_DIRECTORY_PREDICTION_PREFIX: &str = "@native-directory:";
 const MAX_PREDICTED_INPUTS: usize = 16 * 1024;
 // A compact payload is capped on the wire by the protocol. Bound its expanded
@@ -1419,6 +1437,7 @@ impl<'a> Parser<'a> {
         let source = self.source.clone().ok_or(BypassReason::MissingInput)?;
         let link_output = self.classify()?;
         self.require_native_libraries(link_output)?;
+        self.require_sysroot_libraries()?;
         let crate_name = self.crate_name.clone().map_or_else(
             || {
                 source
@@ -1718,6 +1737,52 @@ impl<'a> Parser<'a> {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));
                 return Ok(());
             }
+            // Instruments the generated code and selects the runtime a link
+            // takes from the compiler's own sysroot, which its identity pins.
+            // Keep the exact list in the key; reject names rustc may not know.
+            if let Some(list) = option.strip_prefix("sanitizer=") {
+                if !list.is_empty() && list.split(',').all(|name| SANITIZERS.contains(&name)) {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
+                return Err(if list.is_empty() {
+                    BypassReason::MissingValue("-Zsanitizer".into())
+                } else {
+                    BypassReason::UnknownFlag(format!("-Z{option}"))
+                });
+            }
+            if option == "sanitizer" {
+                return Err(BypassReason::MissingValue("-Zsanitizer".into()));
+            }
+            // Adds an inner attribute to the crate as if its source declared
+            // it, so the text is part of the source the key describes. A file
+            // the attribute reads reaches dep-info like any other input.
+            if let Some(attribute) = option.strip_prefix("crate-attr=") {
+                if attribute.is_empty() {
+                    return Err(BypassReason::MissingValue("-Zcrate-attr".into()));
+                }
+                self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                return Ok(());
+            }
+            if option == "crate-attr" {
+                return Err(BypassReason::MissingValue("-Zcrate-attr".into()));
+            }
+            // The size above which the `large_assignments` lint reports a
+            // move. It changes the diagnostics, so it stays in the key.
+            if let Some(limit) = option.strip_prefix("move-size-limit=") {
+                if !limit.is_empty() && limit.bytes().all(|byte| byte.is_ascii_digit()) {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
+                return Err(if limit.is_empty() {
+                    BypassReason::MissingValue("-Zmove-size-limit".into())
+                } else {
+                    BypassReason::UnknownFlag(format!("-Z{option}"))
+                });
+            }
+            if option == "move-size-limit" {
+                return Err(BypassReason::MissingValue("-Zmove-size-limit".into()));
+            }
             // rustc loads a value containing a `.` as a library path, which the key doesn't hash.
             if let Some(backend) = option.strip_prefix("codegen-backend=")
                 && !backend.is_empty()
@@ -1953,6 +2018,40 @@ impl<'a> Parser<'a> {
                 .map_err(|()| BypassReason::CustomTargetNativeLibrary(library.clone()))?
                 .ok_or_else(|| BypassReason::MissingNativeLibrary(library.clone()))?;
             self.required_inputs.push(archive);
+        }
+        Ok(())
+    }
+
+    /// An explicit `--sysroot` supplies the standard library crates, which
+    /// rustc loads from it without naming them in dep-info. Every file in the
+    /// target's library directory is an input, keyed by its content like an
+    /// `--extern` artifact, so a rebuilt sysroot at the same path changes the
+    /// key. Without a plain target name, every target directory counts.
+    fn require_sysroot_libraries(&mut self) -> Result<(), BypassReason> {
+        let Some(sysroot) = self.parsed.iter().find_map(|argument| match argument {
+            Argument::Path { flag, path } if flag == "--sysroot" => Some(path.clone()),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let rustlib = sysroot.join("lib").join("rustlib");
+        let unreadable =
+            |path: &Path| BypassReason::MissingRequiredInput(path.display().to_string());
+        let targets = match self.target.as_deref() {
+            Some(target) if !target.ends_with(".json") && !target.contains(['/', '\\']) => {
+                vec![rustlib.join(target)]
+            }
+            _ => sorted_entries(&rustlib)
+                .map_err(|()| unreadable(&rustlib))?
+                .into_iter()
+                .filter(|path| path.is_dir())
+                .collect(),
+        };
+        for target in targets {
+            let directory = target.join("lib");
+            let files = sorted_entries(&directory).map_err(|()| unreadable(&directory))?;
+            self.required_inputs
+                .extend(files.into_iter().filter(|path| path.is_file()));
         }
         Ok(())
     }
@@ -2385,6 +2484,20 @@ impl Parser<'_> {
         }
         Ok(())
     }
+}
+
+/// The entries of `directory`, sorted, or `Err` when it cannot be listed. An
+/// absent directory has no entries, as rustc finds none in it.
+fn sorted_entries(directory: &Path) -> Result<Vec<PathBuf>, ()> {
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(|_| ())?,
+    };
+    let mut entries = entries
+        .map(|entry| entry.map(|entry| entry.path()).map_err(|_| ()))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort();
+    Ok(entries)
 }
 
 fn safe_install_name(name: &str) -> bool {

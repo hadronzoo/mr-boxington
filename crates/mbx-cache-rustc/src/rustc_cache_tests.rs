@@ -843,6 +843,128 @@ fn mir_encoding_flags_are_keyed() {
     }
 }
 
+#[test]
+fn codegen_and_lint_z_flags_are_keyed() {
+    let source = [("/work/project/src.rs", "source")];
+    let digest = |extra: &[&str]| {
+        let mut argv = vec!["--crate-type=lib", "--emit=metadata"];
+        argv.extend_from_slice(extra);
+        argv.push("src.rs");
+        RustcInvocation::parse(&args(&argv))
+            .unwrap_or_else(|error| panic!("{extra:?}: {error}"))
+            .action(context(&source))
+            .unwrap()
+            .digest
+    };
+    let base = digest(&[]);
+    let address = digest(&["-Zsanitizer=address"]);
+    let thread = digest(&["-Zsanitizer=thread"]);
+    assert_ne!(base, address, "a sanitizer must change the key");
+    assert_ne!(address, thread, "sanitizers must have different keys");
+    assert_eq!(address, digest(&["-Z", "sanitizer=address"]));
+    assert_ne!(address, digest(&["-Zsanitizer=address,leak"]));
+
+    let attribute = digest(&["-Zcrate-attr=feature(large_assignments)"]);
+    assert_ne!(base, attribute, "a crate attribute must change the key");
+    assert_ne!(attribute, digest(&["-Zcrate-attr=no_std"]));
+
+    let limit = digest(&["-Zmove-size-limit=256"]);
+    assert_ne!(base, limit, "a move size limit must change the key");
+    assert_ne!(limit, digest(&["-Zmove-size-limit=512"]));
+
+    for flag in [
+        "-Zsanitizer",
+        "-Zsanitizer=",
+        "-Zsanitizer=address,unknown",
+        "-Zcrate-attr",
+        "-Zcrate-attr=",
+        "-Zmove-size-limit",
+        "-Zmove-size-limit=",
+        "-Zmove-size-limit=large",
+    ] {
+        assert!(
+            RustcInvocation::parse(&args(&[
+                "--crate-type=lib",
+                "--emit=metadata",
+                flag,
+                "src.rs",
+            ]))
+            .is_err(),
+            "{flag} must bypass"
+        );
+    }
+}
+
+/// The crates of an explicit sysroot, such as the one cargo-miri builds, are
+/// keyed by content: a rebuilt sysroot at the same path changes the key.
+#[test]
+fn an_explicit_sysroot_changes_the_action_key_with_its_contents() {
+    let directory = tempfile::tempdir().unwrap();
+    let working_dir = directory.path().join("project");
+    let sysroot = directory.path().join("miri");
+    let library = sysroot.join("lib/rustlib/aarch64-unknown-linux-gnu/lib");
+    std::fs::create_dir_all(&working_dir).unwrap();
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(working_dir.join("src.rs"), "pub fn value() {}\n").unwrap();
+    std::fs::write(library.join("libstd-1.rlib"), "first").unwrap();
+    let sysroot_flag = format!("--sysroot={}", sysroot.display());
+    let parse = || {
+        RustcInvocation::parse(&args(&[
+            "--crate-name=widget",
+            "--crate-type=lib",
+            "--emit=dep-info,metadata",
+            "--target=aarch64-unknown-linux-gnu",
+            &sysroot_flag,
+            "src.rs",
+        ]))
+        .unwrap()
+    };
+    let mappings = vec![
+        PathMapping::new(&working_dir, "workspace"),
+        PathMapping::new(&sysroot, "miri_sysroot"),
+    ];
+    let digest = |invocation: &RustcInvocation| {
+        let mut context = ActionContext {
+            working_dir: working_dir.clone(),
+            path_mappings: mappings.clone(),
+            inputs: Vec::new(),
+            ..context(&[])
+        };
+        let dep_info = RustcDepInfo::parse("widget.d: src.rs\n").unwrap();
+        invocation
+            .discover_inputs_with_mappings(
+                &dep_info,
+                &working_dir,
+                &mappings,
+                &mbx_cache_core::NoFileDigestCache,
+            )
+            .unwrap()
+            .apply_to(&mut context)
+            .unwrap();
+        invocation.action(context).unwrap()
+    };
+    let first = digest(&parse());
+    let json = String::from_utf8(first.bytes.clone()).unwrap();
+    assert!(
+        json.contains(
+            r#""${miri_sysroot}/lib/rustlib/aarch64-unknown-linux-gnu/lib/libstd-1.rlib""#
+        ),
+        "{json}"
+    );
+
+    std::fs::write(library.join("libstd-1.rlib"), "second").unwrap();
+    assert_ne!(digest(&parse()).digest, first.digest);
+
+    std::fs::write(library.join("libcore-1.rlib"), "added").unwrap();
+    let added = digest(&parse());
+    assert_ne!(added.digest, first.digest);
+    assert!(
+        String::from_utf8(added.bytes)
+            .unwrap()
+            .contains("libcore-1.rlib")
+    );
+}
+
 /// The archive is keyed by content like an `--extern` artifact, along both
 /// discovery paths: a rebuilt archive with the same name can never be
 /// restored against, and a prediction replays exactly the key dep-info

@@ -3287,7 +3287,11 @@ fn base_action_context(
 /// accepted, and how diagnostics describe them. Cargo sets it for every
 /// standard library unit under `-Zbuild-std`, alongside
 /// `-Zforce-unstable-if-unmarked`.
-const COMPILER_ENVIRONMENT: [&str; 1] = ["RUSTC_BOOTSTRAP"];
+///
+/// `MIRI_BE_RUSTC` makes the Miri driver compile like rustc. Its value
+/// `target` adds Miri's own default flags and writes metadata for the
+/// interpreter in place of code, which `host` does not.
+const COMPILER_ENVIRONMENT: [&str; 2] = ["MIRI_BE_RUSTC", "RUSTC_BOOTSTRAP"];
 
 /// The [`COMPILER_ENVIRONMENT`] values this compilation runs with.
 ///
@@ -4103,7 +4107,10 @@ fn compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
 
 fn query_compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
     let executable = resolve_executable(rustc)?;
-    let clippy = Path::new(rustc).file_stem() == Some(OsStr::new("clippy-driver"));
+    let driver = Path::new(rustc)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .filter(|stem| matches!(*stem, "clippy-driver" | "miri"));
     let environment = ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
         .into_iter()
         .map(|name| (name.into(), std::env::var(name).ok()))
@@ -4140,9 +4147,12 @@ fn query_compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
         }
         let mut stdout = output.stdout;
         let host = identity_field(&String::from_utf8_lossy(&stdout), "host")?.to_string();
-        if clippy {
+        if let Some(driver) = driver {
+            // A driver prints the rustc version it links against for `-vV`,
+            // so its own version tells it apart from rustc. Miri prints its
+            // own only when it does not act as rustc.
             let mut command = Command::new(&executable);
-            command.arg("--version");
+            command.arg("--version").env_remove("MIRI_BE_RUSTC");
             for (name, value) in &environment {
                 if let Some(value) = value {
                     command.env(name, value);
@@ -4151,10 +4161,10 @@ fn query_compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
                 }
             }
             let output = crate::phase_timing::measure("compiler", || command.output())
-                .wrap_err("failed to query the clippy-driver identity")?;
+                .wrap_err_with(|| format!("failed to query the {driver} identity"))?;
             if !output.status.success() {
                 bail!(
-                    "clippy-driver identity command failed: {}",
+                    "{driver} identity command failed: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }

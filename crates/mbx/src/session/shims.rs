@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use super::SHIM_STAGING_NONCE;
 use super::{
-    PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM, RUSTDOC_SHIM_STEM, is_same_binary,
-    legacy_cc_shim_name,
+    MIRI_SHIM_STEM, PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM, RUSTDOC_SHIM_STEM,
+    is_same_binary, legacy_cc_shim_name,
 };
 use eyre::{Context, Result};
 use log::debug;
@@ -467,6 +467,8 @@ fn canonical(path: &Path) -> PathBuf {
 pub(super) struct SessionShims {
     /// The persistent `RUSTC_WRAPPER`, private to the running binary.
     pub(super) rustc: PathBuf,
+    /// The persistent `MIRI`, the driver cargo-miri runs for each compilation.
+    pub(super) miri: PathBuf,
     /// The session-local `RUSTDOC`.
     pub(super) rustdoc: PathBuf,
     /// Directory for the C, C++ and CMake shims build scripts are pointed at.
@@ -517,6 +519,10 @@ pub(super) fn install_session_shims(
     );
     let rustc = binary_shims.join(shim_file_name(RUSTC_SHIM_STEM));
     link_path_shim(&executable, &rustc)?;
+    // cargo-miri names this driver as `RUSTC` for the builds it runs, so it
+    // stays at one path across sessions like the rustc shim.
+    let miri = binary_shims.join(shim_file_name(MIRI_SHIM_STEM));
+    link_path_shim(&executable, &miri)?;
     let rustdoc = install_shim_named(
         &executable,
         session_dir,
@@ -525,6 +531,7 @@ pub(super) fn install_session_shims(
     )?;
     Ok(SessionShims {
         rustc,
+        miri,
         rustdoc,
         native,
         lease,
