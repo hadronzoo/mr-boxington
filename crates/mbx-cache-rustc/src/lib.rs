@@ -2033,7 +2033,7 @@ impl<'a> Parser<'a> {
 
     /// An explicit `--sysroot` supplies the standard library crates, which
     /// rustc loads from it without naming them in dep-info. Every file in the
-    /// target's library directory is an input, keyed by its content like an
+    /// target's library directory but dep-info is an input, keyed by its content like an
     /// `--extern` artifact, so a rebuilt sysroot at the same path changes the
     /// key. Without a plain target name, every target directory counts.
     fn require_sysroot_libraries(&mut self) -> Result<(), BypassReason> {
@@ -2059,8 +2059,12 @@ impl<'a> Parser<'a> {
         for target in targets {
             let directory = target.join("lib");
             let files = sorted_entries(&directory).map_err(|()| unreadable(&directory))?;
+            // rustc never reads a dep-info file, and one written by a sysroot
+            // build names that build's own temporary directory.
             self.required_inputs
-                .extend(files.into_iter().filter(|path| path.is_file()));
+                .extend(files.into_iter().filter(|path| {
+                    path.is_file() && path.extension().is_none_or(|extension| extension != "d")
+                }));
         }
         Ok(())
     }

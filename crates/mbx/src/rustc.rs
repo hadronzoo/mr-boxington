@@ -185,6 +185,54 @@ struct Compilation<'a> {
     linker: Option<LinkerIdentity>,
 }
 
+/// The arguments of a Miri target build with only the crate types it builds.
+///
+/// In `MIRI_BE_RUSTC=target` mode the driver keeps only the `rlib` and `bin`
+/// crate types, so a `dylib` that Cargo asks for, such as the standard
+/// library's, is never written. Removing it before the compiler runs keys and
+/// produces exactly what the driver builds. `None` keeps the arguments: no
+/// Miri target build, a query, or no crate type that the driver keeps.
+fn miri_target_crate_types(
+    rustc: &OsStr,
+    be_rustc: Option<&OsStr>,
+    arguments: &[OsString],
+) -> Option<Vec<OsString>> {
+    if Path::new(rustc).file_stem() != Some(OsStr::new("miri"))
+        || be_rustc != Some(OsStr::new("target"))
+    {
+        return None;
+    }
+    let kept = |kind: &str| matches!(kind, "lib" | "rlib" | "bin");
+    let mut filtered = Vec::with_capacity(arguments.len());
+    let (mut removed, mut retained) = (false, false);
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let text = argument.to_str()?;
+        if text.starts_with("--print") {
+            return None;
+        }
+        let value = if text == "--crate-type" {
+            arguments.next()?.to_str()?
+        } else if let Some(value) = text.strip_prefix("--crate-type=") {
+            value
+        } else {
+            filtered.push(argument.clone());
+            continue;
+        };
+        let kinds = value
+            .split(',')
+            .filter(|kind| kept(kind))
+            .collect::<Vec<_>>();
+        removed |= kinds.len() != value.split(',').count();
+        if !kinds.is_empty() {
+            retained = true;
+            filtered.push("--crate-type".into());
+            filtered.push(kinds.join(",").into());
+        }
+    }
+    (removed && retained).then_some(filtered)
+}
+
 /// Restore a compilation or run rustc and publish a validated result. Cargo's
 /// build-script declarations supplement dep-info when identifying inputs;
 /// unsupported or unsafe input trees let the caller fall back to uncached rustc.
@@ -193,6 +241,12 @@ pub(crate) fn compile(
     arguments: &[OsString],
     wrapper_argument: Option<&OsStr>,
 ) -> Result<ExitCode> {
+    let miri_arguments = miri_target_crate_types(
+        rustc,
+        std::env::var_os("MIRI_BE_RUSTC").as_deref(),
+        arguments,
+    );
+    let arguments = miri_arguments.as_deref().unwrap_or(arguments);
     let cargo_arguments = arguments;
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;

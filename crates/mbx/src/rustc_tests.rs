@@ -2399,3 +2399,65 @@ fn deferred_forwarding_releases_only_artifact_notifications() {
         b"{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n"
     );
 }
+
+#[test]
+fn miri_target_builds_key_only_the_crate_types_the_driver_writes() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let std = arguments(&[
+        "--crate-name",
+        "std",
+        "--crate-type",
+        "dylib",
+        "--crate-type",
+        "rlib",
+        "lib.rs",
+    ]);
+    let target = Some(OsStr::new("target"));
+
+    assert_eq!(
+        miri_target_crate_types(OsStr::new("/toolchain/bin/miri"), target, &std),
+        Some(arguments(&[
+            "--crate-name",
+            "std",
+            "--crate-type",
+            "rlib",
+            "lib.rs"
+        ]))
+    );
+    assert_eq!(
+        miri_target_crate_types(
+            OsStr::new("miri"),
+            target,
+            &arguments(&["--crate-type=dylib,rlib", "lib.rs"])
+        ),
+        Some(arguments(&["--crate-type", "rlib", "lib.rs"]))
+    );
+
+    // Host builds, rustc itself, queries, nothing to remove, and nothing the
+    // driver keeps all leave the arguments as they are.
+    for (compiler, mode, arguments) in [
+        ("miri", Some(OsStr::new("host")), std.clone()),
+        ("rustc", target, std.clone()),
+        (
+            "miri",
+            target,
+            arguments(&["--crate-type", "dylib", "--print", "file-names", "-"]),
+        ),
+        (
+            "miri",
+            target,
+            arguments(&["--crate-type", "rlib", "lib.rs"]),
+        ),
+        (
+            "miri",
+            target,
+            arguments(&["--crate-type", "cdylib", "lib.rs"]),
+        ),
+    ] {
+        assert_eq!(
+            miri_target_crate_types(OsStr::new(compiler), mode, &arguments),
+            None,
+            "{compiler} {mode:?} {arguments:?}"
+        );
+    }
+}

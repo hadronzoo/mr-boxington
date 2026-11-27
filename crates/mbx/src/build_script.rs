@@ -978,7 +978,13 @@ impl CompilationInputs {
             ]
             .into_iter()
             .flatten()
-            .map(std::fs::canonicalize)
+            // A directory that does not exist yet holds no watched file. The
+            // sysroot build of `cargo miri setup` runs before the session's
+            // target directory is created.
+            .filter_map(|directory| match std::fs::canonicalize(directory) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                directory => Some(directory),
+            })
             .collect::<std::io::Result<_>>()?,
         };
         (inputs.input.digest, inputs.implicit_package) = inputs.digest(digests)?;

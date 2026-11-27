@@ -955,6 +955,15 @@ fn an_explicit_sysroot_changes_the_action_key_with_its_contents() {
     std::fs::write(library.join("libstd-1.rlib"), "second").unwrap();
     assert_ne!(digest(&parse()).digest, first.digest);
 
+    std::fs::write(library.join("std-1.d"), "/tmp/build-1/std.d: lib.rs").unwrap();
+    let with_dep_info = digest(&parse()).digest;
+    std::fs::write(library.join("std-1.d"), "/tmp/build-2/std.d: lib.rs").unwrap();
+    assert_eq!(
+        digest(&parse()).digest,
+        with_dep_info,
+        "dep-info files are no inputs"
+    );
+
     std::fs::write(library.join("libcore-1.rlib"), "added").unwrap();
     let added = digest(&parse());
     assert_ne!(added.digest, first.digest);
