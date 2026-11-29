@@ -86,6 +86,7 @@ impl LearnedPlan {
             if let Some((directory, budget)) = rejected {
                 // Hits stop refreshing its last use, so it is collected.
                 incremental::mark_rejected(directory, budget);
+                report_backstop_rejection(compilation.invocation.crate_name(), directory, budget);
                 self.backstop_rejected = true;
                 self.hot = false;
                 self.directory = None;
@@ -2186,10 +2187,29 @@ pub(crate) fn bypassed_library_incremental(
     let (directory, state) =
         incremental_directory_with_state(&bypassed_library_identity(arguments), &crate_name);
     let directory = directory?;
-    if incremental_state_exceeds_backstop(&directory, session::incremental_budget()) {
+    if let Some(budget) = session::incremental_budget()
+        && incremental_state_exceeds_backstop(&directory, Some(budget))
+    {
+        report_backstop_rejection(&crate_name, &directory, budget);
         return None;
     }
     Some((private_incremental_flag(&directory), state))
+}
+
+/// Say that a unit compiles without its learned state because that state
+/// holds more than half of `budget`. The unit stays without it on every later
+/// edit until the budget grows, so name the size and the setting to change.
+#[cold]
+fn report_backstop_rejection(crate_name: &str, directory: &Path, budget: u64) {
+    let size = incremental::tree_bytes(directory);
+    let iec = |bytes: u64| bytesize::ByteSize::b(bytes).display().iec().to_string();
+    session::report_shim_warning(&format!(
+        "{crate_name} compiles without its incremental state: the state holds {}, more than \
+         half of gc.incremental_max_size ({}). Set gc.incremental_max_size above {} to keep it.",
+        iec(size),
+        iec(budget),
+        iec(size.saturating_mul(2)),
+    ));
 }
 
 /// The arguments a bypassed library's private incremental directory is keyed
