@@ -3438,6 +3438,49 @@ fn learned_incremental_can_be_turned_off() {
     );
 }
 
+/// A unit whose learned state outgrows half of `gc.incremental_max_size`
+/// compiles without that state on every later edit. The build must say so and
+/// name the setting, or the unit loses incremental reuse with no sign.
+#[test]
+fn learned_state_over_the_backstop_warns_and_names_the_setting() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let environment = [("MBX_GC_INCREMENTAL_MAX_SIZE", "0B"), ("MBX_GC_AUTO", "0")];
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &environment,
+    );
+
+    // The first edit starts from an empty directory, which the backstop accepts.
+    edit_project(project.path(), 1);
+    let (first, _) = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("edit-1.json"),
+        &environment,
+    );
+    assert_eq!(compiled_incrementally(&first), 1, "{first}");
+
+    // The second edit finds that state over the backstop.
+    edit_project(project.path(), 2);
+    let (second, stderr) = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("edit-2.json"),
+        &environment,
+    );
+    assert_eq!(compiled_incrementally(&second), 0, "{second}");
+    assert!(
+        stderr.contains("gc.incremental_max_size") && stderr.contains("fixture"),
+        "the rejection should name the crate and the setting: {stderr}"
+    );
+}
+
 #[test]
 fn restores_a_wiped_target_directory_from_the_store() {
     let store = tempfile::tempdir().unwrap();
