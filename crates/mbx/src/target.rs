@@ -1395,6 +1395,42 @@ pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) 
     }
 }
 
+/// Whether `target_dir` is a link to this checkout's view, which collection
+/// may since have removed.
+pub(crate) fn links_to_view(config: &Config, workspace_root: &Path, target_dir: &Path) -> bool {
+    std::fs::read_link(target_dir)
+        .is_ok_and(|existing| existing == view_dir(&config.target.root, workspace_root))
+}
+
+/// Recreate this checkout's view, and its record, when a command is about to
+/// write through a link to it that collection left dangling.
+///
+/// A command that names the link itself, as `CARGO_TARGET_DIR=$PWD/target`
+/// does, is not placed, and a build step of several such commands holds no
+/// lease between them. Collection may take the view in that gap, and Cargo
+/// then fails on the dangling link with "Not a directory". The caller's lease
+/// keeps collection out until the command ends.
+pub(crate) fn restore_linked_view(
+    config: &Config,
+    workspace_root: &Path,
+    target_dir: &Path,
+    _lease: &ViewLease,
+) {
+    let managed = view_dir(&config.target.root, workspace_root);
+    if !links_to_view(config, workspace_root, target_dir) || managed.exists() {
+        return;
+    }
+    let restored = std::fs::create_dir_all(&managed)
+        .map_err(Into::into)
+        .and_then(|()| record_view(&config.target.root, workspace_root));
+    if let Err(error) = restored {
+        log::warn!(
+            "could not restore the collected target directory {}: {error:#}",
+            managed.display()
+        );
+    }
+}
+
 /// Summarize the managed target directories under `root`.
 pub fn stats(root: &Path) -> Result<ViewStats> {
     let mut directories = views(root)?

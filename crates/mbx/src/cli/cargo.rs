@@ -243,19 +243,23 @@ fn cargo_with_settings_bypass_log_and_roots(
         }
         // A link an earlier placement left still sends Cargo into the view, so
         // collection must wait for this command as it does for a managed one.
-        let view_lease = target::is_recorded(&config.target.root, &roots.workspace_root)
-            .then(
-                || match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
-                    Ok(lease) => Some(lease),
-                    Err(error) => {
-                        log::warn!(
-                            "the managed target directory is not protected from collection: {error:#}"
-                        );
-                        None
-                    }
-                },
-            )
-            .flatten();
+        let view_lease = (target::is_recorded(&config.target.root, &roots.workspace_root)
+            || target::links_to_view(config, &roots.workspace_root, &roots.target_dir))
+        .then(
+            || match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    log::warn!(
+                        "the managed target directory is not protected from collection: {error:#}"
+                    );
+                    None
+                }
+            },
+        )
+        .flatten();
+        if let Some(lease) = &view_lease {
+            target::restore_linked_view(config, &roots.workspace_root, &roots.target_dir, lease);
+        }
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -297,11 +301,13 @@ fn cargo_with_settings_bypass_log_and_roots(
     //
     // Taken whenever the checkout has a recorded view, not only when
     // `target.views` is on: with it off, a link an earlier placement left still
-    // sends Cargo's writes into the view (see `target::touch_managed`). A
-    // checkout that never had a view gets no lock file.
+    // sends Cargo's writes into the view (see `target::touch_managed`). So does
+    // a link whose view collection removed with its record. A checkout that
+    // never had a view gets no lock file.
     let view_lease = if existing_target.is_some()
         || placement_candidate
         || target::is_recorded(&config.target.root, &roots.workspace_root)
+        || target::links_to_view(config, &roots.workspace_root, &roots.target_dir)
     {
         match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
             Ok(lease) => Some(lease),
@@ -459,6 +465,14 @@ fn cargo_with_settings_bypass_log_and_roots(
         // Placement declined, but an earlier one may have left a link this
         // build is about to write through. Keep that directory's record fresh
         // so collection does not treat it as idle.
+        if let Some(lease) = &view_lease {
+            target::restore_linked_view(
+                config,
+                &roots.workspace_root,
+                &placement.touch_path,
+                lease,
+            );
+        }
         target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
     }
 
