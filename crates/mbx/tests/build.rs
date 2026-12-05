@@ -7079,6 +7079,58 @@ mod target_views {
         (stdout, stderr)
     }
 
+    /// A build step that runs several commands with `CARGO_TARGET_DIR` set to
+    /// the checkout's own `target` link holds no lease between them, so a
+    /// collection in that gap may take the view. The next command must bring
+    /// the view back rather than fail on the dangling link.
+    #[test]
+    fn a_command_naming_the_target_link_restores_a_collected_view() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("placed.json"),
+            &[("MBX_TARGET_VIEWS", "1")],
+        );
+        let view = managed(project.path());
+        let record = view.with_extension("json");
+
+        // Nothing holds the view now, so an expired one is collected.
+        let mut fields: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        fields["updated_secs"] = 1.into();
+        std::fs::write(&record, serde_json::to_vec(&fields).unwrap()).unwrap();
+        backdate_runs(&view);
+        let (gc_stdout, gc_stderr) = gc_expired_targets(store.path());
+        assert!(
+            !view.exists(),
+            "gc should collect the idle view:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
+        );
+
+        let link = project.path().join("target");
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("restored.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "1"),
+                ("CARGO_TARGET_DIR", link.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(managed(project.path()), view, "the link should not move");
+        assert!(
+            view.is_dir() && record.is_file(),
+            "the command should restore the view and its record"
+        );
+        assert!(
+            fixture_rlib_exists(&link.join("debug")),
+            "the build should write through the link"
+        );
+    }
+
     /// Start `arguments` under mbx in `project`, whose program prints
     /// `ready` and then waits on standard input, and check that `mbx gc`
     /// keeps the managed target directory while the program runs and
