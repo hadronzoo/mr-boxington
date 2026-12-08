@@ -36,7 +36,9 @@
 //! through the `target` link and so takes no lease. A program started from
 //! `target/` by hand takes none either; a budget collection finds it by
 //! asking the operating system which processes run, map or hold open files
-//! inside a view (see [`crate::target_processes`]).
+//! inside a view (see [`crate::target_processes`]). A collection also keeps the
+//! view that a `target` link in its own working directory names, because a
+//! build step that collects and then builds holds no lease between the two.
 
 use crate::config::Config;
 use crate::disk_usage::{Ledger, Removal};
@@ -1498,23 +1500,54 @@ pub(crate) enum RunningPrograms {
     Ignore,
 }
 
-/// The process scan behind [`RunningPrograms::Spare`], taken the first time
-/// collection asks, so a collection with nothing to remove never walks the
-/// process table.
+/// What keeps a view from collection although no lease holds it: the
+/// working directory's own checkout, and the process scan behind
+/// [`RunningPrograms::Spare`], taken the first time collection asks, so a
+/// collection with nothing to remove never walks the process table.
 struct Running<'a> {
     root: &'a Path,
     programs: RunningPrograms,
     scanned: Option<crate::target_processes::InUse>,
+    /// The views that a `target` link in the working directory or above it
+    /// names: the checkout this process runs in.
+    own: Vec<PathBuf>,
 }
 
-impl Running<'_> {
-    fn holds(&mut self, directory: &Path) -> bool {
-        self.programs == RunningPrograms::Spare
-            && self
-                .scanned
-                .get_or_insert_with(|| crate::target_processes::scan(&views_root(self.root)))
-                .holds(directory)
+impl<'a> Running<'a> {
+    fn new(root: &'a Path, programs: RunningPrograms) -> Self {
+        Self {
+            root,
+            programs,
+            scanned: None,
+            own: own_views(),
+        }
     }
+
+    fn holds(&mut self, directory: &Path) -> bool {
+        self.own.iter().any(|own| own == directory)
+            || (self.programs == RunningPrograms::Spare
+                && self
+                    .scanned
+                    .get_or_insert_with(|| crate::target_processes::scan(&views_root(self.root)))
+                    .holds(directory))
+    }
+}
+
+/// The destinations of the `target` links in the working directory and each
+/// directory above it.
+///
+/// A build step that runs `mbx gc` and then a build holds no lease between
+/// the two commands. The link of the checkout it works in tells which view the
+/// build is about to use, so collection leaves that view alone, in the same way
+/// that it leaves one a running program uses.
+fn own_views() -> Vec<PathBuf> {
+    let Ok(working_directory) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    working_directory
+        .ancestors()
+        .filter_map(|directory| std::fs::read_link(directory.join("target")).ok())
+        .collect()
 }
 
 /// Whether Windows refused to move a view aside because a program inside it is
@@ -1568,11 +1601,7 @@ fn collect_with(
     mut after_removal: impl FnMut(),
 ) -> Result<CollectionOutcome> {
     let mut outcome = CollectionOutcome::default();
-    let mut running = Running {
-        root,
-        programs,
-        scanned: None,
-    };
+    let mut running = Running::new(root, programs);
     // One ledger for the sweep, so a file several views link is counted once,
     // and is freed only by removing the last of them.
     let mut ledger = Ledger::default();
