@@ -193,6 +193,12 @@ collects the action store to fit the remaining budget. This order favors shared 
 results and incremental state over older target directories; allocation is not
 based on measured rebuild cost.
 
+Without `gc.max_size`, the action store may use the whole total. A store that
+fills it leaves learned incremental state and managed targets a 0 B budget,
+whatever their own limits say, and collection removes them. mbx then warns
+that the budget is 0 B and names the amount the store holds. Set `gc.max_size`
+below `gc.max_total_size` to keep room for them.
+
 The budget is a **logical-byte collection target**, not a physical disk quota.
 Hard-linked files count once within learned incremental state and within
 managed targets, but other shared blocks can make physical usage smaller, while metadata, session history,

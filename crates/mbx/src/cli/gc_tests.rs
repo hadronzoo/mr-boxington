@@ -28,6 +28,123 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
     assert_eq!(store_budget(&retention, 70, Some(60)), 40);
 }
 
+fn combined_retention(
+    target: Option<u64>,
+    incremental: Option<u64>,
+    total: u64,
+) -> RetentionSettings {
+    RetentionSettings {
+        target_max_bytes: target,
+        target_max_age: None,
+        incremental_max_bytes: incremental,
+        incremental_max_age: None,
+        events_max_age: None,
+        events_max_sessions: None,
+        rustc_max_age: None,
+        max_total_bytes: Some(total),
+        target_precedence: Default::default(),
+        min_free: None,
+    }
+}
+
+#[test]
+fn a_store_that_fills_the_total_warns_that_incremental_state_has_no_budget() {
+    let gib = 1024 * 1024 * 1024;
+    let retention = combined_retention(None, Some(16 * gib), 50 * gib);
+    // The store budget defaults to the total, so it can reserve all of it.
+    let store_reserve = 50 * gib;
+    let budget = incremental_budget(&retention, store_reserve);
+    assert_eq!(budget, Some(0));
+
+    let warning = starved_budget_warning(
+        "learned incremental state",
+        retention.incremental_max_bytes,
+        budget,
+        &retention,
+        store_reserve,
+        "the action store",
+    )
+    .expect("a 0 B budget that was not configured as 0 B is reported");
+
+    assert!(warning.contains("learned incremental state"), "{warning}");
+    assert!(
+        warning.contains("gc.max_total_size is 50.0 GiB"),
+        "{warning}"
+    );
+    assert!(warning.contains("hold 50.0 GiB"), "{warning}");
+    assert!(warning.contains("gc.max_size"), "{warning}");
+}
+
+#[test]
+fn a_target_budget_squeezed_to_nothing_warns() {
+    let gib = 1024 * 1024 * 1024;
+    let retention = combined_retention(None, Some(16 * gib), 50 * gib);
+    let budget = target_budget(&retention, 40 * gib, 10 * gib);
+    assert_eq!(budget, Some(0));
+
+    let warning = starved_budget_warning(
+        "managed targets",
+        retention.target_max_bytes,
+        budget,
+        &retention,
+        50 * gib,
+        "the action store and learned incremental state",
+    );
+
+    assert!(warning.is_some_and(|text| text.contains("managed targets")));
+}
+
+#[test]
+fn a_budget_with_room_or_configured_as_zero_does_not_warn() {
+    let gib = 1024 * 1024 * 1024;
+    // With gc.max_size set below the total, the store reserve leaves room.
+    let retention = combined_retention(None, Some(16 * gib), 50 * gib);
+    let budget = incremental_budget(&retention, 20 * gib);
+    assert_eq!(budget, Some(16 * gib));
+    assert_eq!(
+        starved_budget_warning(
+            "learned incremental state",
+            Some(16 * gib),
+            budget,
+            &retention,
+            20 * gib,
+            "the action store"
+        ),
+        None
+    );
+
+    // A limit the user set to 0 B is what they asked for.
+    let retention = combined_retention(Some(0), Some(16 * gib), 50 * gib);
+    let budget = target_budget(&retention, 10 * gib, 0);
+    assert_eq!(budget, Some(0));
+    assert_eq!(
+        starved_budget_warning(
+            "managed targets",
+            Some(0),
+            budget,
+            &retention,
+            10 * gib,
+            "the action store"
+        ),
+        None
+    );
+
+    // Without a combined budget nothing is shared, so nothing is starved.
+    let mut retention = combined_retention(None, Some(0), 50 * gib);
+    retention.max_total_bytes = None;
+    assert_eq!(
+        starved_budget_warning(
+            "learned incremental state",
+            Some(1),
+            Some(0),
+            &retention,
+            0,
+            "the action store"
+        ),
+        None
+    );
+}
+
 #[test]
 fn the_sweep_report_is_said_once() {
     let directory = tempfile::tempdir().unwrap();

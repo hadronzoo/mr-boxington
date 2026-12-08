@@ -1734,6 +1734,14 @@ fn incremental_limit(
     low: &mut Option<LowDisk>,
 ) -> Option<u64> {
     let budget = incremental_budget(retention, store_reserve);
+    warn_if_starved(starved_budget_warning(
+        "learned incremental state",
+        retention.incremental_max_bytes,
+        budget,
+        retention,
+        store_reserve,
+        "the action store",
+    ));
     let Some(disk) = low_disk(retention, &config.cache_dir) else {
         return budget;
     };
@@ -1772,6 +1780,14 @@ fn target_limit(
     low: &mut Option<LowDisk>,
 ) -> (Option<u64>, target::RunningPrograms) {
     let budget = target_budget(retention, store_reserve, incremental_reserve);
+    warn_if_starved(starved_budget_warning(
+        "managed targets",
+        retention.target_max_bytes,
+        budget,
+        retention,
+        store_reserve.saturating_add(incremental_reserve),
+        "the action store and learned incremental state",
+    ));
     let Some(disk) = low_disk(retention, &config.target.root) else {
         return (budget, target::RunningPrograms::Spare);
     };
@@ -1836,6 +1852,36 @@ fn total_budget_warning(
         ByteSize::b(remaining).display().iec(),
         ByteSize::b(budget).display().iec(),
     ))
+}
+
+/// Say when a combined budget leaves a component no room at all.
+///
+/// With `gc.max_total_size` and no `gc.max_size`, the action store may claim
+/// the whole total. Every other component then resolves to 0 B and collection
+/// removes all of it, although its own limit says otherwise.
+pub(super) fn starved_budget_warning(
+    component: &str,
+    configured: Option<u64>,
+    resolved: Option<u64>,
+    retention: &RetentionSettings,
+    reserved: u64,
+    reserved_by: &str,
+) -> Option<String> {
+    let total = retention.max_total_bytes?;
+    if resolved != Some(0) || configured == Some(0) {
+        return None;
+    }
+    Some(format!(
+        "the budget for {component} is 0 B: gc.max_total_size is {} and {reserved_by} already hold {}; set gc.max_size below the total to leave room",
+        ByteSize::b(total).display().iec(),
+        ByteSize::b(reserved).display().iec(),
+    ))
+}
+
+fn warn_if_starved(warning: Option<String>) {
+    if let Some(warning) = warning {
+        log::warn!("{warning}");
+    }
 }
 
 pub(super) fn target_budget(
