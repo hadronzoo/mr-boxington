@@ -1395,20 +1395,26 @@ pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) 
     }
 }
 
-/// Whether `target_dir` is a link to this checkout's view, which collection
-/// may since have removed.
+/// Whether `target_dir`, or a directory it lies in, is a link to this
+/// checkout's view, which collection may since have removed.
+///
+/// Read link by link, not by comparing paths: the environment may spell the
+/// checkout through a symbolic link its workspace root does not.
 pub(crate) fn links_to_view(config: &Config, workspace_root: &Path, target_dir: &Path) -> bool {
-    std::fs::read_link(target_dir)
-        .is_ok_and(|existing| existing == view_dir(&config.target.root, workspace_root))
+    let managed = view_dir(&config.target.root, workspace_root);
+    target_dir
+        .ancestors()
+        .any(|directory| std::fs::read_link(directory).is_ok_and(|existing| existing == managed))
 }
 
 /// Recreate this checkout's view, and its record, when a command is about to
 /// write through a link to it that collection left dangling.
 ///
 /// A command that names the link itself, as `CARGO_TARGET_DIR=$PWD/target`
-/// does, is not placed, and a build step of several such commands holds no
-/// lease between them. Collection may take the view in that gap, and Cargo
-/// then fails on the dangling link with "Not a directory". The caller's lease
+/// does, or a directory inside it, as `$PWD/target/<part>` does, is not
+/// placed. A build step of several such commands holds no lease between them.
+/// Collection may take the view in that gap, and Cargo then fails on the
+/// dangling link with "Not a directory" or "File exists". The caller's lease
 /// keeps collection out until the command ends.
 pub(crate) fn restore_linked_view(
     config: &Config,
