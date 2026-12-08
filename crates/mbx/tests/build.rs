@@ -7131,6 +7131,67 @@ mod target_views {
         );
     }
 
+    /// A build step that runs `mbx check`, then `mbx gc`, then the build holds
+    /// no lease between the commands. A budget that selects every view must
+    /// still leave the view the checkout of the working directory links to,
+    /// and collect the views of other checkouts.
+    #[test]
+    fn gc_keeps_the_view_of_the_checkout_it_runs_in() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        write_named_project(other.path(), "other");
+        for checkout in [project.path(), other.path()] {
+            build_with(
+                checkout,
+                store.path(),
+                &reports.path().join("placed.json"),
+                &[("MBX_TARGET_VIEWS", "1")],
+            );
+            let view = managed(checkout);
+            let record = view.with_extension("json");
+            let mut fields: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            fields["updated_secs"] = 1.into();
+            std::fs::write(&record, serde_json::to_vec(&fields).unwrap()).unwrap();
+        }
+        let view = managed(project.path());
+        let other_view = managed(other.path());
+
+        // A budget of one kibibyte selects both views.
+        let output = mbx_command()
+            .current_dir(project.path())
+            .arg("gc")
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_TARGET_MAX_SIZE", "1KiB")
+            .output()
+            .expect("mbx gc should run");
+        assert!(output.status.success(), "gc failed: {output:?}");
+        assert!(
+            !other_view.exists(),
+            "gc should collect the view of another checkout"
+        );
+        assert!(
+            view.is_dir() && view.with_extension("json").is_file(),
+            "gc should keep the view that the target link of its working directory names:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let link = project.path().join("target");
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("after.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "1"),
+                ("CARGO_TARGET_DIR", link.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(managed(project.path()), view, "the link should not move");
+    }
+
     /// Start `arguments` under mbx in `project`, whose program prints
     /// `ready` and then waits on standard input, and check that `mbx gc`
     /// keeps the managed target directory while the program runs and
