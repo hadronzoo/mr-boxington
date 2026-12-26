@@ -57,6 +57,19 @@ pub(crate) enum Materialization {
 /// however many files an output tree holds.
 const MAX_BLOB_LOOKUP_BATCH: usize = 4096;
 
+/// A cached result names a blob that neither the local store nor the remote
+/// holds. What needed it is a miss like any other, so it is not warned about.
+#[derive(Debug)]
+pub(crate) struct MissingBlob(pub(crate) String);
+
+impl std::fmt::Display for MissingBlob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "cached action is missing blob {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingBlob {}
+
 /// Look up every blob, failing if the action is missing any of them.
 pub(crate) fn find_blobs(digests: &[CacheDigest]) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::with_capacity(digests.len());
@@ -79,7 +92,7 @@ fn find_blob_batch(digests: &[CacheDigest]) -> Result<Vec<PathBuf>> {
             .zip(digests)
             .map(|(path, digest)| match path {
                 Some(path) => Ok(path),
-                None => bail!("cached action is missing blob {}", digest.hash),
+                None => Err(MissingBlob(digest.hash.clone()).into()),
             })
             .collect(),
         AgentResponse::Blobs { .. } => {
@@ -87,8 +100,7 @@ fn find_blob_batch(digests: &[CacheDigest]) -> Result<Vec<PathBuf>> {
         }
         AgentResponse::Blob { path: Some(path) } if digests.len() == 1 => Ok(vec![path]),
         AgentResponse::Blob { path: None } if digests.len() == 1 => {
-            let digest = &digests[0];
-            bail!("cached action is missing blob {}", digest.hash)
+            Err(MissingBlob(digests[0].hash.clone()).into())
         }
         AgentResponse::Error { message } => bail!(message),
         _ => bail!("cache agent returned an unexpected blob lookup response"),
@@ -129,20 +141,31 @@ pub(crate) fn read_verified_blob(
 
 /// Clone a verified cache object into a staging directory beside its
 /// destination.
+///
+/// `may_link` false keeps the output from sharing the store's object by hard
+/// link even where `restore_hardlink` would, for a file someone may rewrite
+/// in place: it is cloned or copied, and writable.
 pub(crate) fn stage_verified_cached_output(
     directory: &Path,
     index: usize,
     source: &Path,
     node: &CacheFileNode,
+    may_link: bool,
 ) -> Result<(tempfile::TempPath, Materialization)> {
-    stage_verified_cached_output_with(directory, index, source, node, |source, destination| {
-        reflink_copy::reflink(source, destination)
-    })
+    stage_verified_cached_output_linking(
+        directory,
+        index,
+        source,
+        node,
+        may_link,
+        |source, destination| reflink_copy::reflink(source, destination),
+    )
 }
 
 /// [`stage_verified_cached_output`] with the clone spelled out, so a test can
 /// exercise what happens on a filesystem that has no clone support without
 /// needing one.
+#[cfg(test)]
 pub(crate) fn stage_verified_cached_output_with(
     directory: &Path,
     index: usize,
@@ -150,8 +173,19 @@ pub(crate) fn stage_verified_cached_output_with(
     node: &CacheFileNode,
     clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(tempfile::TempPath, Materialization)> {
+    stage_verified_cached_output_linking(directory, index, source, node, true, clone)
+}
+
+fn stage_verified_cached_output_linking(
+    directory: &Path,
+    index: usize,
+    source: &Path,
+    node: &CacheFileNode,
+    may_link: bool,
+    clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(tempfile::TempPath, Materialization)> {
     let temporary = directory.join(format!("output-{index}"));
-    let materialization = materialize_cached_output(source, &temporary, node, clone)
+    let materialization = materialize_cached_output(source, &temporary, node, may_link, clone)
         .wrap_err_with(|| format!("failed to materialize cached output {}", node.name))?;
     let temporary = tempfile::TempPath::try_from_path(temporary)?;
     // A hard link *is* the store's object, so its mode is the object's mode
@@ -186,8 +220,8 @@ pub(crate) fn stage_verified_cached_output_with(
     // produced the file now, so give the restored output the same ordering.
     //
     // A hard link has no timestamp of its own, so this moves the store
-    // object's. That is the ordering every link of it wants -- an output is
-    // only restored because something intends to use it now -- but it does
+    // object's. No other target directory sees that: an object one already
+    // holds is not linked again (`hard_link_cached_output`). It does
     // cost this session's remembered identity for that blob, which the agent
     // re-establishes by reading it again if some later action asks for the
     // same bytes. Output blobs are asked for about once per build, so the
@@ -210,8 +244,9 @@ pub(crate) fn stage_verified_cached_output_with(
 /// independent inode that merely shares data blocks, so it carries its own
 /// mode and timestamps and a writer breaks the sharing rather than the store.
 ///
-/// A hard link shares the object itself, which is why it is second and why the
-/// object is made read-only before a link to it exists. It is not a nicety on
+/// A hard link shares the object itself, which is why it is second, why the
+/// object is made read-only before a link to it exists, and why only one target
+/// directory at a time gets one. It is not a nicety on
 /// a filesystem with no clone support: ext4 is what most Linux CI and most
 /// Linux developer machines run, and there the alternative is copying every
 /// restored byte -- on a warm build of a mid-size workspace, gigabytes of
@@ -220,6 +255,7 @@ fn materialize_cached_output(
     source: &Path,
     destination: &Path,
     node: &CacheFileNode,
+    may_link: bool,
     clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Materialization> {
     if clone(source, destination).is_ok() {
@@ -229,7 +265,10 @@ fn materialize_cached_output(
     // will not replace an existing name. The staging path is this process's
     // own, so removing it takes nothing from anybody.
     let _ = std::fs::remove_file(destination);
-    if session::restore_hardlink_requested() && hard_link_cached_output(source, destination, node) {
+    if may_link
+        && session::restore_hardlink_requested()
+        && hard_link_cached_output(source, destination, node)
+    {
         return Ok(Materialization::Hardlink);
     }
     let written = std::fs::copy(source, destination)?;
@@ -263,8 +302,8 @@ fn hard_link_cached_output(source: &Path, destination: &Path, node: &CacheFileNo
     let Ok(file) = std::fs::File::open(source) else {
         return false;
     };
-    // Held for the rest of this function, and the reason the mode is read
-    // after it rather than before.
+    // Held for the rest of this function, and the reason the link count and
+    // mode are read after it rather than before.
     //
     // "Only ever take permissions away" is not a property a process can
     // establish on its own, because it compares against a mode it read
@@ -285,12 +324,18 @@ fn hard_link_cached_output(source: &Path, destination: &Path, node: &CacheFileNo
     let Ok(metadata) = file.metadata() else {
         return false;
     };
+    // Every name of this object has the same modification time, and every
+    // restore moves it to now. A second name is a file in a target directory,
+    // where Cargo would read the new time as a rebuild and recompile whatever
+    // depends on it. So the store's name is the only other one a link may
+    // have; a later restore copies, and its checkout gets a time of its own.
+    if metadata.nlink() > 1 {
+        return false;
+    }
     let current = metadata.permissions().mode() & 0o7777;
     // A link carries no mode of its own, so the object's mode is the mode of
-    // every path linked to it, and this restore cannot be the only one holding
-    // an opinion about it. Matching already is the ordinary case and the one
-    // that keeps this cheap: the same bytes restored into a second target
-    // directory want the mode the first one gave them.
+    // every path linked to it, including ones linked after this one is gone.
+    // Matching already is the ordinary case and the one that keeps this cheap.
     //
     // Otherwise the object is relabelled, under one rule: a relabel may only
     // take readership away, and may never touch whether the object runs.
@@ -392,6 +437,32 @@ fn take_exclusive_lock(file: &std::fs::File) -> bool {
 #[cfg(unix)]
 fn readable_by_owner(mode: u32) -> bool {
     mode & 0o400 != 0
+}
+
+/// Whether a restore may move `destination`'s modification time to now without
+/// also moving it for a file in another target directory.
+///
+/// Wherever mbx makes files in two target directories one file, it is
+/// read-only, so a writable file is safe to stamp. A read-only one is safe
+/// while `object`, the store's, is the only other name it has.
+#[cfg(unix)]
+pub(crate) fn may_restamp(destination: &Path, object: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(metadata) = std::fs::metadata(destination) else {
+        return false;
+    };
+    owner_can_write(&metadata)
+        || metadata.nlink() == 1
+        || (metadata.nlink() == 2
+            && std::fs::metadata(object).is_ok_and(|object| {
+                (object.dev(), object.ino()) == (metadata.dev(), metadata.ino())
+            }))
+}
+
+/// Windows restores are never hard links.
+#[cfg(windows)]
+pub(crate) fn may_restamp(_destination: &Path, _object: &Path) -> bool {
+    true
 }
 
 /// Give a file the modification time a compiler writing it now would.
@@ -565,6 +636,88 @@ pub(crate) fn set_modified(path: &Path, modified: std::time::SystemTime) -> Resu
     Ok(())
 }
 
+/// Unlink a file even when Windows has `FILE_ATTRIBUTE_READONLY` set on it,
+/// without clearing the attribute on the underlying file record.
+///
+/// On NTFS, `FILE_ATTRIBUTE_READONLY` is shared across hard links, so clearing
+/// it before deleting a hard-linked restore would silently make the immutable
+/// cache store blob writable. `FileDispositionInfoEx` with
+/// `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` removes only this link.
+#[cfg(windows)]
+fn remove_file_allowing_readonly(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+
+    let posix_info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&posix_info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    // Older Windows builds or non-NTFS volumes may reject POSIX semantics
+    // while still honoring IGNORE_READONLY_ATTRIBUTE.
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    drop(file);
+    // Volumes that do not support `FileDispositionInfoEx` (such as FAT/exFAT
+    // or some network shares) can still delete ordinary writable files via
+    // `remove_file`, which never clears `FILE_ATTRIBUTE_READONLY`.
+    std::fs::remove_file(path).or(Err(error))
+}
+
+#[cfg(not(windows))]
+fn remove_file_allowing_readonly(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+fn is_readonly_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !owner_can_write(&metadata))
+}
+
+#[cfg(windows)]
+fn clear_readonly_if_present(path: &Path) {
+    if is_readonly_file(path) {
+        let _ = remove_file_allowing_readonly(path);
+    }
+}
+
 /// Unlink outputs a previous restore left that a compiler could not write.
 ///
 /// A hard-linked restore shares the store's object, so it is read-only, and
@@ -574,19 +727,258 @@ pub(crate) fn set_modified(path: &Path, modified: std::time::SystemTime) -> Resu
 /// is going to replace these files anyway. Removing the link first leaves it
 /// the ordinary create it expects, and leaves every other link untouched.
 ///
+/// On Windows, deleting a read-only file needs `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`
+/// so the store blob's read-only flag stays intact, and MSVC linkers
+/// (`lld-link`, `link.exe`) also write sibling `.dll.lib`, `.dll.exp`, and
+/// `.exp` files alongside a `.dll` proc-macro or cdylib.
+///
 /// Best effort by design: a path that cannot be removed is one the compiler
 /// will report on in its own words, and a restore that never linked anything
 /// leaves nothing here to find.
 pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>) {
     for path in paths {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        if let Ok(metadata) = std::fs::symlink_metadata(path)
+            && metadata.is_file()
+            && !owner_can_write(&metadata)
+        {
+            let _ = remove_file_allowing_readonly(path);
+        }
+        #[cfg(windows)]
+        if path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            let mut implib = path.as_os_str().to_os_string();
+            implib.push(".lib");
+            clear_readonly_if_present(Path::new(&implib));
+            let mut dll_exp = path.as_os_str().to_os_string();
+            dll_exp.push(".exp");
+            clear_readonly_if_present(Path::new(&dll_exp));
+            clear_readonly_if_present(&path.with_extension("exp"));
+        }
+    }
+}
+
+/// Give the target directory its own writable copy of every read-only output
+/// a check build may rewrite, for a command whose compilers mbx does not see.
+///
+/// [`clear_linked_outputs`] runs in the rustc shim, and `cargo fix` can start
+/// the compiler without it: its proxy runs the workspace wrapper directly, and
+/// `cargo clippy --fix` sets that wrapper itself. A restored output is copied
+/// rather than removed because Cargo may consider its unit fresh, and its
+/// modification time is kept for the same reason.
+///
+/// Each profile is changed under Cargo's locks for it. Without them a copy
+/// taken from an old output could be renamed over the one a concurrent build
+/// has just written. Only a profile this command may build, going by the
+/// `wanted` profiles relative to `directory`, is waited for. Another may be held by a Cargo that
+/// is waiting on this very command, as when a build script starts it, so it is
+/// changed only if it is free.
+///
+/// Best effort: a file that cannot be replaced is left for the compiler to
+/// report.
+///
+/// `build` is where the command keeps intermediates, which is `directory`
+/// unless it has a separate build directory.
+pub(crate) fn unshare_readonly_outputs(directory: &Path, build: &Path, wanted: &[PathBuf]) {
+    unshare_below(directory, build, directory, wanted);
+}
+
+fn unshare_below(root: &Path, build: &Path, directory: &Path, wanted: &[PathBuf]) {
+    let children = subdirectories(directory);
+    if !is_profile(directory, &children) {
+        for child in children {
+            unshare_below(root, build, &child, wanted);
+        }
+        return;
+    }
+    let wait = directory
+        .strip_prefix(root)
+        .is_ok_and(|relative| builds(root, build, relative, wanted));
+    let (outputs, nested) = readonly_outputs(directory);
+    // A target directory nested in this one has locks of its own.
+    for nested in nested {
+        unshare_below(root, build, &nested, wanted);
+    }
+    // A profile this command builds is waited for even with nothing to change
+    // yet: the build holding it may be about to restore read-only outputs.
+    if !wait && outputs.is_empty() {
+        return;
+    }
+    let _locks = match lock_profile(directory, wait) {
+        Ok(Some(locks)) => locks,
+        Ok(None) => return,
+        Err(error) => {
+            log::debug!("could not lock {}: {error:#}", directory.display());
+            return;
+        }
+    };
+    // Listed again: the build just waited for may have replaced some.
+    for path in readonly_outputs(directory).0 {
+        if let Err(error) = replace_with_writable_copy(&path) {
+            log::debug!("could not unshare {}: {error:#}", path.display());
+        }
+    }
+}
+
+/// Whether a command building the `wanted` profiles may build `profile`,
+/// relative to a target or build directory. The first of `wanted` is the host's,
+/// and Cargo may build the same profile for any target its configuration names,
+/// so each directory laid out that way counts rather than the configuration
+/// being read again here. A target has intermediates under `build`; a target
+/// directory nested in `root` does not, or Cargo recorded its compiler in it.
+/// Its build may be the one running this command.
+fn builds(root: &Path, build: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
+    if wanted.iter().any(|wanted| wanted == profile) {
+        return true;
+    }
+    let mut components = profile.components();
+    let (Some(triple), Some(name), None) =
+        (components.next(), components.next(), components.next())
+    else {
+        return false;
+    };
+    wanted
+        .first()
+        .is_some_and(|host| host == Path::new(name.as_os_str()))
+        && build.join(triple).is_dir()
+        && [root, build]
+            .iter()
+            .all(|directory| !directory.join(triple).join(".rustc_info.json").exists())
+}
+
+fn subdirectories(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn holds_cargo_lock(directory: &Path) -> bool {
+    CARGO_LOCKS
+        .iter()
+        .any(|name| directory.join(name).is_file())
+}
+
+/// Whether Cargo builds in this directory: it holds one of Cargo's locks, or
+/// the output directories of a profile whose locks were not kept, as after a
+/// partial cache restore. A custom profile may be named like one of those
+/// directories, and is told apart by holding a lock or outputs of its own.
+fn is_profile(directory: &Path, children: &[PathBuf]) -> bool {
+    holds_cargo_lock(directory)
+        || children.iter().any(|child| {
+            is_output_directory_name(child)
+                && !holds_cargo_lock(child)
+                && !subdirectories(child)
+                    .iter()
+                    .any(|grandchild| is_output_directory_name(grandchild))
+        })
+}
+
+fn is_output_directory_name(directory: &Path) -> bool {
+    matches!(
+        directory.file_name().and_then(OsStr::to_str),
+        Some("deps" | "build" | "examples" | ".fingerprint")
+    )
+}
+
+/// The files in a profile directory Cargo locks while it builds there. Older
+/// releases have only the first.
+const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+/// Take all of a profile's locks, or `None` when one is busy and `wait` is
+/// unset. None is held while waiting for another, so
+/// the order Cargo takes them in cannot deadlock with this.
+fn lock_profile(profile: &Path, wait: bool) -> Result<Option<Vec<fslock::LockFile>>> {
+    let mut waited = false;
+    'retry: loop {
+        let mut held = Vec::new();
+        for name in CARGO_LOCKS {
+            let mut lock = fslock::LockFile::open(&profile.join(name))?;
+            if !lock.try_lock()? {
+                drop(held);
+                if !wait {
+                    return Ok(None);
+                }
+                if !waited {
+                    crate::session::note(&format!(
+                        "mbx: waiting for another build in {}",
+                        profile.display()
+                    ));
+                    waited = true;
+                }
+                lock.lock()?;
+                continue 'retry;
+            }
+            held.push(lock);
+        }
+        return Ok(Some(held));
+    }
+}
+
+/// The read-only outputs under a profile that a check build may rewrite, and
+/// the directories below it that hold Cargo locks of their own.
+fn readonly_outputs(profile: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut outputs = Vec::new();
+    let mut nested = Vec::new();
+    let mut pending = vec![profile.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
-        if !metadata.is_file() || owner_can_write(&metadata) {
-            continue;
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if holds_cargo_lock(&path) {
+                    nested.push(path);
+                } else {
+                    pending.push(path);
+                }
+            } else if kind.is_file()
+                && rewritten_by_a_check(&path)
+                && entry
+                    .metadata()
+                    .is_ok_and(|metadata| !owner_can_write(&metadata))
+            {
+                outputs.push(path);
+            }
         }
-        let _ = std::fs::remove_file(path);
     }
+    (outputs, nested)
+}
+
+/// Whether a check build writes a file of this name: metadata, dep-info, proc
+/// macros and build scripts. Rlibs and test programs are left shared, since
+/// copying them would cost most of the space the links save.
+fn rewritten_by_a_check(path: &Path) -> bool {
+    let extension = path.extension().and_then(OsStr::to_str);
+    matches!(extension, Some("rmeta" | "d" | "so" | "dylib"))
+        || path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("build_script_"))
+}
+
+fn replace_with_writable_copy(path: &Path) -> Result<()> {
+    let modified = std::fs::metadata(path)?.modified()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre::eyre!("output has no parent"))?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    // Takes the source's mode along, executable bit included.
+    std::fs::copy(path, &temporary)?;
+    make_owner_writable(&temporary)?;
+    set_modified(&temporary, modified)?;
+    persist_staged_file(temporary, path)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -598,6 +990,51 @@ fn owner_can_write(metadata: &std::fs::Metadata) -> bool {
 #[cfg(windows)]
 fn owner_can_write(metadata: &std::fs::Metadata) -> bool {
     !metadata.permissions().readonly()
+}
+
+#[cfg(windows)]
+fn persist_staged_file(temporary: tempfile::TempPath, destination: &Path) -> std::io::Result<()> {
+    if is_readonly_file(&temporary) {
+        // `TempPath::persist` resets file attributes to `FILE_ATTRIBUTE_NORMAL`
+        // before renaming, which would strip `FILE_ATTRIBUTE_READONLY` from a
+        // hard-linked store blob. `std::fs::rename` preserves attributes.
+        let renamed = match std::fs::rename(&temporary, destination) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_readonly_file(destination) =>
+            {
+                match remove_file_allowing_readonly(destination) {
+                    Ok(()) => std::fs::rename(&temporary, destination),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        if renamed.is_err() {
+            let _ = remove_file_allowing_readonly(&temporary);
+        }
+        return renamed;
+    }
+
+    match temporary.persist(destination) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.error.kind() == std::io::ErrorKind::PermissionDenied
+                && is_readonly_file(destination) =>
+        {
+            match remove_file_allowing_readonly(destination) {
+                Ok(()) => error.path.persist(destination).map_err(|retry| retry.error),
+                Err(_) => Err(error.error),
+            }
+        }
+        Err(error) => Err(error.error),
+    }
+}
+
+#[cfg(not(windows))]
+fn persist_staged_file(temporary: tempfile::TempPath, destination: &Path) -> std::io::Result<()> {
+    temporary.persist(destination).map_err(|error| error.error)
 }
 
 /// Rename every staged output into place, rolling the whole set back if any one
@@ -612,13 +1049,11 @@ pub(crate) fn persist_outputs(staged: StagedOutputs) -> Result<()> {
         .map(|(_, destination)| destination.clone())
         .collect::<Vec<_>>();
     for (temporary, destination) in files {
-        let persisted = temporary
-            .persist(&destination)
-            .map_err(|error| error.error)
+        let persisted = persist_staged_file(temporary, &destination)
             .wrap_err_with(|| format!("failed to atomically restore {}", destination.display()));
         if let Err(error) = persisted {
             for destination in &destinations {
-                match std::fs::remove_file(destination) {
+                match remove_file_allowing_readonly(destination) {
                     Ok(()) => {}
                     Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(remove_error) => session::report_shim_warning(&format!(
@@ -945,6 +1380,24 @@ pub(crate) fn json_escaped(text: &str) -> String {
         .unwrap_or_else(|_| text.to_owned())
 }
 
+/// The ways a tool writes one path into text, each with the suffix its
+/// placeholder takes.
+///
+/// The literal spelling comes first, so a platform whose separator needs no
+/// escaping keeps the plain placeholder rather than an escaped one that means
+/// the same thing.
+pub(crate) fn written_spellings(path: &str) -> [(String, &'static str); 4] {
+    [
+        (path.to_string(), ""),
+        // `{:?}`, the usual way generated Rust quotes a path.
+        (path.replace('\\', "\\\\"), ":escaped"),
+        (path.replace('\\', "/"), ":slash"),
+        // The spelling inside a JSON string, which also escapes quotes and
+        // control characters. Equal to the escaped one for a plain backslash.
+        (json_escaped(path), ":json"),
+    ]
+}
+
 /// Every spelling a root can take in these outputs, paired with the
 /// placeholder that stands for it.
 ///
@@ -974,18 +1427,7 @@ fn root_spellings(mappings: &[PathMapping]) -> Vec<(String, String)> {
         if root.is_empty() {
             continue;
         }
-        // The literal spelling first, so a platform whose separator needs no
-        // escaping keeps the plain placeholder rather than an escaped one that
-        // means the same thing.
-        for (spelling, suffix) in [
-            (root.to_string(), ""),
-            (root.replace('\\', "\\\\"), ":escaped"),
-            (root.replace('\\', "/"), ":slash"),
-            // The spelling inside a JSON string, which also escapes quotes
-            // and control characters. Equal to the escaped one for a plain
-            // backslash, and skipped below when it is.
-            (json_escaped(root), ":json"),
-        ] {
+        for (spelling, suffix) in written_spellings(root) {
             // Two variants can share a spelling here and still stand for
             // different placeholders in stored text, which a receiving root
             // that needs no escaping must restore all the same.
@@ -1222,6 +1664,33 @@ mod materialization_tests {
     }
 
     #[test]
+    fn an_output_that_may_not_be_linked_is_a_writable_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = blob(root.path(), "blob", b"binary", 0o755);
+        let before = std::fs::metadata(&source).unwrap();
+
+        let (staged, materialization) = stage_verified_cached_output_linking(
+            root.path(),
+            0,
+            &source,
+            &node(b"binary", true),
+            false,
+            no_clone,
+        )
+        .unwrap();
+
+        assert_eq!(materialization, Materialization::Copy);
+        let after = std::fs::metadata(&staged).unwrap();
+        assert_ne!(after.ino(), before.ino(), "a file of its own");
+        assert_eq!(after.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "the object keeps its mode"
+        );
+    }
+
+    #[test]
     fn an_object_that_would_have_to_gain_permissions_is_copied() {
         let root = tempfile::tempdir().unwrap();
         // What a blob fetched from a remote looks like: the right bytes under
@@ -1249,13 +1718,9 @@ mod materialization_tests {
     }
 
     #[test]
-    fn a_non_executable_output_never_takes_the_executable_bit_off_a_shared_object() {
+    fn a_non_executable_output_never_takes_the_executable_bit_off_an_object() {
         let root = tempfile::tempdir().unwrap();
         let source = blob(root.path(), "blob", b"program", 0o555);
-        // A binary in somebody else's target directory is already running off
-        // this object.
-        let theirs = root.path().join("their-binary");
-        std::fs::hard_link(&source, &theirs).unwrap();
 
         let (staged, materialization) = stage_verified_cached_output_with(
             root.path(),
@@ -1273,9 +1738,9 @@ mod materialization_tests {
             0o644
         );
         assert_eq!(
-            std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o111,
+            std::fs::metadata(&source).unwrap().permissions().mode() & 0o111,
             0o111,
-            "their binary still runs"
+            "the object still runs"
         );
     }
 
@@ -1419,31 +1884,80 @@ mod materialization_tests {
     }
 
     #[test]
-    fn relabelling_a_shared_object_may_only_take_permissions_away() {
+    fn relabelling_an_object_takes_permissions_away() {
         let root = tempfile::tempdir().unwrap();
         let source = blob(root.path(), "blob", b"shared", 0o444);
-        // Somebody else's target directory is already holding this object.
-        let theirs = root.path().join("their-output");
-        std::fs::hard_link(&source, &theirs).unwrap();
         let mut private = node(b"shared", false);
         private.mode = 0o600;
 
         let (staged, materialization) =
             stage_verified_cached_output_with(root.path(), 0, &source, &private, no_clone).unwrap();
 
-        // Two restores of one digest can read the link count in the same
-        // instant, so the rule has to hold whichever order they land in.
-        // Tightening does: their link ends up less readable than it was,
-        // never more, and its owner can still read it.
         assert_eq!(materialization, Materialization::Hardlink);
         assert_eq!(
             std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
             0o400
         );
-        assert_eq!(
-            std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o777,
-            0o400
-        );
+    }
+
+    #[test]
+    fn an_object_another_target_holds_is_copied_and_its_time_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let source = blob(root.path(), "blob", b"rlib", 0o644);
+        let (theirs, materialization) = stage_verified_cached_output_with(
+            root.path(),
+            0,
+            &source,
+            &node(b"rlib", false),
+            no_clone,
+        )
+        .unwrap();
+        assert_eq!(materialization, Materialization::Hardlink);
+        // Cargo in that target compares this time with what it built later.
+        let built = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_modified(&theirs, built).unwrap();
+
+        let (ours, materialization) = stage_verified_cached_output_with(
+            root.path(),
+            1,
+            &source,
+            &node(b"rlib", false),
+            no_clone,
+        )
+        .unwrap();
+
+        assert_eq!(materialization, Materialization::Copy);
+        let theirs = std::fs::metadata(&theirs).unwrap();
+        assert_eq!(theirs.modified().unwrap(), built);
+        let ours = std::fs::metadata(&ours).unwrap();
+        assert_ne!(ours.ino(), theirs.ino());
+        assert!(ours.modified().unwrap() > built);
+        assert_eq!(ours.permissions().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn only_a_file_no_other_target_holds_may_be_restamped() {
+        let root = tempfile::tempdir().unwrap();
+        let object = blob(root.path(), "blob", b"rlib", 0o444);
+        let ours = root.path().join("ours");
+        std::fs::hard_link(&object, &ours).unwrap();
+        assert!(may_restamp(&ours, &object), "only the store shares it");
+
+        let theirs = root.path().join("theirs");
+        std::fs::hard_link(&object, &theirs).unwrap();
+        assert!(!may_restamp(&ours, &object), "another target holds it too");
+
+        // The store replaced its object, leaving two targets on the old one.
+        std::fs::remove_file(&object).unwrap();
+        let object = blob(root.path(), "blob", b"rlib", 0o444);
+        assert!(!may_restamp(&ours, &object));
+        std::fs::remove_file(&theirs).unwrap();
+        assert!(may_restamp(&ours, &object), "nothing else names it");
+
+        // Cargo's own uplift of a file a compiler wrote.
+        let written = blob(root.path(), "written", b"rlib", 0o644);
+        std::fs::hard_link(&written, root.path().join("uplifted")).unwrap();
+        assert!(may_restamp(&written, &object));
     }
 
     #[cfg(unix)]
@@ -1599,6 +2113,129 @@ mod materialization_tests {
         assert!(std::fs::metadata(&staged).unwrap().modified().unwrap() > before);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_gives_check_outputs_a_private_writable_copy() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let unit = root.path().join("debug/build/fixture/0123456789abcdef/out");
+        std::fs::create_dir_all(&unit).unwrap();
+        let linked = |name: &str| {
+            let object = blob(root.path(), &format!("{name}.object"), b"bytes", 0o444);
+            let output = unit.join(name);
+            std::fs::hard_link(&object, &output).unwrap();
+            (object, output)
+        };
+        let (object, metadata) = linked("libfixture-0123456789abcdef.rmeta");
+        let (rlib_object, rlib) = linked("libfixture-0123456789abcdef.rlib");
+        let modified = std::fs::metadata(&metadata).unwrap().modified().unwrap();
+
+        unshare_readonly_outputs(root.path(), root.path(), &[]);
+
+        let unshared = std::fs::metadata(&metadata).unwrap();
+        assert_ne!(unshared.ino(), std::fs::metadata(&object).unwrap().ino());
+        assert!(owner_can_write(&unshared));
+        assert_eq!(unshared.modified().unwrap(), modified);
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"bytes");
+        assert!(!owner_can_write(&std::fs::metadata(&object).unwrap()));
+        assert_eq!(
+            std::fs::metadata(&rlib).unwrap().ino(),
+            std::fs::metadata(&rlib_object).unwrap().ino()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_waits_for_the_build_holding_a_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("debug");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        let output = profile.join("deps/libfixture.rmeta");
+        // Locked as Cargo locks it.
+        let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        let root = root.path();
+        std::thread::scope(|scope| {
+            let wanted = [PathBuf::from("debug")];
+            let sweep = scope.spawn(move || unshare_readonly_outputs(root, root, &wanted));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!sweep.is_finished(), "the sweep should wait for the build");
+            // The build restores a read-only output before it lets go.
+            blob(&profile.join("deps"), "libfixture.rmeta", b"new", 0o444);
+            lock.unlock().unwrap();
+        });
+
+        assert!(owner_can_write(&std::fs::metadata(&output).unwrap()));
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_leaves_a_busy_profile_the_command_does_not_build() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("release");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        let output = blob(&profile.join("deps"), "libfixture.rmeta", b"old", 0o444);
+        let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        // Returns with the lock still held.
+        unshare_readonly_outputs(root.path(), root.path(), &[PathBuf::from("debug")]);
+
+        assert!(!owner_can_write(&std::fs::metadata(&output).unwrap()));
+    }
+
+    #[test]
+    fn a_fix_command_builds_its_profile_for_any_target() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(root.path().join("wasm32-unknown-unknown")).unwrap();
+        std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
+        let wanted = [PathBuf::from("debug")];
+        let builds = |profile: &str| builds(root.path(), root.path(), Path::new(profile), &wanted);
+
+        assert!(builds("debug"));
+        assert!(builds("wasm32-unknown-unknown/debug"));
+        assert!(!builds("release"));
+        assert!(!builds("wasm32-unknown-unknown/release"));
+        assert!(!builds("nested/debug"));
+        assert!(!builds("debug/intermediate/debug"));
+        // With a separate build directory a nested target has no record of its
+        // own, and nothing there either.
+        assert!(!builds("split/debug"));
+        // Its record counts even where the build directory has the same name.
+        let build = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(build.path().join("nested")).unwrap();
+        assert!(!super::builds(
+            root.path(),
+            build.path(),
+            Path::new("nested/debug"),
+            &wanted
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_takes_a_nested_targets_own_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("debug/deps");
+        let nested = root.path().join("debug/intermediate/debug");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::create_dir_all(nested.join("deps")).unwrap();
+        let ours = blob(&outer, "libfixture.rmeta", b"ours", 0o444);
+        let theirs = blob(&nested.join("deps"), "libnested.rmeta", b"theirs", 0o444);
+        let lock = std::fs::File::create(nested.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        unshare_readonly_outputs(root.path(), root.path(), &[PathBuf::from("debug")]);
+
+        assert!(owner_can_write(&std::fs::metadata(&ours).unwrap()));
+        assert!(!owner_can_write(&std::fs::metadata(&theirs).unwrap()));
+    }
+
     #[test]
     fn linked_outputs_are_unlinked_before_a_compiler_writes_where_they_were() {
         let root = tempfile::tempdir().unwrap();
@@ -1663,6 +2300,152 @@ mod tests {
         assert_eq!(
             denormalize_output_text(&normalized, &receiving),
             format!("{0}/target/out/dep.txt\n{0}/target/other\n{0}/target/out/dep.txt\n{1}/managed-backup/keep\n{0}/src.rs\n", receiver.display(), storage.display()).as_bytes(),
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn write_readonly(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn clear_linked_outputs_removes_readonly_files_and_dll_implib_siblings_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let dll = root.path().join("serde_derive-abc.dll");
+        let implib = root.path().join("serde_derive-abc.dll.lib");
+        let dll_exp = root.path().join("serde_derive-abc.dll.exp");
+        let exp = root.path().join("serde_derive-abc.exp");
+        let upper_dll = root.path().join("UPPER.DLL");
+        let upper_implib = root.path().join("UPPER.DLL.lib");
+        let writable = root.path().join("ordinary.rlib");
+
+        std::fs::write(&dll, b"dll").unwrap();
+        write_readonly(&implib, b"implib");
+        write_readonly(&dll_exp, b"dll-exp");
+        write_readonly(&exp, b"exp");
+        std::fs::write(&upper_dll, b"upper-dll").unwrap();
+        write_readonly(&upper_implib, b"upper-implib");
+        std::fs::write(&writable, b"rlib").unwrap();
+
+        clear_linked_outputs([dll.as_path(), upper_dll.as_path(), writable.as_path()]);
+
+        assert!(dll.exists(), "writable dll is left alone");
+        assert!(upper_dll.exists(), "writable uppercase dll is left alone");
+        assert!(writable.exists(), "writable rlib is left alone");
+        assert!(!implib.exists(), "read-only .dll.lib sibling is removed");
+        assert!(!dll_exp.exists(), "read-only .dll.exp sibling is removed");
+        assert!(!exp.exists(), "read-only .exp sibling is removed");
+        assert!(
+            !upper_implib.exists(),
+            "read-only .DLL.lib sibling is removed"
+        );
+
+        write_readonly(&dll, b"dll-ro");
+        clear_linked_outputs([dll.as_path()]);
+        assert!(!dll.exists(), "read-only dll itself is removed");
+    }
+
+    #[test]
+    fn clear_linked_outputs_preserves_readonly_on_hardlinked_store_blob_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let store_blob = root.path().join("store-blob");
+        let output = root.path().join("out.rlib");
+        write_readonly(&store_blob, b"immutable-cache-object");
+        std::fs::hard_link(&store_blob, &output).unwrap();
+
+        clear_linked_outputs([output.as_path()]);
+
+        assert!(!output.exists(), "hard-linked output is removed");
+        assert_eq!(
+            std::fs::read(&store_blob).unwrap(),
+            b"immutable-cache-object"
+        );
+        assert!(
+            std::fs::metadata(&store_blob)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "shared store blob must stay read-only"
+        );
+    }
+
+    #[test]
+    fn persist_outputs_replaces_readonly_hardlink_without_mutating_store_blob_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let store_blob = root.path().join("store-blob");
+        let dest = root.path().join("out.rlib");
+        write_readonly(&store_blob, b"old-readonly");
+        std::fs::hard_link(&store_blob, &dest).unwrap();
+
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(staging.path()).unwrap();
+        std::io::Write::write_all(&mut temp, b"new-bytes").unwrap();
+        let staged = StagedOutputs {
+            directory: staging,
+            files: vec![(temp.into_temp_path(), dest.clone())],
+        };
+
+        persist_outputs(staged).expect("persist_outputs must replace read-only Windows file");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-bytes");
+        assert_eq!(std::fs::read(&store_blob).unwrap(), b"old-readonly");
+        assert!(
+            std::fs::metadata(&store_blob)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "shared store blob must stay read-only"
+        );
+    }
+
+    #[test]
+    fn persist_outputs_rolls_back_readonly_hardlink_without_mutating_store_blob_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let store_blob = root.path().join("store-blob");
+        write_readonly(&store_blob, b"immutable-cache-object");
+
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        let first_staged_path = staging.path().join("first-staged");
+        std::fs::hard_link(&store_blob, &first_staged_path).unwrap();
+        let first_temp = tempfile::TempPath::try_from_path(first_staged_path).unwrap();
+        let first_dest = root.path().join("first.rlib");
+
+        let mut second_temp = tempfile::NamedTempFile::new_in(staging.path()).unwrap();
+        std::io::Write::write_all(&mut second_temp, b"second").unwrap();
+        let second_dest = root.path().join("missing-dir").join("second.rlib");
+
+        let staged = StagedOutputs {
+            directory: staging,
+            files: vec![
+                (first_temp, first_dest.clone()),
+                (second_temp.into_temp_path(), second_dest),
+            ],
+        };
+
+        assert!(
+            persist_outputs(staged).is_err(),
+            "persist_outputs must fail when a later destination cannot be persisted"
+        );
+        assert!(
+            !first_dest.exists(),
+            "first read-only hard-linked output must be rolled back"
+        );
+        assert_eq!(
+            std::fs::read(&store_blob).unwrap(),
+            b"immutable-cache-object"
+        );
+        assert!(
+            std::fs::metadata(&store_blob)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "shared store blob must stay read-only after rollback"
         );
     }
 }

@@ -8,7 +8,14 @@ fn seed(
     packages: &BTreeSet<String>,
     donors: &[Donor],
 ) -> SeedOutcome {
-    super::seed(view, Path::new(""), profiles, packages, donors)
+    super::seed(
+        view,
+        Path::new(""),
+        profiles,
+        packages,
+        donors,
+        DatePolicy::new(crate::ar::ArDeterminism::Off, ZeroArDate::Set),
+    )
 }
 
 const LOCKFILE: &str = r#"
@@ -102,6 +109,13 @@ fn unit(profile: &Path, package: &str, hash: &str) -> PathBuf {
     permissions.set_readonly(true);
     std::fs::set_permissions(&rlib, permissions).unwrap();
     unit
+}
+
+fn exact(path: &str) -> Spelling {
+    Spelling {
+        text: path.to_owned(),
+        numbered: false,
+    }
 }
 
 fn donor(directory: &Path) -> Donor {
@@ -252,26 +266,408 @@ fn a_donor_profile_a_build_is_using_is_skipped() {
     assert!(!to.path().join("debug/build").exists());
 }
 
+/// Put a build-script launcher in `unit` that execs the mbx pinned under
+/// `identity`, as `install` leaves one where no shebang can name the binary.
+#[cfg(unix)]
+fn launcher(unit: &Path, identity: &str) -> PathBuf {
+    let launcher = unit.join("out/build_script_build");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nMBX_BUILD_SCRIPT_SHIM_PATH=\"$0\" exec \"$(dirname \"$0\")/../../../../.mbx-build-script-shims/{identity}/mbx\" \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    preserve_real(&launcher);
+    launcher
+}
+
+/// The compiled script mbx keeps beside the one it stands in for.
+fn preserve_real(launcher: &Path) {
+    std::fs::write(
+        crate::session::build_script_real_path(launcher),
+        b"compiled build script",
+    )
+    .unwrap();
+}
+
+/// The name this mbx is pinned under.
+fn running_identity() -> String {
+    crate::build_script::pinned_binary_identity(&std::env::current_exe().unwrap()).unwrap()
+}
+
+/// Pin `content` as the mbx binary `identity` names in `profile`.
+#[cfg(unix)]
+fn pin(profile: &Path, identity: &str, content: &[u8]) {
+    let pinned = profile
+        .join(".mbx-build-script-shims")
+        .join(identity)
+        .join("mbx");
+    std::fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+    std::fs::write(pinned, content).unwrap();
+}
+
+#[cfg(unix)]
 #[test]
-fn the_pinned_build_script_binary_comes_along() {
+fn a_copied_launcher_starts_the_running_mbx_and_not_the_donors() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
-    unit(&profile, "serde", "0123456789abcdef");
-    let pinned = profile.join(".mbx-build-script-shims/identity/mbx");
-    std::fs::create_dir_all(pinned.parent().unwrap()).unwrap();
-    std::fs::write(&pinned, b"mbx").unwrap();
+    let original = launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    crate::materialize::set_modified(&original, modified).unwrap();
+    pin(&profile, "0123abcd", b"an older mbx");
+    // A `build/` that was deleted, or a copy that was interrupted, leaves
+    // binaries behind, and one can have the name the donor's launcher uses.
+    let destination = to.path().join("debug");
+    pin(&destination, "0123abcd", b"an older mbx");
 
-    seed(
+    let outcome = seed(
         to.path(),
         &[PathBuf::from("debug")],
         &registry(),
         &[donor(from.path())],
     );
 
+    assert_eq!(outcome.units, 1);
+    let copied = destination.join("build/serde/0123456789abcdef/out/build_script_build");
+    let identity = running_identity();
     assert_eq!(
-        std::fs::read(to.path().join("debug/.mbx-build-script-shims/identity/mbx")).unwrap(),
-        b"mbx"
+        crate::build_script::pinned_identity(&copied).as_deref(),
+        Some(identity.as_str())
+    );
+    assert_eq!(pinned_len(&destination, &identity), running_len());
+    assert_eq!(
+        std::fs::metadata(&copied).unwrap().modified().unwrap(),
+        modified,
+        "Cargo reads this time for freshness"
+    );
+    assert_eq!(
+        crate::build_script::pinned_identity(&original).as_deref(),
+        Some("0123abcd"),
+        "the donor's launcher should be left as it was"
+    );
+}
+
+/// An mbx that could not install its launcher leaves a complete copy of
+/// itself at the build script's path.
+#[test]
+fn a_copied_complete_mbx_is_replaced_and_an_unwrapped_script_is_not() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let profile = from.path().join("debug");
+    let name = format!("build_script_build{}", std::env::consts::EXE_SUFFIX);
+    let wrapped = unit(&profile, "serde", "0123456789abcdef")
+        .join("out")
+        .join(&name);
+    std::fs::write(&wrapped, b"an older mbx").unwrap();
+    preserve_real(&wrapped);
+    let plain = unit(&profile, "serde", "fedcba9876543210")
+        .join("out")
+        .join(&name);
+    std::fs::write(&plain, b"compiled build script").unwrap();
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 2);
+    let units = to.path().join("debug/build/serde");
+    let replaced = std::fs::read(units.join("0123456789abcdef/out").join(&name)).unwrap();
+    #[cfg(unix)]
+    assert!(replaced.starts_with(b"#!"));
+    #[cfg(mbx_build_script_launcher)]
+    assert_eq!(
+        crate::build_script_launcher::trailer_identity(&replaced),
+        Some(running_identity().as_str())
+    );
+    assert_ne!(replaced, b"an older mbx");
+    assert_eq!(
+        std::fs::read(units.join("fedcba9876543210/out").join(&name)).unwrap(),
+        b"compiled build script"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unit_whose_launcher_cannot_be_given_a_binary_is_not_copied() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let profile = from.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    // A file where the pinned binaries go, so none can be put there.
+    let destination = to.path().join("debug");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join(".mbx-build-script-shims"), b"").unwrap();
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 0);
+    assert!(!destination.join("build/serde/0123456789abcdef").exists());
+    assert!(
+        std::fs::read_dir(&destination)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().contains(STAGING_SUFFIX)),
+        "the unit left out should leave no staging directory"
+    );
+}
+
+/// Put a build-script launcher where Cargo before 1.100 runs one, naming the
+/// mbx pinned under `identity` in `root` outright, as `install` does when a
+/// shebang can.
+#[cfg(unix)]
+fn shebang_launcher(profile: &Path, unit: &str, root: &Path, identity: &str) -> PathBuf {
+    let launcher = profile.join("build").join(unit).join("build-script-build");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!{}/.mbx-build-script-shims/{identity}/mbx\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    // The compiled script mbx keeps beside it is not a launcher.
+    std::fs::write(
+        launcher.with_file_name("build-script-build.mbx-real"),
+        b"compiled build script",
+    )
+    .unwrap();
+    launcher
+}
+
+/// The size of what `profile` pins under `identity`, if it pins anything.
+#[cfg(unix)]
+fn pinned_len(profile: &Path, identity: &str) -> Option<u64> {
+    let pinned = profile
+        .join(".mbx-build-script-shims")
+        .join(identity)
+        .join("mbx");
+    std::fs::metadata(pinned)
+        .ok()
+        .map(|metadata| metadata.len())
+}
+
+/// The size of the binary a repair pins: the one running it.
+#[cfg(unix)]
+fn running_len() -> Option<u64> {
+    let running = std::env::current_exe().unwrap();
+    Some(std::fs::metadata(running).unwrap().len())
+}
+
+/// `Swatinem/rust-cache` saves a profile's `build`, `.fingerprint` and `deps`
+/// and nothing beside them, so the next job's profile has the launchers and
+/// neither the binaries they exec nor the record of where the profile was.
+#[cfg(unix)]
+#[test]
+fn a_profile_restored_without_its_pinned_binaries_gets_them_back() {
+    let target = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let profile = target.path().join("debug");
+    // One launcher in each layout, and of each kind.
+    let nested = launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let flat = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let written = std::fs::read_to_string(&flat).unwrap();
+
+    repair_all_launchers(target.path(), &[PathBuf::from("debug")]);
+
+    for identity in ["0123abcd", "89ef4567"] {
+        assert_eq!(
+            pinned_len(&profile, identity),
+            running_len(),
+            "the running mbx should be pinned as {identity}"
+        );
+    }
+    assert_eq!(
+        crate::build_script::pinned_identity(&nested).as_deref(),
+        Some("0123abcd")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&flat).unwrap(),
+        written,
+        "a launcher that already names this profile is not rewritten"
+    );
+    assert_eq!(
+        std::fs::read(profile.join(LAUNCHER_ROOT_MARKER)).ok(),
+        launcher_root(&profile),
+        "the profile should be recorded as repaired where it is"
+    );
+}
+
+/// A cache step can also restore the pruned profile somewhere other than
+/// where it was saved, below a target triple as well as directly.
+#[cfg(unix)]
+#[test]
+fn a_profile_restored_elsewhere_without_its_pinned_binaries_is_repaired() {
+    let target = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let profile = target.path().join("x86_64-unknown-linux-gnu/release");
+    let saved = Path::new("/somewhere/else/target/x86_64-unknown-linux-gnu/release");
+    let script = shebang_launcher(&profile, "libc-fedcba9876543210", saved, "89ef4567");
+
+    repair_all_launchers(target.path(), &[]);
+
+    let launcher = std::fs::read_to_string(&script).unwrap();
+    let interpreter = Path::new(launcher.strip_prefix("#!").unwrap().trim_end());
+    assert!(
+        interpreter.starts_with(&profile),
+        "the launcher should name this profile: {launcher:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(interpreter).ok().map(|file| file.len()),
+        running_len(),
+        "the running mbx should be pinned where the launcher names it"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_binary_a_profile_still_pins_is_kept_when_another_is_missing() {
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    launcher(&unit(&profile, "serde", "fedcba9876543210"), "89ef4567");
+    pin(&profile, "0123abcd", b"the mbx that built it");
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(
+        std::fs::read(profile.join(".mbx-build-script-shims/0123abcd/mbx")).unwrap(),
+        b"the mbx that built it"
+    );
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+}
+
+/// A unit directory that cannot be listed may hold a launcher. Recording the
+/// profile as repaired would keep the next build from looking there again.
+#[cfg(unix)]
+#[test]
+fn a_unit_that_cannot_be_listed_leaves_the_profile_to_be_repaired_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let hidden = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let closed = hidden.parent().unwrap();
+    // A restore that kept the record of a repaired profile and not the
+    // binaries: the record must not outlive a repair that stops halfway.
+    let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::write(&marker, launcher_root(&profile).unwrap()).unwrap();
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let listable = std::fs::read_dir(closed).is_ok();
+
+    repair_launchers(&profile, true);
+    let (listed, recorded) = (pinned_len(&profile, "0123abcd"), marker.exists());
+    // Reopened before anything is asserted, so the directory can be removed.
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if listable {
+        eprintln!("skipped: this user can list a directory with no permissions");
+        return;
+    }
+
+    assert_eq!(
+        listed,
+        running_len(),
+        "a launcher that was found should still be repaired"
+    );
+    assert!(
+        !recorded,
+        "a profile with an unlisted unit is not known to be repaired"
+    );
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+    assert!(marker.exists());
+}
+
+/// A build script that cannot be read may be a launcher, so it holds the
+/// record back as an unlisted directory does.
+#[cfg(unix)]
+#[test]
+fn a_build_script_that_cannot_be_read_leaves_the_profile_to_be_repaired_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let closed = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&closed).is_ok();
+
+    repair_launchers(&profile, true);
+    let (read, recorded) = (pinned_len(&profile, "0123abcd"), marker.exists());
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        eprintln!("skipped: this user can read a file with no permissions");
+        return;
+    }
+
+    assert_eq!(
+        read,
+        running_len(),
+        "a launcher that was read should still be repaired"
+    );
+    assert!(
+        !recorded,
+        "a profile with an unread build script is not known to be repaired"
+    );
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+    assert!(marker.exists());
+}
+
+/// Every directory below a target directory is looked at, so one that holds
+/// no launcher has to come through untouched: a profile built without mbx, or
+/// with build-script caching off, and whatever else has a `build` in it.
+#[cfg(unix)]
+#[test]
+fn a_profile_with_no_launchers_is_left_as_it_was() {
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    let compiled = unit(&profile, "serde", "0123456789abcdef").join("out/build_script_build");
+    std::fs::write(&compiled, b"a build script mbx never replaced").unwrap();
+    let flat = profile.join("build/libc-fedcba9876543210/build-script-build");
+    std::fs::create_dir_all(flat.parent().unwrap()).unwrap();
+    std::fs::write(&flat, b"#!/bin/sh\nexec /usr/bin/true\n").unwrap();
+    // A launcher's text somewhere Cargo never runs a build script from.
+    let output = profile.join("build/libc-0000000000000000/out/vendor/build-script-build");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    std::fs::write(
+        &output,
+        "#!/elsewhere/.mbx-build-script-shims/89ef4567/mbx\n",
+    )
+    .unwrap();
+
+    repair_all_launchers(target.path(), &[PathBuf::from("debug")]);
+
+    assert_eq!(
+        std::fs::read_dir(&profile)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>(),
+        ["build"],
+        "nothing should be added to a profile with no launcher to repair"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "#!/elsewhere/.mbx-build-script-shims/89ef4567/mbx\n"
     );
 }
 
@@ -421,12 +817,85 @@ fn a_target_triple_the_donor_built_is_seeded_too() {
 }
 
 #[test]
+fn a_target_triple_directory_cargo_tagged_is_seeded() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    // A target chosen by `build.target` is in no argument, and Cargo tags the
+    // directory it creates for it.
+    let triple = from.path().join("x86_64-unknown-linux-gnu");
+    unit(&triple.join("debug"), "serde", "fedcba9876543210");
+    std::fs::write(
+        triple.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    // A seed interrupted before it tagged the directory left this behind.
+    std::fs::create_dir_all(to.path().join("x86_64-unknown-linux-gnu/debug")).unwrap();
+
+    let abandoned = to
+        .path()
+        .join("x86_64-unknown-linux-gnu")
+        .join(format!(".CACHEDIR.TAG{STAGING_SUFFIX}1"));
+    std::fs::write(&abandoned, "").unwrap();
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 2);
+    assert!(
+        to.path()
+            .join("x86_64-unknown-linux-gnu/debug/build/serde/fedcba9876543210")
+            .is_dir()
+    );
+    assert!(
+        to.path()
+            .join("x86_64-unknown-linux-gnu/CACHEDIR.TAG")
+            .is_file()
+    );
+    assert!(!abandoned.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_tagged_is_left_for_cargo_to_create() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    let triple = from.path().join("x86_64-unknown-linux-gnu");
+    unit(&triple.join("debug"), "serde", "fedcba9876543210");
+    let tag = triple.join("CACHEDIR.TAG");
+    std::fs::write(&tag, "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+    std::fs::set_permissions(&tag, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it regardless.
+    if std::fs::read(&tag).is_ok() {
+        return;
+    }
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 1);
+    assert!(!to.path().join("x86_64-unknown-linux-gnu").exists());
+}
+
+#[test]
 fn a_nested_target_directory_in_the_donor_is_not_mirrored() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     unit(&from.path().join("debug"), "serde", "0123456789abcdef");
-    // `cargo build --target-dir target/nested`: Cargo tags the directory it
-    // creates, which a target triple directory never carries.
+    // `cargo build --target-dir target/nested`: Cargo keeps its compiler
+    // record at the root of a target directory.
     let nested = from.path().join("nested");
     unit(&nested.join("debug"), "serde", "fedcba9876543210");
     std::fs::write(
@@ -434,6 +903,8 @@ fn a_nested_target_directory_in_the_donor_is_not_mirrored() {
         "Signature: 8a477f597d28d172789f06886806bc55",
     )
     .unwrap();
+
+    std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
 
     let outcome = seed(
         to.path(),
@@ -463,6 +934,7 @@ fn a_lane_is_seeded_from_the_same_lane_in_the_donor() {
         &[PathBuf::from("debug")],
         &registry(),
         &[donor(from.path())],
+        DatePolicy::new(crate::ar::ArDeterminism::Off, ZeroArDate::Set),
     );
 
     assert_eq!(outcome.units, 1);
@@ -879,9 +1351,25 @@ fn a_donor_path_deep_in_a_large_output_file_is_found() {
     contents.splice(at..at, b"/donor/checkout/target".iter().copied());
     std::fs::write(directory.path().join("big.bin"), contents).unwrap();
 
-    let found = donor_path_in_files(directory.path(), &["/donor/checkout/target".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact("/donor/checkout/target")]);
 
     assert_eq!(found.as_deref(), Some("/donor/checkout/target"));
+}
+
+#[test]
+fn binary_output_preserves_split_unicode_and_lossy_donor_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("binary");
+    for (raw, expected) in [
+        ("/é/out".as_bytes(), "/é/out"),
+        (b"/\xff/out".as_slice(), "/\u{fffd}/out"),
+    ] {
+        let mut contents = vec![0xfe; SCAN_CHUNK - 2];
+        contents.extend_from_slice(raw);
+        std::fs::write(&file, contents).unwrap();
+        let found = donor_path_in_files(directory.path(), &[exact(expected)]);
+        assert_eq!(found.as_deref(), Some(expected));
+    }
 }
 
 #[test]
@@ -893,7 +1381,7 @@ fn a_donor_path_spelled_with_forward_slashes_is_found() {
     )
     .unwrap();
 
-    let found = donor_path_in_files(directory.path(), &[r"C:\work\donor\target".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact(r"C:\work\donor\target")]);
 
     assert!(found.is_some());
 }
@@ -905,7 +1393,7 @@ fn output_past_the_scan_budget_keeps_the_unit_out() {
     let handle = std::fs::File::create(&file).unwrap();
     handle.set_len(SCAN_BUDGET + 1).unwrap();
 
-    let found = donor_path_in_files(directory.path(), &["/donor".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact("/donor")]);
 
     assert!(found.is_some_and(|reason| reason.contains("scan budget")));
 }
@@ -927,4 +1415,487 @@ fn a_donor_path_in_stdout_spelled_with_forward_slashes_is_found() {
     };
 
     assert!(foreign_path_in_output(&unit, &donor).is_some());
+}
+
+/// A compiler record as Cargo writes it, with one probe per `(key, success)`.
+fn compiler_record(fingerprint: u64, probes: &[(&str, bool)]) -> Vec<u8> {
+    let outputs: serde_json::Map<_, _> = probes
+        .iter()
+        .map(|(key, success)| {
+            let output = serde_json::json!({
+                "success": success,
+                "status": if *success { "" } else { "exit status: 1" },
+                "code": if *success { 0 } else { 1 },
+                "stdout": format!("answer to {key}"),
+                "stderr": "",
+            });
+            (key.to_string(), output)
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "rustc_fingerprint": fingerprint,
+        "outputs": outputs,
+        "successes": {},
+    }))
+    .unwrap()
+}
+
+fn read_record(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_target_directory_without_a_compiler_record_takes_a_donors() {
+    let older = tempfile::tempdir().unwrap();
+    let recent = tempfile::tempdir().unwrap();
+    let without = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        older.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("11", true)]),
+    )
+    .unwrap();
+    // The largest fingerprint Cargo can write has to survive the copy.
+    let recent_record = compiler_record(u64::MAX, &[("21", true), ("22", true)]);
+    std::fs::write(recent.path().join(COMPILER_RECORD), &recent_record).unwrap();
+
+    // Donors arrive most recent first; one with no record is passed over.
+    let donors = [
+        donor(without.path()),
+        donor(recent.path()),
+        donor(older.path()),
+    ];
+    assert!(seed_compiler_record(to.path(), Path::new(""), &donors));
+
+    assert_eq!(
+        read_record(&to.path().join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&recent_record).unwrap()
+    );
+    let left: Vec<_> = std::fs::read_dir(to.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(COMPILER_RECORD)]);
+}
+
+#[test]
+fn a_probe_that_failed_in_the_donor_is_asked_again() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        from.path().join(COMPILER_RECORD),
+        compiler_record(7, &[("1", true), ("2", false), ("3", true)]),
+    )
+    .unwrap();
+
+    assert!(seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &[donor(from.path())]
+    ));
+
+    // Cargo replays a recorded failure without running rustc, so only what
+    // succeeded may follow into a new checkout.
+    assert_eq!(
+        read_record(&to.path().join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&compiler_record(
+            7,
+            &[("1", true), ("3", true)]
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
+fn a_record_with_nothing_to_offer_is_passed_over_for_the_next_donor() {
+    let failed = tempfile::tempdir().unwrap();
+    let garbled = tempfile::tempdir().unwrap();
+    let other_shape = tempfile::tempdir().unwrap();
+    let usable = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        failed.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("1", false)]),
+    )
+    .unwrap();
+    std::fs::write(garbled.path().join(COMPILER_RECORD), b"{ not json").unwrap();
+    std::fs::write(
+        other_shape.path().join(COMPILER_RECORD),
+        b"{\"outputs\": 3}",
+    )
+    .unwrap();
+    let usable_record = compiler_record(2, &[("9", true)]);
+    std::fs::write(usable.path().join(COMPILER_RECORD), &usable_record).unwrap();
+
+    let all_unusable = [
+        donor(failed.path()),
+        donor(garbled.path()),
+        donor(other_shape.path()),
+    ];
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &all_unusable
+    ));
+    assert_eq!(std::fs::read_dir(to.path()).unwrap().count(), 0);
+
+    let donors = [
+        donor(failed.path()),
+        donor(garbled.path()),
+        donor(other_shape.path()),
+        donor(usable.path()),
+    ];
+    assert!(seed_compiler_record(to.path(), Path::new(""), &donors));
+    assert_eq!(
+        read_record(&to.path().join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&usable_record).unwrap()
+    );
+}
+
+#[test]
+fn a_compiler_record_cargo_already_wrote_is_kept() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        from.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("1", true)]),
+    )
+    .unwrap();
+    std::fs::write(to.path().join(COMPILER_RECORD), b"own").unwrap();
+
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &[donor(from.path())]
+    ));
+
+    assert_eq!(
+        std::fs::read(to.path().join(COMPILER_RECORD)).unwrap(),
+        b"own"
+    );
+}
+
+#[test]
+fn a_lane_takes_the_compiler_record_of_the_same_lane() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(from.path().join("check")).unwrap();
+    std::fs::write(
+        from.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("1", true)]),
+    )
+    .unwrap();
+    let check_record = compiler_record(1, &[("2", true)]);
+    std::fs::write(
+        from.path().join("check").join(COMPILER_RECORD),
+        &check_record,
+    )
+    .unwrap();
+    let donors = [donor(from.path())];
+
+    // Cargo tags a target directory only when it creates it, so a lane that
+    // is not there yet is left for Cargo to create.
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new("check"),
+        &donors
+    ));
+    assert!(!to.path().join("check").exists());
+
+    std::fs::create_dir_all(to.path().join("check")).unwrap();
+    assert!(seed_compiler_record(to.path(), Path::new("check"), &donors));
+    assert_eq!(
+        read_record(&to.path().join("check").join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&check_record).unwrap()
+    );
+    assert!(
+        !to.path().join(COMPILER_RECORD).exists(),
+        "a lane's build should leave the build's own record alone"
+    );
+}
+
+fn msvc_policy(set: bool) -> DatePolicy {
+    DatePolicy::new(
+        crate::ar::ArDeterminism::Auto,
+        if set {
+            ZeroArDate::Set
+        } else {
+            ZeroArDate::Unset
+        },
+    )
+}
+
+#[test]
+fn the_expected_dates_follow_the_receiving_policy() {
+    use crate::ar::DateState::{Kept, Rewritten};
+    let debug = Path::new("x86_64-pc-windows-msvc/debug");
+    let release = Path::new("x86_64-pc-windows-msvc/release");
+    assert_eq!(
+        msvc_policy(false).expectation(debug),
+        DateExpectation::State(Rewritten)
+    );
+    assert_eq!(
+        msvc_policy(false).expectation(release),
+        DateExpectation::State(Kept)
+    );
+    assert_eq!(
+        msvc_policy(true).expectation(debug),
+        DateExpectation::State(Kept)
+    );
+    assert_eq!(
+        DatePolicy::new(crate::ar::ArDeterminism::Always, ZeroArDate::Unset).expectation(release),
+        DateExpectation::State(Rewritten)
+    );
+    assert_eq!(
+        msvc_policy(false).expectation(Path::new("x86_64-pc-windows-msvc/custom")),
+        DateExpectation::Unknown
+    );
+    assert_eq!(
+        msvc_policy(false).expectation(Path::new("x86_64-unknown-linux-gnu/debug")),
+        DateExpectation::NotApplicable
+    );
+}
+
+#[test]
+fn a_unit_with_archives_is_copied_only_when_its_record_agrees() {
+    use crate::ar::DateState::{Kept, Rewritten};
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    assert!(
+        DateExpectation::Unknown.accepts(&out),
+        "no archives to disagree"
+    );
+    std::fs::write(
+        out.join("a.lib"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    assert!(DateExpectation::NotApplicable.accepts(&out));
+    assert!(!DateExpectation::Unknown.accepts(&out));
+    assert!(
+        !DateExpectation::State(Rewritten).accepts(&out),
+        "no record"
+    );
+    let names = crate::ar::rewrite_out_dir(&out).unwrap();
+    crate::ar::write_record(&out, Rewritten, &names).unwrap();
+    assert!(DateExpectation::State(Rewritten).accepts(&out));
+    assert!(!DateExpectation::State(Kept).accepts(&out));
+}
+
+#[test]
+fn zero_ar_date_counts_from_the_environment_config_and_arguments() {
+    let workspace = tempfile::tempdir().unwrap();
+    let detect = |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        DatePolicy::detect("auto", workspace.path(), &arguments).zero_ar_date
+    };
+    // The process environment is shared with other tests, so only the
+    // configuration sources are exercised here.
+    if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
+        return;
+    }
+    assert_ne!(detect(&["build"]), ZeroArDate::Set);
+    // A mention is not known to be a setting.
+    let uncertain = ZeroArDate::Uncertain;
+    assert_eq!(
+        detect(&["build", "--config", "env.ZERO_AR_DATE=\"1\""]),
+        uncertain
+    );
+    assert_eq!(
+        detect(&["build", "--config=env.ZERO_AR_DATE=\"1\""]),
+        uncertain
+    );
+    let extra = workspace.path().join("extra.toml");
+    std::fs::write(&extra, "[env]\nZERO_AR_DATE = \"1\"\n").unwrap();
+    assert_eq!(
+        detect(&["build", "--config", extra.to_str().unwrap()]),
+        uncertain
+    );
+    std::fs::write(&extra, "include = [\"more.toml\"]\n").unwrap();
+    assert_eq!(
+        detect(&["build", "--config", extra.to_str().unwrap()]),
+        uncertain
+    );
+    std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".cargo/config.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(detect(&["build"]), uncertain);
+}
+
+#[test]
+fn zero_ar_date_matching_is_case_insensitive_on_windows() {
+    assert!(config_mentions_zero_ar_date("zero_ar_date = \"1\"", true));
+    assert!(config_mentions_zero_ar_date("Zero_Ar_Date = \"1\"", true));
+    assert!(!config_mentions_zero_ar_date("zero_ar_date = \"1\"", false));
+    assert!(config_mentions_zero_ar_date("ZERO_AR_DATE = \"1\"", false));
+
+    let workspace = tempfile::tempdir().unwrap();
+    let detect_with = |arguments: &[&str], case_insensitive: bool| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        DatePolicy::detect_with("auto", workspace.path(), &arguments, case_insensitive).zero_ar_date
+    };
+    if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
+        return;
+    }
+
+    let baseline_unset = detect_with(&["build"], false) == ZeroArDate::Unset;
+
+    assert_eq!(
+        detect_with(&["build", "--config", "env.zero_ar_date=\"1\""], true),
+        ZeroArDate::Uncertain
+    );
+    if baseline_unset {
+        assert_eq!(
+            detect_with(&["build", "--config", "env.zero_ar_date=\"1\""], false),
+            ZeroArDate::Unset
+        );
+    }
+
+    std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".cargo/config.toml"),
+        "[env]\nzero_ar_date = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(detect_with(&["build"], true), ZeroArDate::Uncertain);
+    if baseline_unset {
+        assert_eq!(detect_with(&["build"], false), ZeroArDate::Unset);
+    }
+}
+
+#[test]
+fn an_uncertain_policy_copies_no_run_with_archives() {
+    let policy = DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Uncertain);
+    assert_eq!(
+        policy.expectation(Path::new("x86_64-pc-windows-msvc/debug")),
+        DateExpectation::Unknown
+    );
+}
+
+#[test]
+fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
+    let from = tempfile::tempdir().unwrap();
+    let profile = PathBuf::from("x86_64-pc-windows-msvc/debug");
+    let donor_profile = from.path().join(&profile);
+    // A compiled unit's `out` holds an `.rlib`, which is an archive too, and
+    // is not a build-script run.
+    let compiled = unit(&donor_profile, "serde", "aaaaaaaaaaaaaaaa");
+    std::fs::write(
+        compiled.join("out/libx.rlib.a"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    let run = unit(&donor_profile, "serde", "bbbbbbbbbbbbbbbb");
+    std::fs::create_dir_all(run.join("run")).unwrap();
+    std::fs::write(
+        run.join("out/foo.lib"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    let seed_into = |to: &Path| {
+        super::seed(
+            to,
+            Path::new(""),
+            std::slice::from_ref(&profile),
+            &registry(),
+            &[donor(from.path())],
+            DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Unset),
+        )
+    };
+    let copied = |to: &Path, hash: &str| {
+        to.join(&profile)
+            .join("build/serde")
+            .join(hash)
+            .join("fingerprint")
+            .is_dir()
+    };
+
+    // The run has no record, so only the compiled unit comes across.
+    let first = tempfile::tempdir().unwrap();
+    assert_eq!(seed_into(first.path()).units, 1);
+    assert!(copied(first.path(), "aaaaaaaaaaaaaaaa"));
+    assert!(!copied(first.path(), "bbbbbbbbbbbbbbbb"));
+
+    // Rewritten dates under a policy that rewrites are copied.
+    let names = crate::ar::rewrite_out_dir(&run.join("out")).unwrap();
+    crate::ar::write_record(&run.join("out"), crate::ar::DateState::Rewritten, &names).unwrap();
+    let second = tempfile::tempdir().unwrap();
+    assert_eq!(seed_into(second.path()).units, 2);
+    assert!(copied(second.path(), "bbbbbbbbbbbbbbbb"));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_earlier_short_name_of_a_donor_in_stdout_is_found() {
+    let from = tempfile::tempdir().unwrap();
+    let checkout = from.path().join("donor-checkout-one");
+    std::fs::create_dir(&checkout).unwrap();
+    let Some(short) = crate::util::short_spelling(&checkout) else {
+        eprintln!("skipped: this volume has no 8.3 names");
+        return;
+    };
+    let unit = from.path().join("unit");
+    std::fs::create_dir_all(unit.join("run")).unwrap();
+    std::fs::write(
+        unit.join("run/stdout"),
+        format!("cargo:include={}\\target\\include\n", short.display()),
+    )
+    .unwrap();
+    let donor = Donor {
+        workspace_root: checkout.clone(),
+        ..donor(&from.path().join("managed"))
+    };
+
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+    std::fs::remove_dir(&checkout).unwrap();
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+
+    // Another directory takes the name, so the checkout gets a new one.
+    std::fs::create_dir(from.path().join("donor-checkout-two")).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    assert_ne!(crate::util::short_spelling(&checkout), Some(short));
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+}
+
+#[test]
+fn a_short_name_start_needs_the_number_that_follows() {
+    let start = Spelling {
+        text: r"C:\work\CH".to_owned(),
+        numbered: true,
+    };
+    let names = |text: &str| names_spelling(text.as_bytes(), &start);
+    assert!(names(r"cargo:root=C:\work\CHECKO~2\target"));
+    assert!(names(r"C:\work\CHANGES C:\work\CH1A2B~1"));
+    assert!(!names(r"C:\work\CHANGES\PROGRA~1"));
+    // Nothing is known of a name that starts outside ASCII, and a neighbour
+    // with a long name is still not it.
+    let unknown = Spelling {
+        text: r"C:\work\".to_owned(),
+        numbered: true,
+    };
+    assert!(!names_spelling(br"C:\work\tools\bin", &unknown));
+    assert!(names_spelling(br"C:\work\_CHECK~1\bin", &unknown));
+}
+
+#[test]
+fn a_numbered_short_name_split_across_chunks_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = Spelling {
+        text: r"C:\work\CH".to_owned(),
+        numbered: true,
+    };
+    let path = br"C:\work\CHECKO~2\target";
+    for before in 1..path.len() {
+        let mut content = vec![b'x'; SCAN_CHUNK - before];
+        content.extend_from_slice(path);
+        std::fs::write(directory.path().join("file"), content).unwrap();
+        assert!(
+            donor_path_in_files(directory.path(), std::slice::from_ref(&start)).is_some(),
+            "{before} bytes before the boundary"
+        );
+    }
 }

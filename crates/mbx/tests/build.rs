@@ -65,8 +65,22 @@ impl Drop for BuildChildGuard {
     }
 }
 
+#[path = "build/baseline_state.rs"]
+mod baseline_state;
+#[path = "build/out_dir_state.rs"]
+mod out_dir_state;
+#[cfg(unix)]
+#[path = "build/restored_binaries.rs"]
+mod restored_binaries;
 #[path = "build/semantic_oracle.rs"]
 mod semantic_oracle;
+#[path = "build/shared_state.rs"]
+mod shared_state;
+#[cfg(unix)]
+#[path = "build/store_hardlink.rs"]
+mod store_hardlink;
+#[path = "build/store_reserve.rs"]
+mod store_reserve;
 mod support;
 
 /// Run `command`, failing with the last lines it printed if it has not finished
@@ -225,6 +239,31 @@ fn inherited_toolchain_cargo_uses_its_absolute_rustc() {
             line.contains("--crate-name fixture") && line.contains(rustc.to_string_lossy().as_ref())
         }),
         "a plain launch did not pass Cargo's toolchain rustc: {stderr}"
+    );
+}
+
+/// `cargo run` gives the program every argument from its first one on, so an
+/// option there that Cargo also has is the program's. The build keeps its
+/// cache session, which writes the report a plain launch does not, and Cargo
+/// is never asked to read the file the program's option names.
+#[test]
+fn a_run_programs_own_config_option_keeps_the_cache_session() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    std::fs::write(
+        project.path().join("src/main.rs"),
+        "fn main() {\n    let arguments: Vec<_> = std::env::args().skip(1).collect();\n    \
+         assert_eq!(arguments, [\"generate\", \"--config\", \"bindings.toml\"]);\n}\n",
+    )
+    .unwrap();
+    cargo_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("report.json"),
+        &["run", "--offline", "generate", "--config", "bindings.toml"],
+        &[],
     );
 }
 
@@ -570,6 +609,82 @@ fn a_cargo_alias_for_fix_compiles_its_primary_unit_through_the_cache() {
     );
 }
 
+/// `cargo clippy --fix` runs clippy-driver on the crates it fixes without the
+/// shim, so outputs an earlier hit linked read-only have to be writable before
+/// Cargo starts.
+#[test]
+fn clippy_fix_rewrites_outputs_a_cache_hit_restored() {
+    if !Command::new(cargo())
+        .args(["clippy", "--version"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_project(first.path());
+    write_project(second.path());
+    let clippy = |project: &Path, report: &str, arguments: &[&str]| {
+        cargo_with(
+            project,
+            store.path(),
+            &reports.path().join(report),
+            arguments,
+            &[],
+        )
+    };
+
+    clippy(first.path(), "cold.json", &["clippy", "--offline"]);
+    let (warm, _) = clippy(second.path(), "warm.json", &["clippy", "--offline"]);
+    assert!(count(&warm, "hits") > 0, "clippy should restore: {warm}");
+    // A reflink restores a writable file, so make every filesystem start from
+    // the read-only output a hard link leaves.
+    // Clippy builds in a lane of its own below the target.
+    let mut pending = vec![second.path().join("target")];
+    let mut readonly = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "rmeta")
+            {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&path, permissions).unwrap();
+                readonly += 1;
+            }
+        }
+    }
+    assert!(readonly > 0, "clippy should leave metadata in the target");
+    // A build in the profile the lane left must not hold the lane up.
+    let profile = second.path().join("target/debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    let lock = std::fs::File::create(profile.join(".cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (finished, done) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let waited = done
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_err();
+        drop(lock);
+        waited
+    });
+    // Fails the run itself if the restored metadata is still read-only.
+    clippy(
+        second.path(),
+        "fix.json",
+        &["clippy", "--offline", "--fix", "--allow-no-vcs"],
+    );
+    finished.send(()).unwrap();
+    assert!(!watchdog.join().unwrap(), "the fix waited for target/debug");
+}
+
 #[cfg(unix)]
 #[test]
 fn rustc_workspace_wrapper_is_preserved_without_becoming_the_compiler() {
@@ -846,9 +961,13 @@ fn build(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
 }
 
 fn document(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
+    document_with(project, store, report, &["doc", "--offline", "--no-deps"])
+}
+
+fn document_with(project: &Path, store: &Path, report: &Path, args: &[&str]) -> serde_json::Value {
     let output = mbx_command()
         .current_dir(project)
-        .args(["doc", "--offline", "--no-deps"])
+        .args(args)
         .env("MBX_CACHE_DIR", store)
         .env("MBX_STATS_REPORT", report)
         .env("MBX_GC_AUTO", "0")
@@ -942,6 +1061,7 @@ fn isolated_cargo_command(
         .env_remove("MBX_SHARE_WORKSPACE_ROOT")
         .env_remove("MBX_BUILD_SCRIPT_EXECUTION")
         .env_remove("MBX_LEARNED_INCREMENTAL")
+        .env_remove("MBX_BASELINE_PRIMARY_ONLY")
         .env_remove("MBX_VERIFY")
         .env_remove("MBX_VERIFY_SAMPLE_RATE")
         // Native links are cached by default and several counts here include
@@ -1236,6 +1356,197 @@ fn rustdoc_pages_restore_and_rebuild_the_shared_index() {
     let changed_page =
         std::fs::read_to_string(changed.path().join("target/doc/base/index.html")).unwrap();
     assert!(changed_page.contains("changed workspace documentation"));
+}
+
+#[test]
+fn proc_macro_documentation_is_cached_and_listed_in_the_shared_index() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for project in [first.path(), second.path()] {
+        write_dependent_project(project);
+        std::fs::write(
+            project.join("base/Cargo.toml"),
+            "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("base/src/lib.rs"), "//! A macro crate.\n").unwrap();
+        // Unrelated crates, so nothing is compiled and every count below is a
+        // documentation run.
+        std::fs::write(
+            project.join("above/Cargo.toml"),
+            "[package]\nname = \"above\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("above/src/lib.rs"), "pub fn value() {}\n").unwrap();
+        generate_lockfile(project);
+    }
+
+    let cold = document(
+        first.path(),
+        store.path(),
+        &reports.path().join("cold-doc.json"),
+    );
+    assert_eq!(count(&cold, "misses"), 2, "{cold}");
+    let warm = document(
+        second.path(),
+        store.path(),
+        &reports.path().join("warm-doc.json"),
+    );
+
+    assert_eq!(
+        count(&warm, "hits"),
+        2,
+        "both crates should restore: {warm}"
+    );
+    assert_eq!(count(&warm, "misses"), 0, "{warm}");
+    assert!(
+        warm["bypasses"].get("rustdoc").is_none(),
+        "a proc-macro crate should be cached: {warm}"
+    );
+    let index = std::fs::read_to_string(second.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
+}
+
+#[test]
+fn documentation_arguments_in_a_response_file_are_cached_by_their_contents() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // Outside the project, so only the arguments can carry it into the key.
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    for name in ["first", "second"] {
+        std::fs::write(&response_file, format!("--cfg\n{name}\n")).unwrap();
+        // A project of its own, so Cargo has nothing it considers fresh.
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::write(
+            project.path().join("src/lib.rs"),
+            "#[cfg(first)]\npub fn first() {}\n#[cfg(second)]\npub fn second() {}\n",
+        )
+        .unwrap();
+        let report = reports.path().join(format!("{name}.json"));
+        let output = mbx_command()
+            .current_dir(project.path())
+            .args(["doc", "--offline", "--no-deps"])
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_STATS_REPORT", &report)
+            .env("MBX_GC_AUTO", "0")
+            // Encoded, so a space in the path cannot split the argument.
+            .env(
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                format!("@{}", response_file.display()),
+            )
+            .env_remove("RUSTDOCFLAGS")
+            .env_remove("MBX_SOCKET")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .expect("mbx should run");
+        assert!(
+            output.status.success(),
+            "documentation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+        let pages = std::fs::read_dir(project.path().join("target/doc"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join(format!("fn.{name}.html")).is_file());
+        assert!(pages.is_some(), "the {name} function should be documented");
+    }
+}
+
+#[test]
+fn a_literal_at_value_in_a_response_file_survives_finalize() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    write_project(project.path());
+    // A file whose name begins with `@`, which only a response file can name.
+    std::fs::write(project.path().join("@header.html"), "<meta name=\"at\">").unwrap();
+    std::fs::write(&response_file, "--html-in-header\n@header.html\n").unwrap();
+    let report = reports.path().join("doc.json");
+    let output = mbx_command()
+        .current_dir(project.path())
+        .args(["doc", "--offline", "--no-deps"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_STATS_REPORT", &report)
+        .env("MBX_GC_AUTO", "0")
+        .env(
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            format!("@{}", response_file.display()),
+        )
+        .env_remove("RUSTDOCFLAGS")
+        .env_remove("MBX_SOCKET")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("mbx should run");
+
+    assert!(
+        output.status.success(),
+        "documentation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+    assert_eq!(count(&stats, "misses"), 1, "{stats}");
+}
+
+#[cfg(unix)]
+#[test]
+fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/lib.rs"),
+        "//! See [base::value].\npub fn doubled() -> u32 { base::value() * 2 }\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("README.md", project.path().join("LINKED.md")).unwrap();
+
+    // With dependencies, so Cargo documents `base` before `above` looks for its
+    // pages. `--no-deps` leaves the two unordered.
+    let stats = document_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("doc.json"),
+        &["doc", "--offline"],
+    );
+
+    assert_eq!(stats["bypasses"]["rustdoc"], 2, "{stats}");
+    let page = std::fs::read_to_string(project.path().join("target/doc/above/index.html")).unwrap();
+    assert!(
+        page.contains("base/fn.value.html"),
+        "the dependency's pages should be linked to"
+    );
+    for name in ["base", "above"] {
+        let part = format!("target/.mbx-rustdoc-parts/{name}/{name}.json");
+        assert!(
+            project.path().join(&part).is_file(),
+            "{part} should be there for the next finalize"
+        );
+    }
+    let index = std::fs::read_to_string(project.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
 }
 
 #[cfg(unix)]
@@ -1925,9 +2236,12 @@ fn eager_incremental_keeps_non_workspace_dependencies_shared() {
     ));
     std::fs::write(manifest, contents).unwrap();
     generate_lockfile(project.path());
+    // Eager reuse in CI, without carrying state in the cache, which CI
+    // would otherwise turn on.
     let settings = [
         ("GITHUB_ACTIONS", "true"),
         ("MBX_EAGER_INCREMENTAL", "true"),
+        ("MBX_SHARED_INCREMENTAL", "0"),
         ("MBX_INCREMENTAL", "1"),
         ("CARGO_HOME", dependency.path().to_str().unwrap()),
     ];
@@ -1982,11 +2296,46 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Whether the compiler Cargo would pick for the fixtures is 1.100 stable or
+/// beta, or newer: the first to build each incremental session from scratch.
+fn host_rustc_builds_sessions_from_scratch() -> bool {
+    // Cargo's order: `RUSTC`, then `CARGO_BUILD_RUSTC`, then `rustc`.
+    // A toolchain's Cargo comes with its own rustc, which mbx then selects,
+    // unless `RUSTUP_TOOLCHAIN` names one: the `rustc` proxy follows that.
+    let beside_cargo = std::env::var_os("CARGO")
+        .filter(|_| std::env::var_os("RUSTUP_TOOLCHAIN").is_none())
+        .map(PathBuf::from)
+        .and_then(|cargo| {
+            let rustc = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+            rustc.is_file().then(|| rustc.into_os_string())
+        });
+    let compiler = std::env::var_os("RUSTC")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .or(beside_cargo)
+        .unwrap_or_else(|| "rustc".into());
+    let output = Command::new(compiler).arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().unwrap());
+    let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
+}
+
 #[test]
 fn local_thin_lto_links_without_mbx_incremental() {
-    // With local ThinLTO, rustc rewrites a finished session's files in place,
-    // so an interrupted build can leave state whose rlibs do not link. mbx must
-    // not add incremental state to such profiles, and they must still link.
+    // Before rustc 1.100, local ThinLTO rewrote a finished session's files in
+    // place, so an interrupted build could leave state whose rlibs do not link.
+    // mbx must not add incremental state to such profiles there. Every
+    // compiler must still link them.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for mode in ["MBX_LEARNED_INCREMENTAL", "MBX_EAGER_INCREMENTAL"] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -2014,7 +2363,9 @@ fn local_thin_lto_links_without_mbx_incremental() {
                 &reports.path().join(format!("{revision}.json")),
                 &[(mode, "1")],
             );
-            assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            if !fresh_sessions {
+                assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            }
             let output = Command::new(
                 project
                     .path()
@@ -2030,6 +2381,46 @@ fn local_thin_lto_links_without_mbx_incremental() {
             );
         }
     }
+}
+
+#[test]
+fn an_edit_in_a_new_module_survives_a_target_wipe_and_revert() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write_project(root);
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", fixture::double(3)); }\n",
+    )
+    .unwrap();
+    let check = |stage: &str, expected: &str| {
+        let stats = build(root, store.path(), &reports.path().join(stage));
+        let binary = root.join(format!(
+            "target/debug/fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let output = Command::new(binary).output().unwrap();
+        assert!(output.status.success(), "{stage}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{stage}");
+        stats
+    };
+    check("cold.json", "6\n");
+    let module = root.join("src/factor.rs");
+    std::fs::write(&module, "pub const VALUE: u32 = 4;\n").unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "mod factor; pub fn double(x: u32) -> u32 { x * factor::VALUE }\n",
+    )
+    .unwrap();
+    let edited = check("added.json", "12\n");
+    assert!(compiled_incrementally(&edited) > 0, "{edited}");
+    wipe_target(root);
+    std::fs::write(&module, "pub const VALUE: u32 = 5;\n").unwrap();
+    check("changed.json", "15\n");
+    std::fs::write(&module, "pub const VALUE: u32 = 4;\n").unwrap();
+    check("reverted.json", "12\n");
 }
 
 #[test]
@@ -2092,6 +2483,9 @@ fn private_marker_failure_stops_the_build_before_compiling_unmarked_outputs() {
         .env("MBX_CACHE_DIR", store.path())
         .env("MBX_GC_AUTO", "0")
         .env("MBX_EAGER_INCREMENTAL", "1")
+        // Private outputs, whatever CI the tests run under: carrying state
+        // in the cache stores them instead of marking them.
+        .env("MBX_SHARED_INCREMENTAL", "0")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_TARGET_DIR")
@@ -2431,12 +2825,15 @@ fn a_changed_build_script_environment_value_counts_as_an_edit() {
 
 #[test]
 fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
+    // rustc 1.100 builds each session from scratch, which lifts the refusal at
+    // opt-level 1 only.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
 
     for (label, level, extra, expected) in [
         ("dev0", "0", "", true),
-        ("dev1", "1", "", false),
+        ("dev1", "1", "", fresh_sessions),
         ("dev1off", "1", "lto = \"off\"\n", true),
         ("dev1cgu", "1", "codegen-units = 1\n", true),
     ] {
@@ -2529,12 +2926,13 @@ fn eager_incremental_skips_optimized_compiles() {
 
 #[test]
 fn response_file_profiles_follow_incremental_safety_gates() {
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for (mode, level, expected) in [
         ("MBX_LEARNED_INCREMENTAL", "0", true),
-        ("MBX_LEARNED_INCREMENTAL", "1", false),
+        ("MBX_LEARNED_INCREMENTAL", "1", fresh_sessions),
         ("MBX_LEARNED_INCREMENTAL", "3", false),
         ("MBX_EAGER_INCREMENTAL", "0", true),
-        ("MBX_EAGER_INCREMENTAL", "1", false),
+        ("MBX_EAGER_INCREMENTAL", "1", fresh_sessions),
         ("MBX_EAGER_INCREMENTAL", "3", false),
     ] {
         let store = tempfile::tempdir().unwrap();
@@ -2895,6 +3293,77 @@ fn assert_incremental_on_first_edit_despite_native_dir(prepare: impl FnOnce(&Pat
         Some(0),
         "an incremental artifact must never be published: {stats}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_directory_ignores_subdirectories_and_rehashes_versioned_symlinks() {
+    use std::os::unix::fs::symlink;
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let env_root = tempfile::tempdir().unwrap();
+    let native = env_root.path().join("lib");
+    let share = env_root.path().join("share/terminfo");
+    let target = project.path().join("target");
+    write_project(project.path());
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::create_dir_all(native.join("clang/19/include")).unwrap();
+    std::fs::write(share.join("xterm"), "terminfo").unwrap();
+    std::fs::write(env_root.path().join("omp.h"), "// omp").unwrap();
+    // Directory symlinks pointing outside `lib/` and subdirectories with
+    // external symlinks (as in pixi/conda environments) are ignored.
+    symlink("../share/terminfo", native.join("terminfo")).unwrap();
+    symlink("../../../omp.h", native.join("clang/19/include/omp.h")).unwrap();
+    std::fs::write(native.join("libwidget.so.1"), "first").unwrap();
+    std::fs::write(native.join("libwidget.so.2"), "second").unwrap();
+    let alias = native.join("libwidget.so");
+    symlink("libwidget.so.1", &alias).unwrap();
+    std::fs::write(
+        project.path().join("build.rs"),
+        format!(
+            "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-link-search=native={}\"); }}\n",
+            native.display()
+        ),
+    )
+    .unwrap();
+    let check = |label: &str| {
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{label}.json")),
+            &["check", "--offline", "--locked"],
+            &[
+                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+                ("CI", "true"),
+            ],
+        )
+        .0
+    };
+    check("cold");
+    for change in ["warm", "subdir", "library", "retarget", "remove", "return"] {
+        std::fs::remove_dir_all(&target).unwrap();
+        match change {
+            "subdir" => std::fs::write(share.join("xterm"), "updated-terminfo").unwrap(),
+            "library" => std::fs::write(native.join("libwidget.so.1"), "other").unwrap(),
+            "retarget" => {
+                std::fs::remove_file(&alias).unwrap();
+                symlink("libwidget.so.2", &alias).unwrap();
+            }
+            "remove" => std::fs::remove_file(&alias).unwrap(),
+            "return" => symlink("libwidget.so.2", &alias).unwrap(),
+            _ => {}
+        }
+        let stats = check(change);
+        assert_eq!(stats["unconsulted"].as_u64(), Some(0), "{change}: {stats}");
+        if matches!(change, "warm" | "subdir" | "return") {
+            assert!(stats["hits"].as_u64().unwrap() > 0, "{change}: {stats}");
+            assert_eq!(stats["misses"].as_u64(), Some(0), "{change}: {stats}");
+        } else {
+            assert!(stats["misses"].as_u64().unwrap() > 0, "{change}: {stats}");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -3312,6 +3781,14 @@ fn a_staticlib_above_the_incremental_backstop_leaves_existing_sessions_alone() {
 /// The incremental state source of every bypassed compilation that kept
 /// private state, across the store's session streams in the order recorded.
 fn bypassed_incremental_states(store: &Path) -> Vec<(String, Option<String>)> {
+    incremental_states(store, |outcome| outcome == "bypass")
+}
+
+/// The same for every compilation whose outcome `counts`.
+fn incremental_states(
+    store: &Path,
+    counts: impl Fn(&str) -> bool,
+) -> Vec<(String, Option<String>)> {
     let mut streams: Vec<_> = std::fs::read_dir(store.join("actions/sessions/v1"))
         .unwrap()
         .flatten()
@@ -3327,8 +3804,8 @@ fn bypassed_incremental_states(store: &Path) -> Vec<(String, Option<String>)> {
         for line in std::fs::read_to_string(stream).unwrap().lines() {
             let event: serde_json::Value = serde_json::from_str(line).unwrap();
             if event["type"] == "action"
-                && event["outcome"]["kind"] == "bypass"
-                && event["incremental"] == true
+                && event["outcome"]["kind"].as_str().is_some_and(&counts)
+                && (event["incremental"] == true || event["incremental_state"].is_object())
             {
                 let state = &event["incremental_state"];
                 states.push((
@@ -3387,7 +3864,7 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
     assert_eq!(
         bypassed_incremental_states(store.path()),
         [
-            ("cold".to_string(), Some("empty-directory".to_string())),
+            ("cold".to_string(), Some("no-earlier-state".to_string())),
             ("existing".to_string(), None),
         ]
     );
@@ -3405,6 +3882,217 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
         learned_sessions(off.path()),
         0,
         "learned_incremental = false should leave the bypassed library alone"
+    );
+}
+
+/// Collect all of an idle checkout's incremental state for the size budget.
+fn collect_idle_incremental_state(project: &Path, store: &Path) {
+    // Past the collector's start grace but not expired, with no build using
+    // the checkout.
+    let aged = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60),
+    );
+    let mut pending = vec![store.join("incremental")];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            }
+            filetime_compat::set_file_mtime(entry.path(), aged).unwrap();
+        }
+    }
+    let collected = mbx_command()
+        .args(["gc", "--max-size", "20GiB"])
+        .env("MBX_CACHE_DIR", store)
+        .env("MBX_GC_INCREMENTAL_MAX_SIZE", "0B")
+        .env("MBX_GC_MIN_FREE_SIZE", "0B")
+        .output()
+        .unwrap();
+    assert!(collected.status.success(), "{collected:?}");
+    let state = incremental_checkout(store, project);
+    assert!(
+        finished_learned_sessions(&state).is_empty(),
+        "{collected:?}"
+    );
+}
+
+/// Build with sources that rustc rejects, at two stages.
+fn fail_builds(project: &Path, store: &Path, report: &Path) {
+    // rustc leaves nothing in the unit's directory when it stops at a syntax
+    // error, and a crate's directory when it gets further.
+    for broken in ["pub fn broken( {\n", "pub fn broken() -> u32 { \"\" }\n"] {
+        std::fs::write(project.join("src/lib.rs"), broken).unwrap();
+        let failed = isolated_cargo_command(
+            mbx_command(),
+            project,
+            store,
+            report,
+            &["build", "--offline"],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+    }
+}
+
+/// The session record tells state that was collected from state a failed
+/// compile never left.
+#[test]
+fn an_empty_start_records_whether_state_was_collected_or_the_compile_failed() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    // A bypassed library keeps private state from its first build.
+    let manifest = project.path().join("Cargo.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[lib]\ncrate-type = [\"staticlib\", \"rlib\"]\n");
+    std::fs::write(&manifest, text).unwrap();
+    generate_lockfile(project.path());
+    let report = reports.path().join("report.json");
+    build(project.path(), store.path(), &report);
+
+    collect_idle_incremental_state(project.path(), store.path());
+    fail_builds(project.path(), store.path(), &report);
+    for revision in 1..=2 {
+        edit_project(project.path(), revision);
+        build(project.path(), store.path(), &report);
+    }
+
+    let cold = |reason: &str| ("cold".to_string(), Some(reason.to_string()));
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            cold("no-earlier-state"),
+            cold("collected-size"),
+            cold("no-finished-session"),
+            cold("no-finished-session"),
+            ("existing".to_string(), None),
+        ]
+    );
+}
+
+/// The same for a crate the cache handles, whose first build is stored too.
+#[test]
+fn a_cached_crate_records_why_it_started_empty() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let report = reports.path().join("report.json");
+    build(project.path(), store.path(), &report);
+    collect_idle_incremental_state(project.path(), store.path());
+    fail_builds(project.path(), store.path(), &report);
+    for revision in 1..=2 {
+        edit_project(project.path(), revision);
+        build(project.path(), store.path(), &report);
+    }
+
+    let cold = |reason: &str| ("cold".to_string(), Some(reason.to_string()));
+    assert_eq!(
+        incremental_states(store.path(), |outcome| outcome != "bypass"),
+        [
+            cold("no-earlier-state"),
+            cold("collected-size"),
+            cold("no-finished-session"),
+            cold("no-finished-session"),
+            ("existing".to_string(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_bypassed_staticlib_keeps_its_state_under_eager_and_shared_reuse() {
+    let reports = tempfile::tempdir().unwrap();
+    // A project for each store: `target` points into the store that built it.
+    let project = || {
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        let manifest = project.path().join("Cargo.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[lib]\ncrate-type = [\"staticlib\", \"rlib\"]\n");
+        std::fs::write(&manifest, text).unwrap();
+        generate_lockfile(project.path());
+        project
+    };
+
+    for setting in ["MBX_EAGER_INCREMENTAL", "MBX_SHARED_INCREMENTAL"] {
+        let project = project();
+        let store = tempfile::tempdir().unwrap();
+        for revision in 1..=2 {
+            edit_project(project.path(), revision);
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join(format!("{setting}-{revision}.json")),
+                &[(setting, "1")],
+            );
+        }
+        assert_eq!(
+            bypassed_incremental_states(store.path()),
+            [
+                ("cold".to_string(), Some("no-earlier-state".to_string())),
+                ("existing".to_string(), None),
+            ],
+            "{setting}"
+        );
+    }
+
+    // A CI runner sharing state starts without it, so keeping it buys nothing.
+    let project = project();
+    let ci = tempfile::tempdir().unwrap();
+    build_with(
+        project.path(),
+        ci.path(),
+        &reports.path().join("ci.json"),
+        &[("CI", "true")],
+    );
+    assert_eq!(learned_sessions(ci.path()), 0);
+}
+
+#[test]
+fn a_binary_whose_link_bypasses_still_compiles_incrementally() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let main = project.path().join("src/main.rs");
+    std::fs::write(
+        &main,
+        "fn main() {\n    println!(\"{}\", fixture::double(1));\n}\n",
+    )
+    .unwrap();
+    // `-C rpath` embeds this checkout's target directory in every native link,
+    // on every platform, so the binary bypasses only because of its link.
+    let settings = [("RUSTFLAGS", "-Crpath")];
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &settings,
+    );
+    std::fs::write(
+        &main,
+        "fn main() {\n    println!(\"{}\", fixture::double(2));\n}\n",
+    )
+    .unwrap();
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("edit.json"),
+        &settings,
+    );
+    // The library is cached as usual; only the binary bypasses, and it keeps
+    // the state its first build started.
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            ("cold".to_string(), Some("no-earlier-state".to_string())),
+            ("existing".to_string(), None),
+        ]
     );
 }
 
@@ -3456,25 +4144,16 @@ fn learned_state_over_the_backstop_warns_and_names_the_setting() {
         &environment,
     );
 
-    // The first edit starts from an empty directory, which the backstop accepts.
+    // The cold build left state behind, and the first edit finds it over the
+    // backstop.
     edit_project(project.path(), 1);
-    let (first, _) = build_with(
+    let (edit, stderr) = build_with(
         project.path(),
         store.path(),
-        &reports.path().join("edit-1.json"),
+        &reports.path().join("edit.json"),
         &environment,
     );
-    assert_eq!(compiled_incrementally(&first), 1, "{first}");
-
-    // The second edit finds that state over the backstop.
-    edit_project(project.path(), 2);
-    let (second, stderr) = build_with(
-        project.path(),
-        store.path(),
-        &reports.path().join("edit-2.json"),
-        &environment,
-    );
-    assert_eq!(compiled_incrementally(&second), 0, "{second}");
+    assert_eq!(compiled_incrementally(&edit), 0, "{edit}");
     assert!(
         stderr.contains("gc.incremental_max_size") && stderr.contains("fixture"),
         "the rejection should name the crate and the setting: {stderr}"
@@ -3933,6 +4612,109 @@ fn build_script_shim_does_not_redirty_its_compilation() {
         0,
         "Cargo should consider every target fresh: {noop}"
     );
+}
+
+/// A CI job's cache step restores `target/` wherever that job checked the
+/// repository out, which is not always where the job that saved it did: a
+/// fork, a renamed repository and a second checkout of the same job all mount
+/// the directory at a new path. A build-script launcher names its pinned mbx
+/// by absolute path, so every launcher in the restored directory names a file
+/// that is not there, and running one fails with "No such file or directory"
+/// although the launcher itself exists.
+///
+/// Cargo runs such a launcher whenever it reruns a build script it did not
+/// recompile. In a real job that is a `cc`-using dependency whose `HOST_CC`
+/// changed, because mbx points it at a shim directory named for mbx's own
+/// path. The fixture names its trigger outright.
+#[cfg(unix)]
+#[test]
+fn a_ci_target_restored_at_another_path_still_runs_its_build_scripts() {
+    // A short root with no whitespace, since a long or spaced `TMPDIR` gets
+    // the relative shell launcher, which survives a move.
+    let root = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let saved = root.path().join("saved");
+    let restored = root.path().join("restored");
+    // The dependency stays put, as a registry crate does, so Cargo gives its
+    // build script the same unit at both checkouts and does not recompile it.
+    let dependency = root.path().join("dependency");
+    std::fs::create_dir_all(dependency.join("src")).unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"scripted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-env-changed=FIXTURE_TRIGGER\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn value() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(saved.join("src")).unwrap();
+    std::fs::write(
+        saved.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"moved-target-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nscripted = {{ path = {:?} }}\n",
+            dependency.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        saved.join("src/lib.rs"),
+        "pub fn value() -> u32 { scripted::value() }\n",
+    )
+    .unwrap();
+    generate_lockfile(&saved);
+    // The cache step leaves a real directory, and in CI mbx builds into the
+    // one it finds rather than replacing it with a managed view.
+    std::fs::create_dir(saved.join("target")).unwrap();
+
+    let first_store = tempfile::tempdir().unwrap();
+    build_with(
+        &saved,
+        first_store.path(),
+        &reports.path().join("saved.json"),
+        &[("CI", "true"), ("FIXTURE_TRIGGER", "1")],
+    );
+    let launchers = find_files(&saved.join("target/debug/build"), |path| {
+        std::fs::read(path).is_ok_and(|contents| contents.starts_with(b"#!/"))
+    });
+    assert!(
+        !launchers.is_empty(),
+        "the first build should leave an absolute launcher for the build script"
+    );
+
+    // The next job: the same `target/` at another path, on a runner whose
+    // store is empty.
+    std::fs::rename(&saved, &restored).unwrap();
+    let second_store = tempfile::tempdir().unwrap();
+    let (_, stderr) = build_with(
+        &restored,
+        second_store.path(),
+        &reports.path().join("restored.json"),
+        &[("CI", "true"), ("FIXTURE_TRIGGER", "2")],
+    );
+    assert!(
+        !stderr.contains("never executed"),
+        "the build script should have run from the restored directory: {stderr}"
+    );
+    for launcher in find_files(&restored.join("target/debug/build"), |path| {
+        std::fs::read(path).is_ok_and(|contents| contents.starts_with(b"#!/"))
+    }) {
+        let contents = std::fs::read_to_string(&launcher).unwrap();
+        assert!(
+            !contents.contains("/saved/"),
+            "{} should name the mbx pinned where it is now: {contents:?}",
+            launcher.display()
+        );
+    }
 }
 
 /// Write a fixture that relies on Cargo's implicit package-wide build-script
@@ -4477,6 +5259,334 @@ fn main() {
         String::from_utf8_lossy(&run.stdout).trim(),
         git(&first, &["rev-parse", "HEAD"])
     );
+}
+
+/// How [`build_fresh_checkouts_of_two_commits`]'s script hands the commit to
+/// the program, if at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommitEmbedding {
+    /// The full commit id in a `cargo:rustc-env` directive.
+    Directive,
+    /// The abbreviated commit id in a source file written to `OUT_DIR`.
+    OutDirFile,
+    /// The abbreviated commit id only in the name of a file written to
+    /// `OUT_DIR`, whose contents never change.
+    OutDirName,
+    /// No commit: the script reads git but prints something that does not
+    /// depend on it.
+    Nothing,
+    /// The full commit id in a `cargo:rustc-env` directive, read from git's
+    /// files as a library would, where `git` refuses the repository.
+    DirectiveWhereGitRefuses,
+    /// The same, where `GIT_DIR` names a directory that is not a repository.
+    DirectiveWhereGitDirIsMissing,
+}
+
+/// Many build scripts run `git rev-parse HEAD` without declaring any git
+/// metadata as an input. In a fresh checkout Cargo runs such a script anyway,
+/// so a new commit reaches the binary. mbx must not replay the result from
+/// the previous commit's checkout at the same path.
+#[test]
+fn a_build_script_embedding_the_commit_follows_a_fresh_checkout_of_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::Directive);
+}
+
+/// The same, for an abbreviated commit the script writes into `OUT_DIR`.
+#[test]
+fn a_build_script_writing_the_short_commit_to_out_dir_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::OutDirFile);
+}
+
+/// The same, for an abbreviated commit that names a file in `OUT_DIR`.
+#[test]
+fn a_build_script_naming_an_out_dir_file_after_the_commit_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::OutDirName);
+}
+
+/// A script whose result does not carry the commit is still replayed across
+/// commits: reading git is not reason enough to run it again.
+#[test]
+fn a_build_script_that_does_not_embed_the_commit_is_replayed_across_commits() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::Nothing);
+}
+
+/// A script that reads the commit through a library still finds it where
+/// `git` refuses to open the repository, as it does for a checkout another
+/// user made. mbx cannot learn the commit from `git` there, and must not take
+/// the refusal for a checkout with no commit and replay the previous one.
+#[test]
+fn a_build_script_reading_the_commit_where_git_refuses_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::DirectiveWhereGitRefuses);
+}
+
+/// `GIT_DIR` naming a directory that is not a repository stops `git`, but not
+/// a script that reads the checkout it runs in. mbx must not take what `git`
+/// says of that directory for the checkout having no commit.
+#[test]
+fn a_build_script_reading_the_commit_past_a_missing_git_dir_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::DirectiveWhereGitDirIsMissing);
+}
+
+/// Build commit A, then a fresh clone of its child B at the same path against
+/// the same store, as a CI job does, and check what the binary reports and
+/// how often the script ran.
+fn build_fresh_checkouts_of_two_commits(embedding: CommitEmbedding) {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("src")).unwrap();
+    std::fs::write(
+        origin.join("Cargo.toml"),
+        "[package]\nname = \"commit-hash-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let (emit, program) = match embedding {
+        CommitEmbedding::Directive => (
+            r#"println!("cargo:rustc-env=GIT_HASH={}", git(&["rev-parse", "HEAD"]));"#,
+            r#"fn main() { println!("{}", env!("GIT_HASH")); }"#,
+        ),
+        CommitEmbedding::OutDirFile => (
+            r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let short = git(&["rev-parse", "--short=9", "HEAD"]);
+    std::fs::write(out.join("commit.rs"), format!("const COMMIT: &str = {short:?};\n")).unwrap();"#,
+            r#"include!(concat!(env!("OUT_DIR"), "/commit.rs"));
+fn main() { println!("{COMMIT}"); }"#,
+        ),
+        CommitEmbedding::OutDirName => (
+            r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    // Cargo keeps `OUT_DIR` between runs, so drop an earlier commit's stamp.
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "stamp") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let short = git(&["rev-parse", "--short=9", "HEAD"]);
+    std::fs::write(out.join(format!("{short}.stamp")), "constant\n").unwrap();"#,
+            r#"fn main() {
+    for entry in std::fs::read_dir(env!("OUT_DIR")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "stamp") {
+            println!("{}", path.file_stem().unwrap().to_str().unwrap());
+        }
+    }
+}"#,
+        ),
+        CommitEmbedding::Nothing => (
+            r#"let found = !git(&["rev-parse", "HEAD"]).is_empty();
+    println!("cargo:rustc-env=GIT_FOUND={found}");"#,
+            r#"fn main() { println!("{}", env!("GIT_FOUND")); }"#,
+        ),
+        CommitEmbedding::DirectiveWhereGitRefuses
+        | CommitEmbedding::DirectiveWhereGitDirIsMissing => (
+            // The checkout is detached, so `HEAD` holds the commit itself.
+            r#"assert!(git(&["rev-parse", "HEAD"]).is_empty(), "git read the repository");
+    let head = std::fs::read_to_string(".git/HEAD").unwrap();
+    println!("cargo:rustc-env=GIT_HASH={}", head.trim());"#,
+            r#"fn main() { println!("{}", env!("GIT_HASH")); }"#,
+        ),
+    };
+    std::fs::write(
+        origin.join("build.rs"),
+        format!(
+            r#"fn git(arguments: &[&str]) -> String {{
+    let output = std::process::Command::new("git").args(arguments).output().unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}}
+
+fn main() {{
+    // Undeclared, so it is in no key: it only counts runs.
+    let log = std::env::var_os("RUN_LOG").unwrap();
+    let runs = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::write(&log, format!("{{runs}}ran\n")).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    {emit}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(origin.join("src/main.rs"), format!("{program}\n")).unwrap();
+    std::fs::write(origin.join(".gitignore"), "target\n").unwrap();
+    std::fs::write(origin.join("README"), "first\n").unwrap();
+    generate_lockfile(&origin);
+    fixture_git(&origin, &["init", "-q", "-b", "main"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "-q", "-m", "first"]);
+    let first = fixture_git(&origin, &["rev-parse", "HEAD"]);
+    // A change the script does not declare, so only the commit differs.
+    std::fs::write(origin.join("README"), "second\n").unwrap();
+    fixture_git(&origin, &["commit", "-q", "-am", "second"]);
+    let second = fixture_git(&origin, &["rev-parse", "HEAD"]);
+
+    let checkout = root.path().join("checkout");
+    let log = root.path().join("runs");
+    let mut settings = vec![("RUN_LOG", log.to_str().unwrap())];
+    let configuration = root.path().join("gitconfig");
+    if embedding == CommitEmbedding::DirectiveWhereGitRefuses {
+        // Naming where the search for a repository stops leaves the commit
+        // to `git`, and the second variable makes git 2.35.3 and later treat
+        // the checkout as another user's.
+        settings.push(("GIT_CEILING_DIRECTORIES", root.path().to_str().unwrap()));
+        settings.push(("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"));
+        // A `safe.directory` entry lifts the refusal, and CI runners carry
+        // one for every path, so the machine's configuration is left out,
+        // along with any the test process inherited from a `git -c`.
+        std::fs::write(&configuration, "").unwrap();
+        settings.push(("GIT_CONFIG_GLOBAL", configuration.to_str().unwrap()));
+        settings.push(("GIT_CONFIG_NOSYSTEM", "1"));
+        settings.push(("GIT_CONFIG_COUNT", "0"));
+        settings.push(("GIT_CONFIG_PARAMETERS", ""));
+    }
+    let missing = root.path().join("missing");
+    if embedding == CommitEmbedding::DirectiveWhereGitDirIsMissing {
+        settings.push(("GIT_DIR", missing.to_str().unwrap()));
+    }
+    for (name, commit) in [("first", &first), ("second", &second)] {
+        if checkout.exists() {
+            std::fs::remove_dir_all(&checkout).unwrap();
+        }
+        fixture_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                origin.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        fixture_git(&checkout, &["checkout", "-q", "--detach", commit]);
+        let (_, stderr) = build_with(
+            &checkout,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        let run = Command::new(checkout.join(format!(
+            "target/debug/commit-hash-fixture{}",
+            std::env::consts::EXE_SUFFIX
+        )))
+        .output()
+        .unwrap();
+        assert!(run.status.success(), "{name}: {stderr}");
+        let expected = match embedding {
+            CommitEmbedding::Directive
+            | CommitEmbedding::DirectiveWhereGitRefuses
+            | CommitEmbedding::DirectiveWhereGitDirIsMissing => commit.clone(),
+            CommitEmbedding::OutDirFile | CommitEmbedding::OutDirName => commit[..9].to_owned(),
+            CommitEmbedding::Nothing => "true".to_owned(),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            expected,
+            "{embedding:?} at the {name} commit: {stderr}"
+        );
+    }
+    let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+    let expected_runs = if embedding == CommitEmbedding::Nothing {
+        1
+    } else {
+        2
+    };
+    assert_eq!(runs, expected_runs, "{embedding:?}: build-script runs");
+}
+
+/// An output that embeds only roots both checkouts share, here `CARGO_HOME`,
+/// is keyed on those roots rather than on the output directory, so a second
+/// checkout reuses it, unless that checkout's Cargo home differs. One that
+/// embeds its own package directory is not reused.
+#[cfg(unix)]
+#[test]
+fn build_script_output_embedding_a_shared_root_crosses_checkouts() {
+    let reports = tempfile::tempdir().unwrap();
+    let homes = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [cargo_home, other_home] = [0, 1].map(|index| homes[index].path().to_str().unwrap());
+    let settings = |home| {
+        [
+            ("MBX_TARGET_VIEWS", "1"),
+            ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+            ("MBX_CACHE_LINKS", "0"),
+            ("MBX_INCREMENTAL", "0"),
+            ("MBX_SEED_INCREMENTAL", "0"),
+            ("CARGO_HOME", home),
+        ]
+    };
+    // The script does not declare CARGO_HOME as an input, so only the
+    // embedded root keeps a different Cargo home from restoring this one's.
+    for (case, (variable, second_home, shared)) in [
+        ("CARGO_HOME", cargo_home, true),
+        ("CARGO_HOME", other_home, false),
+        ("CARGO_MANIFEST_DIR", cargo_home, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each case starts from its own store: they share one script, so a
+        // later case would otherwise restore an earlier case's result.
+        let store = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for project in [first.path(), second.path()] {
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(
+                project.join("Cargo.toml"),
+                "[package]\nname = \"embedded-root-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("build.rs"),
+                format!(
+                    r#"fn main() {{
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("root.txt"), std::env::var("{variable}").unwrap()).unwrap();
+    std::fs::write("ran", "executed").unwrap();
+}}
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src/main.rs"),
+                "fn main() { println!(\"{}\", include_str!(concat!(env!(\"OUT_DIR\"), \"/root.txt\"))); }\n",
+            )
+            .unwrap();
+            generate_lockfile(project);
+        }
+        build_with(
+            first.path(),
+            store.path(),
+            &reports.path().join(format!("{case}-first.json")),
+            &settings(cargo_home),
+        );
+        let (warm, stderr) = build_with(
+            second.path(),
+            store.path(),
+            &reports.path().join(format!("{case}-second.json")),
+            &settings(second_home),
+        );
+        assert!(first.path().join("ran").exists());
+        assert_eq!(
+            !second.path().join("ran").exists(),
+            shared,
+            "embedding {variable} with CARGO_HOME={second_home}: {warm}\n{stderr}"
+        );
+        let output = Command::new(second.path().join("target/debug/embedded-root-fixture"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let expected = if variable == "CARGO_HOME" {
+            second_home.to_owned()
+        } else {
+            std::fs::canonicalize(second.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
 }
 
 /// Canonical OUT_DIR strings in directives must follow the receiving checkout,
@@ -5272,6 +6382,82 @@ fn changed_declared_environment_executes_build_script_again() {
     );
 }
 
+/// A script may watch a token or a database URL, and the action descriptor is
+/// a blob that a shared cache receives, so it must name values by digest only.
+#[test]
+fn build_script_environment_values_are_not_stored_in_the_cache() {
+    const DECLARED: [&str; 2] = ["declared-canary-7f3a9", "declared-canary-02c4e"];
+    const PACKAGE: &str = "package-canary-5d1e8";
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    // Which value each checkout builds with, the last repeating the first.
+    let values = [DECLARED[0], DECLARED[1], DECLARED[0]];
+    for (index, (checkout, value)) in checkouts.iter().zip(values).enumerate() {
+        write_execution_cached_project(checkout.path(), true);
+        let manifest = checkout.path().join("Cargo.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!("description = \"{PACKAGE}\"\n"));
+        std::fs::write(manifest, text).unwrap();
+        build_with(
+            checkout.path(),
+            store.path(),
+            &reports.path().join(format!("{index}.json")),
+            &[("EXECUTION_CACHE_MODE", value)],
+        );
+    }
+    let ran = checkouts
+        .each_ref()
+        .map(|checkout| checkout.path().join("runs").exists());
+    assert_eq!(
+        ran,
+        [true, true, false],
+        "a changed value should run the script, and a repeated one should not"
+    );
+
+    let mut descriptors = Vec::new();
+    for path in find_files(&store.path().join("actions"), |_| true) {
+        let bytes = std::fs::read(&path).unwrap();
+        for canary in DECLARED.into_iter().chain([PACKAGE]) {
+            assert!(
+                !bytes
+                    .windows(canary.len())
+                    .any(|window| window == canary.as_bytes()),
+                "{canary} was stored in {}",
+                path.display()
+            );
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && value["kind"] == "build-script"
+            && value.get("cargo_environment").is_some()
+        {
+            descriptors.push(value);
+        }
+    }
+    assert_eq!(descriptors.len(), 2, "one descriptor for each value");
+    for descriptor in &descriptors {
+        for value in [
+            &descriptor["environment"]["EXECUTION_CACHE_MODE"],
+            &descriptor["cargo_environment"]["CARGO_PKG_DESCRIPTION"],
+        ] {
+            assert_eq!(value.as_str().map(str::len), Some(64), "{descriptor}");
+        }
+    }
+
+    let output = mbx_command()
+        .current_dir(checkouts[2].path())
+        .env("MBX_CACHE_DIR", store.path())
+        .args(["explain", "--last"])
+        .output()
+        .unwrap();
+    let explained = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{explained}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn build_script_without_declared_inputs_uses_the_package_tree() {
     let store = tempfile::tempdir().unwrap();
@@ -5443,6 +6629,88 @@ fn a_second_build_of_an_out_dir_reader_compiles_nothing() {
         0,
         "{again}"
     );
+}
+
+/// `env!` may read a token. The action descriptor and the dep-info are stored
+/// beside the result, and a shared cache receives both, so neither may hold the
+/// value. A restored dep-info has to hold it again, or Cargo would rebuild.
+#[test]
+fn environment_values_are_kept_out_of_descriptors_and_dep_info() {
+    const SECRET: [&str; 2] = ["environment-canary-7f3a9", "environment-canary-02c4e"];
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    for checkout in &checkouts {
+        write_project(checkout.path());
+        std::fs::write(
+            checkout.path().join("src/lib.rs"),
+            "pub fn length() -> usize { env!(\"MBX_TEST_SECRET\").len() }\n",
+        )
+        .unwrap();
+    }
+    let build = |checkout: &Path, value: &str, report: &str| {
+        cargo_with(
+            checkout,
+            store.path(),
+            &reports.path().join(report),
+            &["build", "--release", "--offline"],
+            &[("MBX_TEST_SECRET", value), ("MBX_SHARED_INCREMENTAL", "0")],
+        )
+        .0
+    };
+    let dep_info_has = |checkout: &Path, value: &str| {
+        let record = format!("# env-dep:MBX_TEST_SECRET={value}\n");
+        let dep_info = find_files(&checkout.join("target"), |path| {
+            path.extension().is_some_and(|extension| extension == "d")
+        });
+        dep_info
+            .iter()
+            .any(|path| std::fs::read_to_string(path).unwrap().contains(&record))
+    };
+
+    build(checkouts[0].path(), SECRET[0], "first.json");
+    let restored = build(checkouts[1].path(), SECRET[0], "restored.json");
+    assert_eq!(restored["hits"].as_u64(), Some(1), "{restored}");
+    assert!(dep_info_has(checkouts[1].path(), SECRET[0]));
+    let fresh = build(checkouts[1].path(), SECRET[0], "fresh.json");
+    assert_eq!(
+        (fresh["hits"].as_u64(), fresh["misses"].as_u64()),
+        (Some(0), Some(0)),
+        "Cargo should read the restored dep-info as up to date: {fresh}"
+    );
+
+    let changed = build(checkouts[0].path(), SECRET[1], "changed.json");
+    assert_eq!(changed["hits"].as_u64(), Some(0), "{changed}");
+    let output = mbx_command()
+        .current_dir(checkouts[0].path())
+        .env("MBX_CACHE_DIR", store.path())
+        .args(["explain", "--last"])
+        .output()
+        .unwrap();
+    let explained = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        explained.contains("environment MBX_TEST_SECRET"),
+        "{explained}"
+    );
+    assert!(!explained.contains("canary"), "{explained}");
+
+    // The compiled library holds the value, so only text is held to this.
+    let mut descriptors = 0;
+    let mut dep_info = 0;
+    for path in find_files(&store.path().join("actions"), |_| true) {
+        let Ok(text) = String::from_utf8(std::fs::read(&path).unwrap()) else {
+            continue;
+        };
+        assert!(
+            !text.contains("canary"),
+            "a value was stored in {}: {text}",
+            path.display()
+        );
+        descriptors += usize::from(text.contains("\"MBX_TEST_SECRET\":\""));
+        dep_info += usize::from(text.contains("# env-dep:MBX_TEST_SECRET="));
+    }
+    // With the value removed, the two dep-info files are one blob.
+    assert_eq!((descriptors, dep_info), (2, 1));
 }
 
 fn write_generated_project(directory: &Path, generated: Generated) {
@@ -6348,6 +7616,81 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
     );
 }
 
+/// A dozen builds at once can outgrow every budget inside one `gc.interval`.
+/// Once the disk has lost more than `gc.max_growth_size` since the last
+/// collection, the next build sweeps without waiting the hour out.
+#[test]
+fn a_disk_that_lost_more_than_the_growth_limit_is_swept_before_the_interval() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let environment = [
+        ("MBX_GC_AUTO", "1"),
+        // Something to evict, so the first sweep leaves a report to wait for.
+        ("MBX_GC_MAX_SIZE", "1"),
+        ("MBX_GC_INTERVAL", "1h"),
+        ("MBX_GC_MIN_FREE_SIZE", "none"),
+        ("MBX_GC_MAX_GROWTH_SIZE", "1GiB"),
+    ];
+    let stamp = store.path().join("actions/gc/v1/last-sweep");
+    let record = store.path().join("actions/gc/v1/last-sweep-free");
+    let recorded_free = || {
+        std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|record| record.split_whitespace().next()?.parse::<u64>().ok())
+    };
+
+    // Nothing has swept this store, so its first build is due a sweep.
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &environment,
+    );
+    wait_for_sweep_report(store.path());
+    assert!(
+        recorded_free().is_some(),
+        "the sweep should record what the disk had free when it finished"
+    );
+
+    // As if that sweep finished ten minutes ago, inside the hour and past the
+    // five-minute floor, on a disk that had far more free than any disk has.
+    let swept = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(swept)
+        .unwrap();
+    std::fs::write(
+        &record,
+        format!("{:>20} {:>20} {:>64}\n", u64::MAX, "-", "-"),
+    )
+    .unwrap();
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("warm.json"),
+        &environment,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let stamped = || std::fs::metadata(&stamp).unwrap().modified().unwrap();
+    while stamped() <= swept + std::time::Duration::from_secs(300)
+        || recorded_free() == Some(u64::MAX)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "growth past the limit should start a sweep inside the interval; its log says: {}",
+            std::fs::read_to_string(store.path().join("actions/gc/v1/sweep.log"))
+                .unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Wait for the collector a build started to leave its report.
 ///
 /// The collector is detached from the build, so a test that wants to observe
@@ -6869,6 +8212,84 @@ mod target_views {
     }
 
     #[test]
+    fn only_the_lockfile_a_build_compiled_with_is_recorded() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            "[alias]\ncompile = \"build\"\n",
+        )
+        .unwrap();
+        // Switches the lockfile while it runs, as changing branches would.
+        std::fs::write(
+            project.path().join("src/main.rs"),
+            "fn main() { let mut lock = std::fs::read_to_string(\"Cargo.lock\").unwrap(); \
+             lock.push_str(\"\\n# switched\\n\"); std::fs::write(\"Cargo.lock\", lock).unwrap(); }\n",
+        )
+        .unwrap();
+        let run = |arguments: &[&str]| {
+            cargo_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("report.json"),
+                arguments,
+                &[("MBX_TARGET_VIEWS", "1")],
+            );
+        };
+
+        // The first build writes the lockfile; the second builds with it.
+        run(&["compile", "--offline"]);
+        run(&["compile", "--offline"]);
+        let stamp = managed(project.path()).join(".mbx-built-lockfile");
+        let built = std::fs::read_to_string(&stamp).expect("an alias for build should be recorded");
+
+        run(&["run", "--offline"]);
+        assert!(
+            std::fs::read_to_string(project.path().join("Cargo.lock"))
+                .unwrap()
+                .ends_with("# switched\n"),
+            "the program should have changed the lockfile"
+        );
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), built);
+    }
+
+    #[test]
+    fn an_alias_that_builds_elsewhere_records_nothing_for_the_managed_target() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            "[alias]\nchk-elsewhere = \"check --target-dir elsewhere\"\n",
+        )
+        .unwrap();
+        let run = |arguments: &[&str]| {
+            cargo_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("report.json"),
+                arguments,
+                &[("MBX_TARGET_VIEWS", "1")],
+            );
+        };
+
+        // Writes the lockfile, so the next command leaves it unchanged.
+        run(&["build", "--offline"]);
+        let stamp = project.path().join("target/.mbx-built-lockfile");
+        let _ = std::fs::remove_file(&stamp);
+
+        run(&["chk-elsewhere", "--offline"]);
+
+        assert!(project.path().join("elsewhere/debug").is_dir());
+        assert!(!stamp.exists());
+    }
+
+    #[test]
     fn an_alias_that_names_a_target_directory_keeps_it() {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -7044,6 +8465,70 @@ mod target_views {
         );
     }
 
+    #[test]
+    fn gc_counts_plain_cargo_writes_into_a_placeholder() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("check.json"),
+            &[("MBX_TARGET_VIEWS", "1")],
+        );
+        let view = managed(project.path());
+        let record = view.with_extension("json");
+        let mut fields: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        fields["updated_secs"] = 1.into();
+        std::fs::write(&record, serde_json::to_vec(&fields).unwrap()).unwrap();
+        age_tree(&view);
+        let output = mbx_command()
+            .arg("gc")
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_TARGET_MAX_AGE", "60s")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(std::fs::read_dir(&view).unwrap().next().is_none());
+        assert!(project.path().join("target").is_dir());
+        // Plain Cargo rebuilds through the unchanged link into the placeholder.
+        let output = isolated_cargo_command(
+            isolated_command(cargo()),
+            project.path(),
+            store.path(),
+            &reports.path().join("plain.json"),
+            &["check", "--offline"],
+            &[],
+        )
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "plain cargo: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(after["updated_secs"], 1);
+        let output = mbx_command()
+            .arg("gc")
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_TARGET_MAX_AGE", "60s")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "gc: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(view.is_dir());
+        assert_eq!(managed(project.path()), view);
+        assert!(view.join("debug/.cargo-lock").is_file());
+        assert!(tree_bytes(&view.join("debug")) > 0);
+    }
+
     /// What a fixture program prints once it is running, and then waits for
     /// its standard input to close before it exits.
     ///
@@ -7106,8 +8591,8 @@ mod target_views {
         backdate_runs(&view);
         let (gc_stdout, gc_stderr) = gc_expired_targets(store.path());
         assert!(
-            !view.exists(),
-            "gc should collect the idle view:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
+            std::fs::read_dir(&view).unwrap().next().is_none(),
+            "gc should empty the idle view:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
         );
 
         let link = project.path().join("target");
@@ -7156,8 +8641,8 @@ mod target_views {
         backdate_runs(&view);
         let (gc_stdout, gc_stderr) = gc_expired_targets(store.path());
         assert!(
-            !view.exists(),
-            "gc should collect the idle view:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
+            std::fs::read_dir(&view).unwrap().next().is_none(),
+            "gc should empty the idle view:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
         );
 
         let part = project.path().join("target").join("part");
@@ -7220,11 +8705,11 @@ mod target_views {
             .expect("mbx gc should run");
         assert!(output.status.success(), "gc failed: {output:?}");
         assert!(
-            !other_view.exists(),
-            "gc should collect the view of another checkout"
+            std::fs::read_dir(&other_view).unwrap().next().is_none(),
+            "gc should empty the view of another checkout"
         );
         assert!(
-            view.is_dir() && view.with_extension("json").is_file(),
+            std::fs::read_dir(&view).unwrap().next().is_some(),
             "gc should keep the view that the target link of its working directory names:\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
@@ -7265,6 +8750,8 @@ mod target_views {
             for entry in std::fs::read_dir(&directory).unwrap().flatten() {
                 let path = entry.path();
                 if path.is_dir() {
+                    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0))
+                        .unwrap();
                     if depth < 3 {
                         pending.push((path, depth + 1));
                     }
@@ -7381,8 +8868,8 @@ mod target_views {
         backdate_runs(&view);
         let (gc_stdout, gc_stderr) = gc_expired_targets(store);
         assert!(
-            !view.exists(),
-            "gc should remove the expired target directory once the command has exited:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
+            std::fs::read_dir(&view).unwrap().next().is_none(),
+            "gc should leave an empty placeholder once the command has exited:\ngc stdout: {gc_stdout}\ngc stderr: {gc_stderr}"
         );
         assert!(
             gc_stdout.contains("removed 1 target directories"),
@@ -7803,6 +9290,333 @@ mod target_views {
         );
     }
 
+    /// A profile can keep its pinned mbx binaries and lose its `build/`
+    /// directory, which is all a checkout needs to be given another's units
+    /// again. The copied build scripts are launchers for a binary pinned in
+    /// the other checkout, so that binary has to arrive with them.
+    #[cfg(unix)]
+    #[test]
+    fn copied_build_scripts_run_in_a_profile_that_already_pins_another_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_seeded_dependency(repository.path());
+        for checkout in [first.path(), second.path()] {
+            write_git_dependent_project(checkout, repository.path());
+        }
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(first.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        std::fs::copy(
+            first.path().join("Cargo.lock"),
+            second.path().join("Cargo.lock"),
+        )
+        .unwrap();
+        let settings = [("MBX_TARGET_VIEWS", "1"), ("CARGO_HOME", home)];
+
+        build_with(
+            first.path(),
+            store.path(),
+            &reports.path().join("first.json"),
+            &settings,
+        );
+        let cargo_1_100 = managed(first.path())
+            .join("debug/build/seeded-dep")
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|unit| unit.path().join("fingerprint").is_dir());
+        if !cargo_1_100 {
+            eprintln!("skipped: Cargo before 1.100 keeps no unit directories to copy");
+            return;
+        }
+        build_with(
+            second.path(),
+            store.path(),
+            &reports.path().join("alone.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "1"),
+                ("CARGO_HOME", home),
+                ("MBX_TARGET_SEED", "0"),
+            ],
+        );
+        let profile = managed(second.path()).join("debug");
+        std::fs::remove_dir_all(profile.join("build")).unwrap();
+        // Both checkouts were built by this one mbx, so they pin it under one
+        // name. Renaming it here stands for a profile built by another mbx.
+        let shims = profile.join(".mbx-build-script-shims");
+        let pinned = std::fs::read_dir(&shims)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(pinned.len(), 1, "one mbx built the profile: {pinned:?}");
+        std::fs::rename(&pinned[0], shims.join("0000000000000000")).unwrap();
+
+        // The changed variable makes Cargo run the copied build script again
+        // without compiling it, through the launcher that came with it.
+        let (_, stderr) = build_with(
+            second.path(),
+            store.path(),
+            &reports.path().join("seeded.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "1"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        );
+        assert!(
+            stderr.contains("registry build units from"),
+            "the profile should be given the other checkout's units: {stderr}"
+        );
+        let flavors = find_files(&profile.join("build/seeded-dep"), |path| {
+            file_name_is(path, |name| name == "flavor.rs")
+        })
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+        assert!(
+            flavors.iter().any(|flavor| flavor.contains("spicy")),
+            "the copied build script should have run here: {flavors:?}"
+        );
+    }
+
+    /// `Swatinem/rust-cache` saves a profile's `build`, `.fingerprint` and
+    /// `deps` and nothing beside them, so the target directory the next job
+    /// restores has the build-script launchers without the mbx they exec.
+    /// Cargo runs a build script whose inputs changed without compiling it
+    /// again, through its launcher.
+    #[cfg(unix)]
+    #[test]
+    fn build_scripts_rerun_in_a_target_restored_without_its_pinned_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        // A short path, so the launchers name the pinned mbx in a shebang as
+        // they do in a CI checkout, where nothing can stand in for it.
+        let project = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        write_seeded_dependency(repository.path());
+        write_git_dependent_project(project.path(), repository.path());
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(project.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        // The cache step saves the checkout's own `target/`.
+        let settings = [("MBX_TARGET_VIEWS", "0"), ("CARGO_HOME", home)];
+
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("saved.json"),
+            &settings,
+        );
+        let profile = project.path().join("target/debug");
+        assert!(
+            profile.join(".mbx-build-script-shims").is_dir(),
+            "the build should pin the mbx its build-script launchers exec"
+        );
+        for entry in std::fs::read_dir(&profile).unwrap().flatten() {
+            let kept = ["build", ".fingerprint", "deps"]
+                .iter()
+                .any(|kept| entry.file_name() == *kept);
+            if kept {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("restored.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        );
+
+        let flavors = find_files(&profile.join("build"), |path| {
+            file_name_is(path, |name| name == "flavor.rs")
+        })
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+        assert!(
+            flavors.iter().any(|flavor| flavor.contains("spicy")),
+            "the build script should have run again: {flavors:?}"
+        );
+    }
+
+    /// Build scripts live in Cargo's build directory, which a setting can
+    /// put somewhere other than the top of the target directory mbx manages:
+    /// beside the target, or further down inside it. A cache step can save
+    /// and restore it there like any other directory.
+    #[cfg(unix)]
+    #[test]
+    fn build_scripts_rerun_in_a_build_directory_restored_without_its_pinned_mbx() {
+        // mbx caches nothing built into a directory outside the workspace, so
+        // it puts no launchers there and such a directory is not tried.
+        for build_dir in ["intermediates", "target/cache/intermediates"] {
+            let store = tempfile::tempdir().unwrap();
+            let cargo_home = tempfile::tempdir().unwrap();
+            let repository = tempfile::tempdir().unwrap();
+            let reports = tempfile::tempdir().unwrap();
+            let project = tempfile::Builder::new()
+                .prefix("m")
+                .tempdir_in("/tmp")
+                .unwrap();
+            write_seeded_dependency(repository.path());
+            write_git_dependent_project(project.path(), repository.path());
+            std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+            std::fs::write(
+                project.path().join(".cargo/config.toml"),
+                format!("[build]\nbuild-dir = \"{build_dir}\"\n"),
+            )
+            .unwrap();
+            let home = cargo_home.path().to_str().unwrap();
+            let status = Command::new(cargo())
+                .current_dir(project.path())
+                .args(["generate-lockfile"])
+                .env("CARGO_HOME", home)
+                .status()
+                .expect("cargo should run");
+            assert!(status.success(), "the fixture should resolve");
+            let settings = [("MBX_TARGET_VIEWS", "1"), ("CARGO_HOME", home)];
+
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("saved.json"),
+                &settings,
+            );
+            let profile = project.path().join(build_dir).join("debug");
+            if !profile.join("build").is_dir() {
+                eprintln!("skipped: this Cargo keeps no separate build directory");
+                return;
+            }
+            assert!(
+                project.path().join("target").is_symlink(),
+                "the target directory should be managed for this to test anything"
+            );
+            std::fs::remove_dir_all(profile.join(".mbx-build-script-shims")).unwrap_or_else(
+                |error| panic!("{build_dir}: the build should pin mbx for its launchers: {error}"),
+            );
+            let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
+
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("restored.json"),
+                &[
+                    ("MBX_TARGET_VIEWS", "1"),
+                    ("CARGO_HOME", home),
+                    ("SEEDED_FLAVOR", "spicy"),
+                ],
+            );
+
+            let flavors = find_files(&profile.join("build"), |path| {
+                file_name_is(path, |name| name == "flavor.rs")
+            })
+            .into_iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect::<Vec<_>>();
+            assert!(
+                flavors.iter().any(|flavor| flavor.contains("spicy")),
+                "{build_dir}: the build script should have run again: {flavors:?}"
+            );
+        }
+    }
+
+    /// mbx hands some commands to Cargo as they are, `cargo run` with a
+    /// `--config` among them. They build without the cache, into a target
+    /// directory an earlier build through the cache left launchers in.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_handed_to_cargo_runs_build_scripts_restored_without_their_pinned_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let project = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        write_seeded_dependency(repository.path());
+        write_git_dependent_project(project.path(), repository.path());
+        std::fs::write(
+            project.path().join("src/main.rs"),
+            "fn main() {\n    println!(\"flavor: {}\", app::flavor());\n}\n",
+        )
+        .unwrap();
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(project.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("saved.json"),
+            &[("MBX_TARGET_VIEWS", "0"), ("CARGO_HOME", home)],
+        );
+        let profile = project.path().join("target/debug");
+        std::fs::remove_dir_all(profile.join(".mbx-build-script-shims"))
+            .expect("the build should pin the mbx its build-script launchers exec");
+        let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
+
+        let output = isolated_cargo_command(
+            mbx_command(),
+            project.path(),
+            store.path(),
+            &reports.path().join("run.json"),
+            &["run", "--offline", "--config", "term.quiet=true"],
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        )
+        .output()
+        .expect("mbx should run");
+
+        assert!(
+            output.status.success(),
+            "the run failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "flavor: spicy",
+            "the build script should have run again"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_checkouts_first_check_starts_with_another_checkouts_check_units() {
@@ -7973,11 +9787,13 @@ mod target_views {
         let reports = tempfile::tempdir().unwrap();
         write_project(gone.path());
 
+        // Without baseline state: a unit rustc wrote within the last minute
+        // is never collected, and this checkout's directory would stay.
         build_with(
             gone.path(),
             store.path(),
             &reports.path().join("gone.json"),
-            &[("MBX_TARGET_VIEWS", "1")],
+            &[("MBX_TARGET_VIEWS", "1"), ("MBX_SHARED_INCREMENTAL", "0")],
         );
         let directory = managed(gone.path());
         std::fs::remove_dir_all(gone.path()).unwrap();
@@ -8177,7 +9993,13 @@ fn verification_is_clean_across_target_directories() {
     let second = tempfile::tempdir().unwrap();
     write_project(project.path());
 
-    build_into_target(project.path(), store.path(), first.path(), &[]);
+    // Stored without state, so verification has a result to compare with.
+    build_into_target(
+        project.path(),
+        store.path(),
+        first.path(),
+        &[("MBX_SHARED_INCREMENTAL", "0")],
+    );
     let report = reports.path().join("verify.json");
     let stderr = build_into_target(
         project.path(),
@@ -8243,6 +10065,8 @@ exit "$status"
     let rustc = which::which("rustc").unwrap();
     let settings = [
         ("MBX_INCREMENTAL", "0"),
+        // Stored without state, so verification has a result to audit.
+        ("MBX_SHARED_INCREMENTAL", "0"),
         ("MBX_CACHE_LINKS", "0"),
         ("RUSTC", wrapper.to_str().unwrap()),
         ("TEST_REAL_RUSTC", rustc.to_str().unwrap()),
@@ -8830,7 +10654,13 @@ fn sampled_verification_reaches_wrappers_and_full_verification_overrides_it() {
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     write_project(project.path());
-    let settings = [("MBX_TARGET_VIEWS", "0"), ("MBX_INCREMENTAL", "0")];
+    // Verification compares against a result compiled without state, which a
+    // local build only stores for a workspace crate with the baseline off.
+    let settings = [
+        ("MBX_TARGET_VIEWS", "0"),
+        ("MBX_INCREMENTAL", "0"),
+        ("MBX_SHARED_INCREMENTAL", "0"),
+    ];
     build_with(
         project.path(),
         store.path(),
@@ -9085,6 +10915,10 @@ fn native_shim(shims: &Path, stem: &str) -> PathBuf {
 /// repointed at whichever binary started a session last. A job whose binary
 /// was then cleaned up left every other job's `HOST_CC` dangling, and their
 /// next C compile failed with `ToolNotFound`.
+///
+/// `HOST_CC` is now one path for every installation, so an update does not
+/// rerun the build scripts watching it, and each build reaches its own
+/// installation through `MBX_NATIVE_SHIMS_DIR`.
 #[cfg(unix)]
 #[test]
 fn another_installation_leaving_does_not_strand_the_c_shim() {
@@ -9111,7 +10945,8 @@ fn another_installation_leaving_does_not_strand_the_c_shim() {
             project.join("build.rs"),
             r#"fn main() {
     let compiler = std::env::var("HOST_CC").unwrap_or_default();
-    std::fs::write(std::env::var("HOST_CC_RECORD").unwrap(), compiler).unwrap();
+    let native = std::env::var("MBX_NATIVE_SHIMS_DIR").unwrap_or_default();
+    std::fs::write(std::env::var("HOST_CC_RECORD").unwrap(), format!("{compiler}\n{native}")).unwrap();
 }
 "#,
         )
@@ -9130,26 +10965,117 @@ fn another_installation_leaving_does_not_strand_the_c_shim() {
                 ("HOST_CC_RECORD", record.to_str().unwrap()),
             ],
         );
-        let host_cc = PathBuf::from(std::fs::read_to_string(&record).unwrap());
+        let recorded_text = std::fs::read_to_string(&record).unwrap();
+        let (host_cc, native) = recorded_text.split_once('\n').unwrap();
+        let (host_cc, native) = (PathBuf::from(host_cc), PathBuf::from(native));
         assert!(
             host_cc.starts_with(cache.join("shims")),
             "{name} should build through a C shim: {}",
             host_cc.display()
         );
-        recorded.push(host_cc);
+        assert!(
+            native.join(mbx::session::CC_SHIM_STEM).is_symlink(),
+            "{name} should name its own shim directory: {}",
+            native.display()
+        );
+        recorded.push((host_cc, native));
     }
-    assert_ne!(recorded[0], recorded[1], "each installation owns its shim");
+    assert_eq!(
+        recorded[0].0, recorded[1].0,
+        "every installation hands build scripts the same HOST_CC"
+    );
+    assert_ne!(
+        recorded[0].1, recorded[1].1,
+        "each installation owns its shim"
+    );
     std::fs::remove_dir_all(directory.path().join("leaving install")).unwrap();
 
-    // The staying job's build is still running with the path it was handed.
-    let probe = isolated_command(&recorded[0])
-        .arg("--version")
-        .output()
+    // The staying job's build is still running with the environment it was
+    // handed, and a build system that recorded the path may run it later
+    // outside any build.
+    for native in [Some(&recorded[0].1), None] {
+        let mut probe = isolated_command(&recorded[0].0);
+        probe.arg("--version").env_remove("MBX_NATIVE_SHIMS_DIR");
+        if let Some(native) = native {
+            probe.env("MBX_NATIVE_SHIMS_DIR", native);
+        }
+        let probe = probe.output().unwrap();
+        assert!(
+            probe.status.success(),
+            "the shim a build was handed must survive another install leaving: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+    }
+}
+
+/// A version manager or the GitHub action installs each mbx version at a
+/// new path. The C shim handed to build scripts used to be named after that
+/// path, so the first build after every update saw `HOST_CC` change and
+/// reran every build script that watches it -- the `cc` crate's -- and
+/// rebuilt everything that depends on those crates.
+#[cfg(unix)]
+#[test]
+fn updating_mbx_does_not_rerun_build_scripts_that_watch_host_cc() {
+    if !has_c_compiler() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    // Declares what the `cc` crate declares, and counts its runs.
+    std::fs::write(
+        project.join("build.rs"),
+        r#"use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=HOST_CC");
+    let mut runs = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::var("BUILD_SCRIPT_RUNS").unwrap())
         .unwrap();
+    writeln!(runs, "{}", std::env::var("HOST_CC").unwrap_or_default()).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    generate_lockfile(&project);
+    let runs = directory.path().join("runs");
+    for version in ["old", "new"] {
+        let install = directory.path().join(format!("{version} install"));
+        std::fs::create_dir(&install).unwrap();
+        let executable = install.join("mbx");
+        std::fs::copy(env!("CARGO_BIN_EXE_mbx"), &executable).unwrap();
+        cargo_with_command(
+            isolated_command(&executable),
+            &project,
+            &cache,
+            &directory.path().join(format!("{version}.json")),
+            &["build", "--offline"],
+            &[
+                ("MBX_GC_AUTO", "0"),
+                ("MBX_BUILD_SCRIPT_EXECUTION", "0"),
+                ("BUILD_SCRIPT_RUNS", runs.to_str().unwrap()),
+            ],
+        );
+    }
+    let recorded = std::fs::read_to_string(&runs).unwrap();
+    let recorded: Vec<_> = recorded.lines().collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the build script should run once, not again after the update: {recorded:?}"
+    );
     assert!(
-        probe.status.success(),
-        "the shim a running build was handed must survive another install leaving: {}",
-        String::from_utf8_lossy(&probe.stderr)
+        recorded[0].starts_with(cache.join("shims").to_str().unwrap()),
+        "the build should have gone through a C shim: {recorded:?}"
     );
 }
 
@@ -9710,27 +11636,26 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
         &settings,
     );
     let prediction = find_files(&store.join("actions/task-manifests/v1"), |path| {
-        path.extension().is_some_and(|ext| ext == "json")
+        path.extension()
+            .is_some_and(|ext| ext == "bin" || ext == "json")
     })
     .into_iter()
     .flat_map(|path| {
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        manifest["predictions"].as_array().unwrap().clone()
+        let task = path.file_stem().unwrap().to_str().unwrap();
+        mbx_cache_core::read_task_manifest(&store.join("actions"), task)
+            .unwrap()
+            .unwrap()
+            .predictions
     })
     .find(|prediction| {
-        prediction["adapter"] == "rustc"
-            && serde_json::from_str::<serde_json::Value>(prediction["payload"].as_str().unwrap())
-                .unwrap()["crate_name"]
+        prediction.adapter == "rustc"
+            && serde_json::from_str::<serde_json::Value>(&prediction.payload).unwrap()["crate_name"]
                 == "fixture"
     })
     .expect("the workspace compilation published a cache prediction");
     let flights = store.join("scheduler/inflight");
     std::fs::create_dir_all(&flights).unwrap();
-    let lock_path = flights.join(format!(
-        "rustc-{}",
-        prediction["invocation"]["hash"].as_str().unwrap()
-    ));
+    let lock_path = flights.join(format!("rustc-{}", prediction.invocation.hash));
     let mut holder = fslock::LockFile::open(&lock_path).unwrap();
     assert!(holder.try_lock().unwrap());
     std::fs::write(
@@ -9786,6 +11711,131 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
         &settings,
     );
     assert!(warm["hits"].as_u64().unwrap() > 0, "{warm}\n{stderr}");
+}
+
+/// Two checkouts of one workspace wait for each other only when the workspace
+/// crate's inputs match and it compiles without incremental state.
+#[cfg(unix)]
+#[test]
+fn workspace_flights_are_shared_only_by_identical_stateless_compiles() {
+    use std::time::{Duration, Instant};
+
+    struct ReleaseCompiler(PathBuf);
+    impl Drop for ReleaseCompiler {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+
+    // (learned incremental, the second checkout's edit, whether it waits)
+    let edit = "pub fn changed() -> u32 { 42 }\n";
+    let other = "pub fn changed() -> u32 { 43 }\n";
+    for (learned, second_edit, waits) in
+        [("0", edit, true), ("0", other, false), ("1", edit, false)]
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store");
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        write_project(&first);
+        write_project(&second);
+        let wrapper = directory.path().join("gated-rustc");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case " $* " in
+  *" --crate-name fixture "*)
+    : > "$TEST_GATE.entered"
+    while [ ! -e "$TEST_GATE.release" ]; do sleep 0.02; done
+    ;;
+esac
+exec "$TEST_REAL_RUSTC" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real_rustc = which::which("rustc").unwrap();
+        let gate = |name: &str| directory.path().join(name);
+        let settings = |gate: &Path| {
+            [
+                ("MBX_LOG", "debug".to_string()),
+                ("MBX_TARGET_VIEWS", "0".to_string()),
+                ("MBX_SHARE_WORKSPACE_ROOT", "1".to_string()),
+                ("MBX_LEARNED_INCREMENTAL", learned.to_string()),
+                ("CARGO_INCREMENTAL", "0".to_string()),
+                ("RUSTC", wrapper.display().to_string()),
+                ("TEST_REAL_RUSTC", real_rustc.display().to_string()),
+                ("TEST_GATE", gate.display().to_string()),
+            ]
+        };
+        let command = |project: &Path, name: &str| {
+            let settings = settings(&gate(name));
+            let settings = settings
+                .each_ref()
+                .map(|(key, value)| (*key, value.as_str()));
+            let mut command = isolated_cargo_command(
+                mbx_command(),
+                project,
+                &store,
+                &gate(&format!("{name}.json")),
+                &["build", "--offline"],
+                &settings,
+            );
+            command
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(gate(&format!("{name}.stderr"))).unwrap());
+            command
+        };
+        let log = |name: &str| std::fs::read_to_string(gate(&format!("{name}.stderr"))).unwrap();
+        let open_gate = |name: &str| std::fs::write(gate(&format!("{name}.release")), "").unwrap();
+        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // The seed leaves the prediction both checkouts key their compile by.
+        open_gate("seed");
+        assert!(command(&first, "seed").status().unwrap().success());
+        std::fs::write(first.join("src/lib.rs"), edit).unwrap();
+        std::fs::write(second.join("src/lib.rs"), second_edit).unwrap();
+
+        let leader = BuildChildGuard::spawn_group(&mut command(&first, "leader")).unwrap();
+        let _release_leader = ReleaseCompiler(gate("leader.release"));
+        wait_for("the first compiler", &mut || {
+            gate("leader.entered").exists()
+        });
+        let mut follower = BuildChildGuard::spawn_group(&mut command(&second, "follower")).unwrap();
+        let _release_follower = ReleaseCompiler(gate("follower.release"));
+        if waits {
+            wait_for("the second build to join the flight", &mut || {
+                log("follower").contains("waiting for flight rustc-action-")
+            });
+            open_gate("leader");
+        } else {
+            // It reaches its own compiler while the first is still in its.
+            wait_for("the second compiler", &mut || {
+                gate("follower.entered").exists()
+            });
+        }
+        open_gate("follower");
+        wait_for("the second build", &mut || {
+            follower.try_wait().unwrap().is_some()
+        });
+        open_gate("leader");
+        for (child, name) in [(leader, "leader"), (follower, "follower")] {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", log(name));
+        }
+        assert_eq!(
+            !gate("follower.entered").exists(),
+            waits,
+            "learned={learned}: {}",
+            log("follower")
+        );
+    }
 }
 
 /// A dependency waiter with different inputs must not serialize the builds behind it.
@@ -10097,4 +12147,754 @@ fn damaged_shared_out_dir_falls_back_in_a_second_checkout() {
             );
         }
     }
+}
+
+/// A proc macro linked twice from the same inputs need not have the same bytes,
+/// and a checkout holding the other copy must still hit for what expands it.
+#[test]
+fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
+    let project = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let path = project.path();
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::create_dir_all(path.join("macros/src")).unwrap();
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = { path = \"macros\" }\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("src/lib.rs"), "macros::nothing!();\n").unwrap();
+    std::fs::write(
+        path.join("macros/Cargo.toml"),
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("macros/src/lib.rs"),
+        "#[proc_macro]\npub fn nothing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    Default::default()\n}\n",
+    )
+    .unwrap();
+    generate_lockfile(path);
+    // Verification never carries state, so it shares keys only with a build
+    // that carried none either.
+    let without_state = ("MBX_SHARED_INCREMENTAL", "0");
+    build_with(
+        path,
+        store.path(),
+        &reports.path().join("cold.json"),
+        &[without_state],
+    );
+
+    // Verifying the macro has to leave its dependents keyed as a restore
+    // does, or they miss instead of being verified.
+    wipe_target(path);
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("verified.json"),
+        &[without_state, ("MBX_VERIFY", "1")],
+    );
+    assert_eq!(count(&stats, "verifications"), 2, "{stats}");
+
+    // Stand in for another link of the same compilation: other bytes, recorded
+    // as produced by the same action.
+    let records = find_files(&path.join("target"), |path| {
+        file_name_is(path, |name| name.ends_with(".mbx-action"))
+            && path.to_string_lossy().contains("macros")
+    });
+    assert_eq!(records.len(), 1, "{records:?}");
+    let library = records[0].with_extension("");
+    let mut bytes = std::fs::read(&library).unwrap();
+    bytes.extend_from_slice(b"another link");
+    // The restored or stored file may be a read-only link into the store.
+    std::fs::remove_file(&library).unwrap();
+    std::fs::write(&library, &bytes).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    record["artifact"] = serde_json::to_value(mbx_cache_core::CacheDigest::blake3(&bytes)).unwrap();
+    std::fs::write(
+        &records[0],
+        mbx_cache_core::canonical_json(&record).unwrap(),
+    )
+    .unwrap();
+
+    let clean = Command::new(cargo())
+        .current_dir(path)
+        .args(["clean", "--offline", "-p", "consumer"])
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .unwrap();
+    assert!(clean.success());
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("relinked.json"),
+        &[without_state],
+    );
+
+    assert_eq!(count(&stats, "misses"), 0, "{stats}");
+    assert_eq!(count(&stats, "hits"), 1, "{stats}");
+}
+
+/// rustc gives a proc macro another crate hash in another directory, under the
+/// same key. A crate compiled against one copy must not be restored beside the
+/// other, which rustc refuses to load it with.
+#[test]
+fn a_dependent_is_not_restored_beside_a_proc_macro_with_another_crate_hash() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let one = directory.path().join("one");
+    let two = directory.path().join("two");
+    for project in [&one, &two] {
+        let write = |path: &str, contents: &str| {
+            let path = project.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"macros\", \"other\", \"user\"]\nresolver = \"2\"\n",
+        );
+        write(
+            "macros/Cargo.toml",
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        );
+        write(
+            "macros/src/lib.rs",
+            "#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+        );
+        for name in ["other", "user"] {
+            write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = {{ path = \"../macros\" }}\n"
+                ),
+            );
+            write(
+                &format!("{name}/src/lib.rs"),
+                "pub use macros::answer;\npub const ANSWER: u8 = macros::answer!();\n",
+            );
+        }
+        write(
+            "user/tests/it.rs",
+            "#[test]\nfn answer() {\n    assert_eq!(user::ANSWER, user::answer!());\n}\n",
+        );
+        generate_lockfile(project);
+    }
+    let build = |project: &Path, arguments: &[&str]| {
+        let arguments = [&["build", "--offline"], arguments].concat();
+        // Target views would take the target directories away with the store.
+        cargo_with(
+            project,
+            &store,
+            &directory.path().join("report.json"),
+            &arguments,
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("MBX_LEARNED_INCREMENTAL", "0"),
+                ("MBX_SHARED_INCREMENTAL", "0"),
+            ],
+        )
+        .0
+    };
+    build(&one, &["-p", "other"]);
+    // The store is evicted, but the first checkout keeps the macro it built.
+    std::fs::rename(&store, directory.path().join("evicted")).unwrap();
+    build(&two, &["-p", "other"]);
+    // Without a record the dependents are keyed by bytes, which would avoid the
+    // bad restore without reading the metadata of a real library.
+    let record = |project: &Path| -> serde_json::Value {
+        let records = find_files(&project.join("target"), |path| {
+            file_name_is(path, |name| name.ends_with(".mbx-action"))
+                && path.to_string_lossy().contains("macros")
+        });
+        assert_eq!(records.len(), 1, "{records:?}");
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap()
+    };
+    let (first, second) = (record(&one), record(&two));
+    assert_eq!(first["action"], second["action"]);
+    assert!(first["metadata"].is_object() || first["metadata"].is_string());
+    assert_ne!(first["metadata"], second["metadata"]);
+    // A crate the store has never seen is unconsulted rather than missed.
+    let compiled = |stats: &serde_json::Value| count(stats, "misses") + count(stats, "unconsulted");
+    let stats = build(&one, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert_eq!(compiled(&stats), 1, "{stats}");
+    let stats = build(&two, &["--tests"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert!(compiled(&stats) > 0, "{stats}");
+    // Beside the macro it was compiled against, the same crate is restored.
+    std::fs::remove_dir_all(two.join("target")).unwrap();
+    let stats = build(&two, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 2, "{stats}");
+    assert_eq!(compiled(&stats), 0, "{stats}");
+}
+
+/// A binary whose build script asks the MSVC linker to export symbols is
+/// cached with the import library and export file `link.exe` writes beside it,
+/// and a second checkout restores all three.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut programs = Vec::new();
+    for checkout in ["first", "second"] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("build.rs"),
+            "fn main() {\n    println!(\"cargo:rustc-link-arg-bin=viewer=/EXPORT:NvOptimusEnablement,DATA\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.rs"),
+            "#[unsafe(no_mangle)]\npub static NvOptimusEnablement: u32 = 1;\nfn main() {\n    println!(\"{}\", NvOptimusEnablement);\n}\n",
+        )
+        .unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        // The link itself must be modeled in both checkouts: a bypass counts as
+        // neither a hit nor a miss, so the counts below cannot show it.
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the export link bypassed the cache: {stats}"
+        );
+        if checkout == "second" {
+            assert!(
+                count(&stats, "hits") > 0 && count(&stats, "misses") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            );
+        }
+        // `link.exe` writes both next to the program, and a restore must too.
+        for extension in ["exe", "lib", "exp"] {
+            let found = find_files(&targets, |path| {
+                file_name_is(path, |name| {
+                    name.starts_with("viewer") && name.ends_with(&format!(".{extension}"))
+                })
+            });
+            assert!(
+                !found.is_empty(),
+                "{checkout}: no viewer .{extension} under {}: {stderr}",
+                targets.display()
+            );
+        }
+        programs.push(find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        }));
+    }
+    for program in programs.iter().flatten() {
+        let output = Command::new(program).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+    }
+}
+
+/// A binary whose build script compiles an icon or version block with `rc.exe`
+/// and hands the `.res` to the linker is cached: a second checkout hits, and
+/// a changed resource links again and lands in the program.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_linking_a_build_script_resource_is_keyed_by_its_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    for (checkout, marker) in [("first", "AAAA"), ("second", "AAAA"), ("third", "BBBB")] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        // The empty entry every `.res` starts with, then one RCDATA resource
+        // holding the marker, written the way `rc.exe` lays it out.
+        std::fs::write(
+            project.join("build.rs"),
+            format!(
+                r#"fn main() {{
+    let mut bytes = vec![0u8, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0];
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&0x20u32.to_le_bytes());
+    bytes.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0xFF, 0xFF, 1, 0]);
+    bytes.extend_from_slice(&[0u8; 4]);
+    bytes.extend_from_slice(&0x30u16.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 10]);
+    bytes.extend_from_slice(b"{marker}");
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("viewer_res.res");
+    std::fs::write(&path, bytes).unwrap();
+    println!("cargo:rustc-link-arg-bin=viewer={{}}", path.display());
+}}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.rs"),
+            "fn main() {\n    println!(\"ok\");\n}\n",
+        )
+        .unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the resource link bypassed the cache: {stats}\n{stderr}"
+        );
+        if checkout == "second" {
+            assert!(
+                count(&stats, "hits") > 0
+                    && count(&stats, "misses") == 0
+                    && count(&stats, "unconsulted") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            );
+        } else if checkout == "third" {
+            assert!(count(&stats, "misses") > 0, "{stats}");
+        }
+        let programs = find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        });
+        assert!(!programs.is_empty(), "{checkout}: no viewer.exe");
+        let bytes = std::fs::read(&programs[0]).unwrap();
+        let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+        assert!(
+            holds(marker.as_bytes()),
+            "{checkout}: its resource is missing"
+        );
+        assert!(
+            !holds(if marker == "AAAA" { b"BBBB" } else { b"AAAA" }),
+            "{checkout}: another checkout's resource"
+        );
+    }
+}
+
+/// Two clones of one commit whose `ver` library's build script watches the
+/// checkout's reflog, which every clone writes for itself. Returns the second
+/// clone's statistics after the first has filled the shared cache.
+fn build_two_clones_watching_the_reflog(ver_takes_an_extern: bool) -> serde_json::Value {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("ver/src")).unwrap();
+    std::fs::create_dir_all(origin.join("app/src")).unwrap();
+    std::fs::create_dir_all(origin.join("helper/src")).unwrap();
+    std::fs::write(
+        origin.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ver\", \"app\", \"helper\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+        )
+    };
+    let helper_dependency = if ver_takes_an_extern {
+        "helper = { path = \"../helper\" }\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        origin.join("ver/Cargo.toml"),
+        manifest("ver", helper_dependency),
+    )
+    .unwrap();
+    std::fs::write(origin.join("helper/Cargo.toml"), manifest("helper", "")).unwrap();
+    std::fs::write(origin.join("helper/src/lib.rs"), "pub fn help() {}\n").unwrap();
+    std::fs::write(
+        origin.join("app/Cargo.toml"),
+        manifest("app", "ver = { path = \"../ver\" }\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/build.rs"),
+        r#"fn main() {
+    let root = std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    println!("cargo:rerun-if-changed={}/.git/HEAD", root.display());
+    println!("cargo:rerun-if-changed={}/.git/logs/HEAD", root.display());
+    println!("cargo:rustc-env=VERSION=1.0.0");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/src/lib.rs"),
+        "pub fn version() -> &'static str { env!(\"VERSION\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("app/src/lib.rs"),
+        "pub fn show() -> &'static str { ver::version() }\n",
+    )
+    .unwrap();
+    std::fs::write(origin.join(".gitignore"), "target\n").unwrap();
+    generate_lockfile(&origin);
+    fixture_git(&origin, &["init", "-q", "-b", "main"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "-q", "-m", "initial"]);
+    let settings = [("MBX_SHARE_WORKSPACE_ROOT", "1")];
+    let mut second = None;
+    for name in ["a", "b"] {
+        let clone = root.path().join(name);
+        fixture_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        // Each clone's reflog is its own.
+        let reflog = clone.join(".git/logs/HEAD");
+        let mut text = std::fs::read_to_string(&reflog).unwrap_or_default();
+        text.push_str(&format!("checkout of clone {name}\n"));
+        std::fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        std::fs::write(&reflog, text).unwrap();
+        let (stats, stderr) = build_with(
+            &clone,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        if name == "b" {
+            let _ = stderr;
+            second = Some(stats);
+        }
+    }
+    second.unwrap()
+}
+
+/// A library that takes no extern and builds only as a library cannot run a
+/// proc macro, so a reflog that differs per clone no longer splits its key.
+#[test]
+fn clones_with_different_reflogs_share_a_library_that_can_run_no_proc_macro() {
+    let stats = build_two_clones_watching_the_reflog(false);
+    // The only miss is the build script's own compile, which reads the
+    // checkout's manifest directory.
+    assert_eq!(
+        count(&stats, "misses"),
+        1,
+        "`ver` and the crate built on it should hit in the second clone: {stats}"
+    );
+    assert!(count(&stats, "hits") >= 4, "{stats}");
+}
+
+/// With an `--extern` the library might run a proc macro that reads the
+/// reflog, so the reflog stays in its key and the second clone recompiles it.
+#[test]
+fn clones_with_different_reflogs_do_not_share_a_library_that_takes_an_extern() {
+    let stats = build_two_clones_watching_the_reflog(true);
+    let slow = stats["slow_compilations"].to_string();
+    assert!(
+        slow.contains("\"ver\""),
+        "`ver` should be recompiled in the second clone: {stats}"
+    );
+}
+
+/// Compilations that were keyed and then had to run, whether mbx looked the
+/// key up or already knew the store could not hold it.
+fn compiled(stats: &serde_json::Value) -> u64 {
+    count(stats, "misses") + count(stats, "unconsulted")
+}
+
+/// Write a compiler that answers for the processor `TEST_HOST_CPU` names, so
+/// one machine can stand in for two.
+#[cfg(unix)]
+fn write_rustc_for_host_cpu(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let wrapper = directory.join("rustc-for-host-cpu");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" --crate-name=mbx_host_cpu "*)
+    [ -n "$TEST_HOST_CPU" ] || exit 1
+    printf 'attributes #0 = {{ "target-cpu"="%s" "target-features"="" }}\n' "$TEST_HOST_CPU"
+    ;;
+  *) exec {:?} "$@" ;;
+esac
+"#,
+            which::which("rustc").unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+/// `target-cpu=native` reads the same on every machine and compiles for each
+/// one's own processor, so a store two machines share must tell them apart.
+#[cfg(unix)]
+#[test]
+fn native_code_is_restored_only_on_the_processor_it_was_built_for() {
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let rustc = write_rustc_for_host_cpu(scratch.path());
+    let run = |cpu: &str, flags: &str| {
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        let (stats, _) = build_with(
+            project.path(),
+            store.path(),
+            &scratch.path().join("report.json"),
+            &[
+                ("RUSTC", rustc.to_str().unwrap()),
+                ("RUSTFLAGS", flags),
+                ("TEST_HOST_CPU", cpu),
+            ],
+        );
+        (
+            count(&stats, "hits"),
+            compiled(&stats),
+            stats["bypasses"]["host-cpu-unknown"].as_u64().unwrap_or(0),
+        )
+    };
+
+    let native = "-Ctarget-cpu=native";
+    assert_eq!(run("znver4", native), (0, 1, 0));
+    assert_eq!(run("znver4", native), (1, 0, 0));
+    assert_eq!(run("nehalem", native), (0, 1, 0), "another processor");
+    assert_eq!(run("nehalem", native), (1, 0, 0));
+    assert_eq!(run("", native), (0, 0, 1), "an unknown processor");
+
+    // Every other build is shared between processors, as it always was.
+    assert_eq!(run("znver4", "-Copt-level=1"), (0, 1, 0));
+    assert_eq!(run("nehalem", "-Copt-level=1"), (1, 0, 0));
+}
+
+/// A build script passes `CFLAGS` to a C compiler mbx never sees, so the
+/// output it caches is bound to the processor as well.
+#[cfg(unix)]
+#[test]
+fn build_script_output_built_with_native_cflags_stays_with_its_processor() {
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let rustc = write_rustc_for_host_cpu(scratch.path());
+    let executed = |cpu: &str, cflags: &str| {
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::write(
+            project.path().join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    std::fs::write("ran", "").unwrap();
+}
+"#,
+        )
+        .unwrap();
+        build_with(
+            project.path(),
+            store.path(),
+            &scratch.path().join("report.json"),
+            &[
+                ("RUSTC", rustc.to_str().unwrap()),
+                ("MBX_CACHE_LINKS", "0"),
+                ("CFLAGS", cflags),
+                ("TEST_HOST_CPU", cpu),
+            ],
+        );
+        project.path().join("ran").exists()
+    };
+
+    let native = "-O2 -march=native";
+    assert!(executed("znver4", native));
+    assert!(!executed("znver4", native));
+    assert!(executed("nehalem", native), "another processor");
+    assert!(!executed("nehalem", native));
+
+    assert!(executed("znver4", "-O2"));
+    assert!(!executed("nehalem", "-O2"));
+}
+
+/// A crate `app` that depends on a stand-in for `sqlx`.
+fn write_sqlx_workspace(root: &Path) {
+    for (name, manifest, source) in [
+        ("sqlx", "", "pub fn connect() {}\n"),
+        (
+            "app",
+            "\n[dependencies]\nsqlx = { path = \"../sqlx\" }\n",
+            "pub fn run() { sqlx::connect() }\n",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        std::fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"sqlx\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+}
+
+/// SQLx's query macros compile a crate against a database's schema and leave
+/// no record of it, so only a crate checked against saved query data is cached.
+#[test]
+fn a_crate_checked_against_a_live_database_is_not_restored() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let run = |saved: Option<&str>, settings: &[(&str, &str)]| {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        write_sqlx_workspace(root);
+        if let Some(saved) = saved {
+            std::fs::create_dir(root.join(".sqlx")).unwrap();
+            std::fs::write(root.join(".sqlx/query-1.json"), saved).unwrap();
+        }
+        generate_lockfile(root);
+        let (stats, _) = build_with(
+            root,
+            store.path(),
+            &reports.path().join("report.json"),
+            settings,
+        );
+        (
+            count(&stats, "hits"),
+            compiled(&stats),
+            stats["bypasses"]["live-database"].as_u64().unwrap_or(0),
+        )
+    };
+
+    let live = [("DATABASE_URL", "sqlite:app.db"), ("SQLX_OFFLINE", "false")];
+    let offline = [("DATABASE_URL", "sqlite:app.db"), ("SQLX_OFFLINE", "true")];
+    // `sqlx` itself is cached either way; only the crate that uses it is not.
+    assert_eq!(run(None, &live), (0, 1, 1));
+    assert_eq!(run(None, &live), (1, 0, 1));
+    assert_eq!(run(Some("{}"), &offline), (1, 1, 0));
+    assert_eq!(run(Some("{}"), &offline), (2, 0, 0));
+    assert_eq!(run(Some("{\"changed\":true}"), &offline), (1, 1, 0));
+}
+
+/// Restored scheduler state must not vouch for a crate that was checked against
+/// a database, or against saved answers the restoring checkout may not have.
+#[test]
+fn exported_scheduler_state_leaves_out_crates_that_use_sqlx() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write_sqlx_workspace(root);
+    generate_lockfile(root);
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let settings = [
+        ("DATABASE_URL", "sqlite:app.db"),
+        ("SQLX_OFFLINE", "false"),
+        ("MBX_TARGET_VIEWS", "0"),
+    ];
+    let report = scratch.path().join("report.json");
+    build_with(root, store.path(), &report, &settings);
+    let imported = tempfile::tempdir().unwrap();
+    for (command, store) in [("export", store.path()), ("import", imported.path())] {
+        if command == "import" {
+            std::fs::remove_dir_all(root.join("target")).unwrap();
+            std::fs::create_dir(root.join("target")).unwrap();
+        }
+        let output = mbx_command()
+            .current_dir(root)
+            .args(["cache", command])
+            .arg(&bundle)
+            .envs(settings)
+            .env("MBX_CACHE_DIR", store)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(root.join("target/debug").exists());
+    let (stats, _) = build_with(root, imported.path(), &report, &settings);
+    // `app` runs rustc again, and Cargo starts none for `sqlx` itself.
+    assert_eq!(stats["bypasses"]["live-database"], 1, "{stats}");
+    assert_eq!((count(&stats, "hits"), compiled(&stats)), (0, 0), "{stats}");
+}
+
+/// Cargo takes restored scheduler state for fresh and runs no compiler, so
+/// state built for one processor must not reach another.
+#[cfg(unix)]
+#[test]
+fn exported_scheduler_state_is_not_restored_on_another_processor() {
+    let scratch = tempfile::tempdir().unwrap();
+    let rustc = write_rustc_for_host_cpu(scratch.path());
+    // Whether an import restored the target directory on each processor.
+    let restored = |flags: &str| {
+        let store = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let bundle = bundle.path().join("bundle");
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        let settings = [
+            ("RUSTC", rustc.to_str().unwrap()),
+            ("RUSTFLAGS", flags),
+            ("TEST_HOST_CPU", "znver4"),
+            ("MBX_TARGET_VIEWS", "0"),
+        ];
+        build_with(
+            project.path(),
+            store.path(),
+            &scratch.path().join("report.json"),
+            &settings,
+        );
+        let cache = |store: &Path, cpu: &str, command: &str| {
+            let output = mbx_command()
+                .current_dir(project.path())
+                .args(["cache", command])
+                .arg(&bundle)
+                .envs(settings)
+                .env("TEST_HOST_CPU", cpu)
+                .env("MBX_CACHE_DIR", store)
+                .env_remove("CARGO_TARGET_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        cache(store.path(), "znver4", "export");
+        ["znver4", "nehalem"].map(|cpu| {
+            std::fs::remove_dir_all(project.path().join("target")).unwrap();
+            std::fs::create_dir(project.path().join("target")).unwrap();
+            let imported = tempfile::tempdir().unwrap();
+            cache(imported.path(), cpu, "import");
+            project.path().join("target/debug").exists()
+        })
+    };
+
+    assert_eq!(restored("-Ctarget-cpu=native"), [true, false]);
+    assert_eq!(restored("-Copt-level=1"), [true, true]);
 }

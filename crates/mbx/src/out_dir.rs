@@ -43,6 +43,12 @@ pub(crate) const ROOT: &str = "out-dirs/v1";
 /// key then compares.
 pub(crate) const PLACEHOLDER: &str = "out_dir";
 
+/// The placeholder for the directory holding every stable tree, which a
+/// compilation keeping incremental state is remapped by. rustc discards its
+/// state when a `--remap-path-prefix` changes, and a tree's own path changes
+/// with every byte the build script writes.
+pub(crate) const ROOT_PLACEHOLDER: &str = "out_dirs";
+
 /// How often a use is stamped. The marker is what collection ages, and a
 /// crate compiled in an edit loop would otherwise rewrite it every build.
 const USE_STAMP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -121,6 +127,129 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
     }
 }
 
+/// What a source file holds when the crate might assemble a file by a path that
+/// stays the same when the file changes.
+///
+/// rustc does not track a file an assembler `.incbin` reads. Reached through
+/// `OUT_DIR`, its path holds the tree's digest, so a new file is a new path.
+/// Cargo's own `OUT_DIR` has one path for both, and incremental state that
+/// outlives the change would reuse the object made from the old file.
+///
+/// Code can put such a path together from pieces, so a crate that holds
+/// assembly counts whatever paths it names, unless
+/// [`crate::assembly::reads_no_file`] can tell that none of it reads a file.
+/// Assembly a dependency's macro brings in is not seen here; the path given to
+/// it is looked for instead.
+pub(crate) struct UntrackedAssembly {
+    /// How the build-script unit `OUT_DIR` belongs to is named.
+    unit: Vec<String>,
+    /// Where the stable trees are, which [`Self::possible`] looks at itself.
+    trees: PathBuf,
+}
+
+fn holds_any<'a>(bytes: &[u8], mut texts: impl Iterator<Item = impl AsRef<[u8]> + 'a>) -> bool {
+    texts.any(|text| memchr::memmem::find(bytes, text.as_ref()).is_some())
+}
+
+impl UntrackedAssembly {
+    /// What to look for in the crate given the tree `stable`, or `None` when
+    /// there is no telling.
+    pub(crate) fn new(stable: &Path) -> Option<Self> {
+        let original = ORIGINAL.lock().unwrap().clone()?;
+        Self::from_out_dir(Path::new(&original), stable)
+    }
+
+    /// Of `out_dir` only the build-script unit's own directory is looked for
+    /// (`<package>-<hash>`, or `<hash>` from Cargo 1.100), so a path that was
+    /// canonicalized, escaped, or written with other separators is found too.
+    fn from_out_dir(out_dir: &Path, stable: &Path) -> Option<Self> {
+        let name = |path: &Path| Some(path.parent()?.file_name()?.to_str()?.to_owned());
+        let mut unit = vec![name(out_dir)?];
+        unit.extend(
+            crate::util::short_spelling(out_dir)
+                .as_deref()
+                .and_then(name),
+        );
+        Some(Self {
+            unit,
+            trees: stable.parent()?.to_path_buf(),
+        })
+    }
+
+    /// Whether the crate whose root is `source` may assemble such a file, as
+    /// far as can be told before it compiles: by the environment, the generated
+    /// files in `stable`, the Rust files beside `source`, and the files `listed`
+    /// in the dep-info of its last compilation.
+    ///
+    /// The last covers what is compiled from anywhere else, and is not there
+    /// the first time, so [`Self::in_files`] has to be asked again afterwards.
+    pub(crate) fn possible(&self, source: &Path, stable: &Path, listed: &[PathBuf]) -> bool {
+        self.possible_with(
+            source,
+            stable,
+            listed,
+            std::env::vars_os().filter(|(name, _)| name != "OUT_DIR"),
+        )
+    }
+
+    fn possible_with(
+        &self,
+        source: &Path,
+        stable: &Path,
+        listed: &[PathBuf],
+        mut environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> bool {
+        environment.any(|(_, value)| holds_any(value.as_encoded_bytes(), self.unit.iter()))
+            // Compiled files are passed over: their debug info often names the
+            // directory they were built in, and neither rustc nor the
+            // assembler reads a path out of one.
+            || crate::target_seed::any_source(stable, |file| self.file_counts(file))
+            || source.parent().is_none_or(|sources| {
+                // What the scan cannot read, or gives up on, is not clean.
+                any_rust_source(sources, true, |contents| {
+                    holds_any(contents, self.unit.iter())
+                        || (crate::assembly::may_assemble(contents)
+                            && !crate::assembly::reads_no_file(contents))
+                })
+            })
+            || self.in_files(listed)
+    }
+
+    /// Whether one of `files`, which rustc read, may be how the crate assembles
+    /// such a file. One that is gone is not part of the crate any more, and a
+    /// stable tree is not looked at again.
+    pub(crate) fn in_files(&self, files: &[PathBuf]) -> bool {
+        files
+            .iter()
+            .filter(|file| !file.starts_with(&self.trees) && file.exists())
+            .any(|file| self.file_counts(file))
+    }
+
+    /// Whether `file` names the build-script unit, or holds assembly that may
+    /// read a file.
+    fn file_counts(&self, file: &Path) -> bool {
+        use crate::target_seed::source_may_hold;
+        if source_may_hold(file, &self.unit) {
+            return true;
+        }
+        if !source_may_hold(file, &["asm".to_owned()]) {
+            return false;
+        }
+        // One too large to split into tokens is only searched, a piece at a time.
+        let large = std::fs::metadata(file).map_or(true, |metadata| {
+            metadata.len() > crate::assembly::SOURCE_LIMIT
+        });
+        if large {
+            return std::fs::File::open(file)
+                .and_then(crate::assembly::may_assemble_in)
+                .unwrap_or(true);
+        }
+        std::fs::read(file).map_or(true, |contents| {
+            crate::assembly::may_assemble(&contents) && !crate::assembly::reads_no_file(&contents)
+        })
+    }
+}
+
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.
 ///
 /// A bypassed compilation may replace this process with rustc, and a lease
@@ -189,23 +318,40 @@ fn swap_paths(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
 }
 
 /// Whether any Rust source below `directory` mentions `OUT_DIR`.
+pub(crate) fn sources_mention_out_dir(directory: &Path) -> bool {
+    any_rust_source(directory, false, |contents| {
+        memchr::memmem::find(contents, b"OUT_DIR").is_some()
+    })
+}
+
+/// Whether `matches` accepts any Rust source below `directory`, or `unknown`
+/// for one that cannot be read and for more files than the scan looks at.
 ///
 /// Hidden directories, `target`, and `node_modules` are skipped: none of them
 /// hold a crate's own sources, and a workspace root package would otherwise
 /// walk the whole checkout.
-pub(crate) fn sources_mention_out_dir(directory: &Path) -> bool {
+fn any_rust_source(directory: &Path, unknown: bool, matches: impl Fn(&[u8]) -> bool) -> bool {
     let mut pending = vec![directory.to_path_buf()];
     let mut scanned = 0;
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
+            if unknown {
+                return true;
+            }
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Ok(kind) = entry.file_type() else {
+        for entry in entries {
+            let Ok((entry, kind)) = entry.and_then(|entry| {
+                let kind = entry.file_type()?;
+                Ok((entry, kind))
+            }) else {
+                if unknown {
+                    return true;
+                }
                 continue;
             };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             if kind.is_dir() {
                 if !name.starts_with('.') && name != "target" && name != "node_modules" {
                     pending.push(entry.path());
@@ -213,11 +359,9 @@ pub(crate) fn sources_mention_out_dir(directory: &Path) -> bool {
             } else if kind.is_file() && name.ends_with(".rs") {
                 scanned += 1;
                 if scanned > SCAN_FILE_LIMIT {
-                    return false;
+                    return unknown;
                 }
-                if std::fs::read(entry.path())
-                    .is_ok_and(|contents| memchr::memmem::find(&contents, b"OUT_DIR").is_some())
-                {
+                if std::fs::read(entry.path()).map_or(unknown, |contents| matches(&contents)) {
                     return true;
                 }
             }

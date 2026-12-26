@@ -1,7 +1,7 @@
 //! Build-session lifecycle: the cache agent, its transport, and the rustc shim
 //! that cargo invokes through `RUSTC_WRAPPER`.
 
-use crate::config::{Config, MinFree};
+use crate::config::{Config, MinFree, SweepTriggers};
 use crate::events::{ActionDetail, ActionOutcome, EventWriter};
 use crate::util::duration_ns;
 use eyre::Result;
@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-#[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -29,6 +28,7 @@ use tokio::task::JoinHandle;
 mod client;
 pub mod cmake;
 mod diagnostics;
+pub(crate) mod msvc;
 mod server;
 mod shims;
 mod stats;
@@ -40,16 +40,21 @@ pub(crate) mod workspace;
 use client::validate_handshake_response;
 use client::{request_agent_at, request_standalone_agent};
 pub(crate) use diagnostics::{
-    note, report_shim_debug, report_shim_error, report_shim_warning, reserve_stderr_for_compiler,
+    note, report_restore_failure, report_shim_debug, report_shim_error,
+    report_shim_flight_join_debug, report_shim_progress, report_shim_wait_debug,
+    report_shim_warning, reserve_stderr_for_compiler,
 };
-#[cfg(unix)]
-pub(crate) use server::create_fifo;
 pub(crate) use server::listener_unavailable;
 use server::spawn_server;
+#[cfg(unix)]
+pub(crate) use server::{SOCKET_FILE, create_fifo, socket_bind_unavailable};
 pub(crate) use shims::CC_CRATE_ENV;
 #[cfg(all(test, windows))]
 use shims::link_path_shim;
-use shims::{CcShims, install_cc_shims, install_session_shims, is_shim_directory};
+use shims::{
+    CcShims, NativeShims, install_cc_shims, install_msvc_shims, install_session_shims,
+    is_shim_directory,
+};
 pub use shims::{
     PathShims, ShimLink, install_path_shims, install_shim, install_shim_named, shim_file_name,
 };
@@ -62,8 +67,8 @@ pub(crate) use stats::display_stats;
 pub(crate) use stats::session_was_active;
 #[cfg(test)]
 use stats::{
-    ci_summary, short_summary, should_display_short_stats, should_display_stats,
-    stale_manifest_note,
+    ci_summary, compiler_change_note, shared_state_summary, short_summary,
+    should_display_short_stats, should_display_stats,
 };
 
 pub const RUSTC_SHIM_STEM: &str = "mbx-rustc";
@@ -101,14 +106,43 @@ pub(crate) const BUILD_ENV: &str = "MBX_BUILD";
 pub(crate) const VERIFY_ENV: &str = "MBX_VERIFY";
 pub(crate) const SHARE_OUT_DIR_ENV: &str = "MBX_SHARE_OUT_DIR";
 pub(crate) const RESTORE_HARDLINK_ENV: &str = "MBX_RESTORE_HARDLINK";
+/// `1` when fresh rustc outputs may be stored by hard link; see
+/// [`store_hardlink_requested`].
+pub(crate) const STORE_HARDLINK_ENV: &str = "MBX_SESSION_STORE_HARDLINK";
 pub(crate) const SHARE_WORKSPACE_ROOT_ENV: &str = "MBX_SHARE_WORKSPACE_ROOT";
 pub(crate) const BUILD_SCRIPT_EXECUTION_ENV: &str = "MBX_BUILD_SCRIPT_EXECUTION";
 pub(crate) const FORWARD_COMPILER_NOTIFICATIONS_ENV: &str = "MBX_FORWARD_COMPILER_NOTIFICATIONS";
+/// Set to `1` when the shim should run inside a wrapper the project already
+/// configured instead of deferring to it.
+pub(crate) const WRAP_EXISTING_WRAPPER_ENV: &str = "MBX_WRAP_EXISTING_WRAPPER";
+/// Set to `1` on the call the shim makes through the project's own wrapper.
+/// The shim behind it caches there, but does not send the compilation to a
+/// build server: the wrapper's controls run on this machine, not on that one.
+pub(crate) const INSIDE_PROJECT_WRAPPER_ENV: &str = "MBX_INSIDE_PROJECT_WRAPPER";
 pub(crate) const BUILD_SCRIPT_SHIM_PATH_ENV: &str = "MBX_BUILD_SCRIPT_SHIM_PATH";
 pub(crate) const AR_DETERMINISM_ENV: &str = "MBX_AR_DETERMINISM";
 pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
+/// `1` when the build carries incremental state inside cached results; see
+/// [`shared_incremental_requested`].
+pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL";
+/// `1` when carried state is compiled to fit any checkout path; see
+/// [`shared_incremental_any_path_requested`].
+pub(crate) const SHARED_INCREMENTAL_ANY_PATH_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL_ANY_PATH";
+/// `0` when shared incremental state is fetched but never packed; see
+/// [`incremental_state_packing_requested`].
+pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
+/// `1` when a workspace unit keeps rustc state from its first compilation and
+/// that result is stored; see [`baseline_incremental_requested`].
+pub(crate) const BASELINE_INCREMENTAL_ENV: &str = "MBX_SESSION_BASELINE_INCREMENTAL";
+/// A file the first rustc-wrapper call of a build writes its compiler's sysroot
+/// to, when the session warming the compiler could not tell which toolchain
+/// Cargo would use; empty when the session wants no answer. See
+/// [`crate::compiler_warm`].
+pub(crate) const COMPILER_WARM_REQUEST_ENV: &str = "MBX_COMPILER_WARM_REQUEST";
 pub(crate) const GC_AUTO_ENV: &str = "MBX_SESSION_GC_AUTO";
 pub(crate) const GC_MIN_FREE_ENV: &str = "MBX_SESSION_GC_MIN_FREE";
+/// The resolved `gc.max_growth_size` in bytes; empty when it is off.
+pub(crate) const GC_MAX_GROWTH_ENV: &str = "MBX_SESSION_GC_MAX_GROWTH";
 pub(crate) const GC_CACHE_DIR_ENV: &str = "MBX_SESSION_GC_CACHE_DIR";
 pub(crate) const GC_TARGET_ROOT_ENV: &str = "MBX_SESSION_GC_TARGET_ROOT";
 pub(crate) const GC_EXECUTABLE_ENV: &str = "MBX_SESSION_GC_EXECUTABLE";
@@ -131,17 +165,21 @@ const REAL_RUSTDOC_ENV: &str = "MBX_REAL_RUSTDOC";
 const REAL_MIRI_ENV: &str = "MBX_REAL_MIRI";
 pub(crate) const BYPASS_LOG_ENV: &str = "MBX_BYPASS_LOG";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-#[cfg(unix)]
 static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Encode only the resolved retention input the compiler shim needs. The
 /// share form is resolved against the disk being checked, so it cannot be
 /// turned into one byte value while the Cargo session is starting.
-fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(String, String)> {
-    let min_free = min_free.map_or_else(String::new, |min_free| match min_free {
-        MinFree::ShareOfDisk => "share".into(),
-        MinFree::Bytes(bytes) => bytes.to_string(),
-    });
+fn session_gc_environment(config: &Config, triggers: SweepTriggers) -> Vec<(String, String)> {
+    let min_free = triggers
+        .min_free
+        .map_or_else(String::new, |min_free| match min_free {
+            MinFree::ShareOfDisk => "share".into(),
+            MinFree::Bytes(bytes) => bytes.to_string(),
+        });
+    let max_growth = triggers
+        .max_growth_bytes
+        .map_or_else(String::new, |bytes| bytes.to_string());
     // The shim runs from the crate it is compiling, so a relative cache path
     // would probe that crate's disk and could start a collector for a stray
     // cache there. Keep this session-only path separate from MBX_CACHE_DIR so
@@ -160,27 +198,42 @@ fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(St
     vec![
         (GC_AUTO_ENV.into(), u8::from(config.gc.auto).to_string()),
         (GC_MIN_FREE_ENV.into(), min_free),
+        (GC_MAX_GROWTH_ENV.into(), max_growth),
         (GC_CACHE_DIR_ENV.into(), absolute(&config.cache_dir)),
         (GC_TARGET_ROOT_ENV.into(), absolute(&config.target.root)),
         (GC_EXECUTABLE_ENV.into(), executable),
     ]
 }
 
-/// Resolve the session-only low-disk setting without consulting configuration.
-/// A missing or malformed value deliberately disables the shim hook.
-pub(crate) fn low_disk_min_free() -> Option<MinFree> {
-    low_disk_min_free_from_environment(
+/// Create the private temporary directory a build session runs in.
+///
+/// Builds and `mbx doctor` both create their directory here, so the doctor's
+/// transport probe binds a socket path exactly as long as a build's would.
+///
+/// Compiler output passes through it and the test runner puts it on `PATH`.
+pub(crate) fn create_session_dir() -> std::io::Result<tempfile::TempDir> {
+    crate::util::private_temp_dir("mbx-session-")
+}
+
+/// Resolve the session-only sweep settings without consulting configuration.
+/// A missing or malformed value turns its own check off, and the shim hook
+/// with it once neither is left.
+pub(crate) fn session_sweep_triggers() -> Option<SweepTriggers> {
+    sweep_triggers_from_environment(
         std::env::var(GC_AUTO_ENV).ok().as_deref(),
         std::env::var(GC_MIN_FREE_ENV).ok().as_deref(),
+        std::env::var(GC_MAX_GROWTH_ENV).ok().as_deref(),
     )
 }
 
-/// Check the session's resolved cache disk after a real compiler invocation.
+/// Check the session's resolved cache disk after a real compiler invocation:
+/// for less free space than `gc.min_free_size`, and for more lost since the
+/// last collection than `gc.max_growth_size`.
 ///
 /// Persistent wrappers leave the session-only settings absent or empty, so
 /// they never load configuration just to decide whether to probe the disk.
-pub(crate) fn check_low_disk_after_compile() {
-    let Some(min_free) = low_disk_min_free() else {
+pub(crate) fn check_disk_after_compile() {
+    let Some(triggers) = session_sweep_triggers() else {
         return;
     };
     let session_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty());
@@ -194,7 +247,7 @@ pub(crate) fn check_low_disk_after_compile() {
     let mut config = match Config::load() {
         Ok(config) => config,
         Err(error) => {
-            log::debug!("the low-disk sweep check could not load configuration: {error:#}");
+            log::debug!("the sweep check could not load configuration: {error:#}");
             return;
         }
     };
@@ -202,21 +255,29 @@ pub(crate) fn check_low_disk_after_compile() {
     // here would name that crate's disk instead of the session's.
     config.cache_dir = cache_dir.into();
     config.target.root = target_root.into();
-    crate::cli::schedule_low_disk_sweep(&config, min_free, &crate::util::disk_space, &|config| {
-        crate::cli::spawn_collector_from(Path::new(&executable), config)
-    });
+    crate::cli::schedule_sweep_after_compile(
+        &config,
+        triggers,
+        &crate::util::disk_space,
+        &|config| crate::cli::spawn_collector_from(Path::new(&executable), config),
+    );
 }
 
-fn low_disk_min_free_from_environment(
+fn sweep_triggers_from_environment(
     auto: Option<&str>,
     min_free: Option<&str>,
-) -> Option<MinFree> {
+    max_growth: Option<&str>,
+) -> Option<SweepTriggers> {
     (auto == Some("1")).then_some(())?;
-    match min_free? {
-        "share" => Some(MinFree::ShareOfDisk),
-        value if !value.is_empty() => value.parse().ok().map(MinFree::Bytes),
-        _ => None,
-    }
+    let triggers = SweepTriggers {
+        min_free: match min_free {
+            Some("share") => Some(MinFree::ShareOfDisk),
+            Some(value) => value.parse().ok().map(MinFree::Bytes),
+            None => None,
+        },
+        max_growth_bytes: max_growth.and_then(|value| value.parse().ok()),
+    };
+    (triggers != SweepTriggers::default()).then_some(triggers)
 }
 
 /// A cache session: the agent, its listener, and the shim cargo will invoke.
@@ -228,17 +289,23 @@ pub struct CacheSession {
     miri_shim: PathBuf,
     rustdoc_shim: PathBuf,
     cc_shims: Option<CcShims>,
-    cmake_shims_dir: PathBuf,
+    /// Whether C and C++ caching is on, which decides if a `cl.exe` off
+    /// `PATH` is worth looking for once the build's compiler is known.
+    cc_enabled: bool,
+    native_shims: NativeShims,
     staging: PathBuf,
     verify: bool,
     verify_sample_rate: u8,
     incremental: bool,
     share_out_dir: bool,
     restore_hardlink: bool,
+    build_servers: Vec<String>,
+    store_hardlink: bool,
     share_workspace_root: bool,
     cc_store_path_specific: bool,
     build_script_execution: bool,
     forward_compiler_notifications: bool,
+    wrap_existing_wrapper: bool,
     agent: CacheAgent,
     /// The stream `mbx tui` watches, when event recording is on.
     events: Option<EventStream>,
@@ -253,24 +320,51 @@ pub struct CacheSession {
     /// Active leases keep collection from deleting checkout-private state
     /// while this session's compiler processes may still be using it.
     incremental_leases: Mutex<Vec<crate::incremental::ActiveLease>>,
-    /// The checkout's private state directory once `begin` has claimed it,
-    /// where the file-digest ledger is saved when the session finishes.
-    ledger_dir: Mutex<Option<PathBuf>>,
-    /// What the ledger file looked like when this session read it, so a
-    /// session that was alone in the checkout can write without merging.
-    ledger_stamp: Arc<Mutex<Option<crate::digest_ledger::Stamp>>>,
     started: Instant,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     server: Mutex<Option<JoinHandle<Result<()>>>>,
+    prefetch_manifest: bool,
+    /// The manifest load `begin` started ahead of the first shim.
+    manifest_load: Mutex<Option<JoinHandle<()>>>,
     task: Arc<SessionTask>,
 }
 
-/// The Cargo task is loaded only if a compiler shim connects.
+#[derive(Default)]
 pub(super) struct SessionTask {
     identity: std::sync::OnceLock<String>,
     initialized: tokio::sync::OnceCell<bool>,
     /// Whether any shim connected, which is what makes a run worth committing.
     connected: std::sync::atomic::AtomicBool,
+    ledger_dir: std::sync::OnceLock<PathBuf>,
+    ledger_seed_started: std::sync::OnceLock<()>,
+    ledger_stamp: std::sync::OnceLock<Option<crate::digest_ledger::Stamp>>,
+}
+
+impl SessionTask {
+    fn connect(self: &Arc<Self>, agent: &CacheAgent) {
+        self.connected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let Some(root) = self.ledger_dir.get() else {
+            return;
+        };
+        // An up-to-date Cargo build never connects. Start seeding in the
+        // background on the first shim connection so early requests that do
+        // not touch the ledger (`hello`, executable identity) proceed without
+        // waiting; ledger operations await completion inside `CacheAgent`.
+        let root = root.clone();
+        let task = Arc::clone(self);
+        self.ledger_seed_started.get_or_init(|| {
+            agent.start_file_digest_seed(move |agent| {
+                let stamp = crate::digest_ledger::stamp(&root);
+                let cas_dir = agent.store_dir().join("cas");
+                let seeded = agent.seed_file_digests_with(|| {
+                    crate::digest_ledger::load_for_boot(&root, &cas_dir)
+                });
+                let _ = task.ledger_stamp.set(stamp);
+                debug!("file-digest ledger seeded with {seeded} entries");
+            });
+        });
+    }
 }
 
 impl CacheSession {
@@ -302,7 +396,14 @@ impl CacheSession {
         config: &Config,
         events_max_size: Option<u64>,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, None).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            SweepTriggers::default(),
+        )
+        .await
     }
 
     /// Start a session with the resolved automatic-collection policy.
@@ -310,9 +411,9 @@ impl CacheSession {
         session_dir: &Path,
         config: &Config,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, min_free).await
+        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
@@ -324,7 +425,7 @@ impl CacheSession {
         config: &Config,
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, miri_shim, rustdoc_shim) = (
@@ -346,12 +447,14 @@ impl CacheSession {
         let staging = session_dir.join("staging");
         std::fs::create_dir(&staging)?;
         let store = config.store_dir();
-        let task = Arc::new(SessionTask {
-            identity: std::sync::OnceLock::new(),
-            initialized: tokio::sync::OnceCell::new(),
-            connected: std::sync::atomic::AtomicBool::new(false),
-        });
-        let agent = if let Some(remote) = action_remote_cache(config, &store).await? {
+        #[cfg(windows)]
+        if let Err(error) = crate::store::prepare_export_run_lock(&store) {
+            debug!("could not prepare the export lock before starting the build: {error}");
+        }
+        let task = Arc::new(SessionTask::default());
+        let remote = action_remote_cache(config, &store).await?;
+        let prefetch_manifest = remote.is_some();
+        let agent = if let Some(remote) = remote {
             CacheAgent::new_remote_with_download_limit(
                 store.clone(),
                 VERSION,
@@ -361,6 +464,9 @@ impl CacheSession {
         } else {
             CacheAgent::new(store.clone(), VERSION)
         };
+        let agent = with_store_reserve(agent, config).with_progress_reporter(|message| {
+            note(&format!("mbx[warning]: {message}"));
+        });
         let events = config
             .events
             .then(|| Arc::new(EventWriter::with_limit(&store, events_max_size)))
@@ -394,30 +500,34 @@ impl CacheSession {
             miri_shim,
             rustdoc_shim,
             cc_shims,
-            cmake_shims_dir: session_shims.native,
+            cc_enabled: config.cc,
+            native_shims: session_shims.native,
             staging,
             verify: config.verify,
             verify_sample_rate: config.verify_sample_rate,
             incremental: config.incremental,
             share_out_dir: config.share_out_dir,
             restore_hardlink: config.restore_hardlink,
+            build_servers: config.build_servers.clone(),
+            store_hardlink: config.store_hardlink_enabled(),
             share_workspace_root: config.share_workspace_root,
             cc_store_path_specific: config.cc_store_path_specific,
             build_script_execution: config.build_script_execution,
             forward_compiler_notifications: config.forward_compiler_notifications,
+            wrap_existing_wrapper: config.wrap_existing_wrapper,
             agent,
             events,
             scheduler_env: crate::scheduler::session_environment_with_jobs(config, cargo_jobs),
-            gc_env: session_gc_environment(config, min_free),
+            gc_env: session_gc_environment(config, sweep_triggers),
             store,
             incremental_root: config.cache_dir.join("incremental"),
             out_dir_root: config.cache_dir.join(crate::out_dir::ROOT),
             incremental_leases: Mutex::new(Vec::new()),
-            ledger_dir: Mutex::new(None),
-            ledger_stamp: Arc::new(Mutex::new(None)),
             started: Instant::now(),
             shutdown: Mutex::new(Some(shutdown_tx)),
             server: Mutex::new(Some(server)),
+            prefetch_manifest,
+            manifest_load: Mutex::new(None),
             task,
         })
     }
@@ -454,23 +564,25 @@ impl CacheSession {
         }
         self.offer_earlier_lockfiles(&identity, workspace_root);
         let _ = self.task.identity.set(identity.clone());
-        // Read now, in the background, rather than when the first shim
-        // connects: cargo spends its own startup planning the build, and that
-        // is time the manifest can be parsed in instead of stalling the first
-        // compilation on it.
-        {
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
+        // Overlap network latency with Cargo planning. Local builds can wait
+        // for the first prediction request unless a group needs a receipt.
+        if self.prefetch_manifest || export_group.is_some() {
             let agent = self.agent.clone();
             let task = Arc::clone(&self.task);
-            tokio::spawn(async move {
+            let load = tokio::spawn(async move {
                 server::initialize_task(&agent, &task).await;
             });
+            *self.manifest_load.lock().unwrap() = Some(load);
         }
         let action_run = Some(ActionRun {
             run: identity.clone(),
             receipt: build_receipt_run(&identity),
             identity: identity.clone(),
             workspace_root: workspace_root.to_path_buf(),
-            export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+            _export_lease: export_lease,
+            export_group,
             store: self.store.clone(),
             agent: self.agent.clone(),
             initialized: Some(Arc::clone(&self.task)),
@@ -511,21 +623,7 @@ impl CacheSession {
                     INCREMENTAL_ROOT_ENV.into(),
                     root.to_string_lossy().into_owned(),
                 );
-                // Seeded under the ledger's own lock on a blocking thread, so
-                // cargo's startup overlaps the read, and a shim that asks
-                // before it is done waits for the answer instead of hashing
-                // every unchanged dependency again.
-                let agent = self.agent.clone();
-                let ledger_root = root.clone();
-                let stamp = Arc::clone(&self.ledger_stamp);
-                tokio::task::spawn_blocking(move || {
-                    let seeded = agent.seed_file_digests_with(|| {
-                        *stamp.lock().unwrap() = crate::digest_ledger::stamp(&ledger_root);
-                        crate::digest_ledger::load(&ledger_root)
-                    });
-                    debug!("file-digest ledger seeded with {seeded} entries");
-                });
-                *self.ledger_dir.lock().unwrap() = Some(root);
+                let _ = self.task.ledger_dir.set(root);
             }
             Err(error) => warn!("incremental state was not recorded: {error:#}"),
         }
@@ -567,6 +665,16 @@ impl CacheSession {
             RESTORE_HARDLINK_ENV.into(),
             if self.restore_hardlink { "1" } else { "0" }.into(),
         );
+        // Always stated, like the rest: a value removed here would still be
+        // inherited from the environment the build was started in.
+        environment.insert(
+            crate::build_server::SERVERS_ENV.into(),
+            self.build_servers.join(","),
+        );
+        environment.insert(
+            STORE_HARDLINK_ENV.into(),
+            if self.store_hardlink { "1" } else { "0" }.into(),
+        );
         environment.insert(
             SHARE_WORKSPACE_ROOT_ENV.into(),
             if self.share_workspace_root { "1" } else { "0" }.into(),
@@ -589,21 +697,33 @@ impl CacheSession {
             }
             .into(),
         );
+        environment.insert(
+            WRAP_EXISTING_WRAPPER_ENV.into(),
+            if self.wrap_existing_wrapper { "1" } else { "0" }.into(),
+        );
         for (name, value) in &self.scheduler_env {
             environment.insert(name.clone(), value.clone());
         }
         for (name, value) in &self.gc_env {
             environment.insert(name.clone(), value.clone());
         }
+        let mut deferring_to_wrapper = false;
         if let Some(previous) = environment.insert("RUSTC_WRAPPER".into(), shim.clone())
             && previous != shim
         {
-            // The shim defers to a wrapper that was already configured rather
-            // than compiling around it, since that wrapper may do more than
-            // cache. Say so, because the alternative is a silent no-op.
-            warn!(
-                "RUSTC_WRAPPER is already set to {previous}; deferring to it, so this build is not cached"
-            );
+            if self.wrap_existing_wrapper {
+                // The shim runs inside that wrapper and caches there.
+                log::debug!("RUSTC_WRAPPER is already set to {previous}; caching inside it");
+            } else {
+                deferring_to_wrapper = true;
+                // The shim defers to a wrapper that was already configured
+                // rather than compiling around it, since that wrapper may do
+                // more than cache. Say so, because the alternative is a
+                // silent no-op.
+                warn!(
+                    "RUSTC_WRAPPER is already set to {previous}; deferring to it, so this build is not cached"
+                );
+            }
             environment.insert(PREVIOUS_RUSTC_WRAPPER_ENV.into(), previous);
         }
         if let Some(previous) = environment.get("RUSTC_WORKSPACE_WRAPPER") {
@@ -644,20 +764,43 @@ impl CacheSession {
             "RUSTDOC".into(),
             self.rustdoc_shim.to_string_lossy().into_owned(),
         );
-        if let Some(shims) = &self.cc_shims {
+        // No compiler on `PATH`: outside a developer prompt that is the
+        // ordinary state of a Windows machine whose `cc` crate still finds
+        // MSVC on its own. Which one it finds depends on the compiler this
+        // build selected, which only `begin` knows.
+        // A build that named only a cross compiler has shims for that and none
+        // for the host, which is the same state for this purpose.
+        let look_up_msvc = self.cc_enabled && !deferring_to_wrapper;
+        let msvc_shims = match &self.cc_shims {
+            None if look_up_msvc => self.msvc_shims(command, environment),
+            Some(existing) if look_up_msvc && existing.cc.is_none() && existing.cxx.is_none() => {
+                self.msvc_shims(command, environment).map(|mut shims| {
+                    shims.targeted = existing.targeted.clone();
+                    shims
+                })
+            }
+            _ => None,
+        };
+        let shims = msvc_shims.as_ref().or(self.cc_shims.as_ref());
+        if let Some(shims) = shims {
             // Select CMake from the final per-build environment, just as we
             // do for compilers. Do this before injecting compiler shims: if
             // installing the CMake adapter fails, leave native builds plain
             // rather than exposing an unstable compiler identity to CMake.
-            match cmake::environment(&self.cmake_shims_dir, shims, environment) {
+            match cmake::environment(&self.native_shims, shims, environment) {
                 Ok(cmake_environment) => {
-                    self.begin_cc(environment);
+                    self.begin_cc(shims, environment);
                     environment.extend(cmake_environment);
+                    environment.extend(self.native_shims.environment());
                 }
                 Err(error) => warn!("native compiler caching is unavailable: {error:#}"),
             }
         }
-        if self.incremental {
+        if deferring_to_wrapper {
+            // Nothing compiled through someone else's wrapper is cached, so
+            // there is nothing to protect by overriding Cargo: leave
+            // `CARGO_INCREMENTAL` as the build would see it without mbx.
+        } else if self.incremental {
             // Hand the decision back to cargo, which compiles local packages
             // incrementally in dev profiles and never in release. Not
             // overriding is the whole of the feature: the actions themselves
@@ -671,6 +814,36 @@ impl CacheSession {
         action_run
     }
 
+    /// Shims for the host `cl.exe` of the Rust compiler this build selected,
+    /// found the way the `cc` crate finds it.
+    ///
+    /// Nothing is looked up when the compiler is not MSVC's, or cannot be
+    /// resolved: asking the default `rustc` instead could hand `cl.exe` to a
+    /// `windows-gnu` build.
+    fn msvc_shims(
+        &self,
+        command: &[String],
+        environment: &BTreeMap<String, String>,
+    ) -> Option<CcShims> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let working_dir = std::env::current_dir().ok()?;
+        let host = crate::cli::selected_rustc::host_triple(&working_dir, command, environment)?;
+        let msvc = msvc::find(&host)?;
+        debug!(
+            "no C or C++ compiler is on PATH; using {} for host compiles",
+            msvc.compiler.display()
+        );
+        match install_msvc_shims(&self.native_shims, msvc) {
+            Ok(shims) => Some(shims),
+            Err(error) => {
+                warn!("native compiler caching is unavailable: {error:#}");
+                None
+            }
+        }
+    }
+
     /// Point build scripts at the C and C++ shims.
     ///
     /// A build that already chose its compiler keeps it. Unlike `RUSTC_WRAPPER`,
@@ -678,10 +851,7 @@ impl CacheSession {
     /// do with this build, so standing aside is unremarkable and is logged
     /// rather than warned about; the session summary already reports how much
     /// of the build the cache covered.
-    fn begin_cc(&self, environment: &mut BTreeMap<String, String>) {
-        let Some(shims) = &self.cc_shims else {
-            return;
-        };
+    fn begin_cc(&self, shims: &CcShims, environment: &mut BTreeMap<String, String>) {
         // A build that named its own host compiler keeps it. This does not
         // stand in the way of the targeted shims below: those wrap a compiler
         // the build named rather than replacing one it chose, and the `cc`
@@ -712,7 +882,12 @@ impl CacheSession {
             // capture cross compiles too, and these shims wrap the *host*
             // compiler -- a `cargo build --target` would silently build target
             // objects with the host driver.
-            None => shims.apply_host(environment),
+            None => {
+                shims.apply_host(environment);
+                // Only where the host shims are in use: a build that chose its
+                // own compiler must not be given this one's search paths.
+                shims.apply_msvc(environment);
+            }
         }
         shims.apply_targeted(environment);
         // Each targeted shim finds the compiler it stands in for through this
@@ -754,6 +929,8 @@ impl CacheSession {
         {
             warn!("this checkout was not recorded as a cache root: {error}");
         }
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
         let (protocol_build, action_run) =
             match self.agent.begin_task_on_prediction(&identity).await {
                 Ok(run) => (
@@ -763,7 +940,8 @@ impl CacheSession {
                         run,
                         identity: identity.clone(),
                         workspace_root: project_root.to_path_buf(),
-                        export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+                        _export_lease: export_lease,
+                        export_group,
                         store: self.store.clone(),
                         agent: self.agent.clone(),
                         initialized: None,
@@ -836,9 +1014,12 @@ impl CacheSession {
         arguments: &mut Vec<OsString>,
         environment: &mut BTreeMap<String, String>,
     ) {
-        if let Err(error) =
-            cmake::exec_arguments(&self.cmake_shims_dir, program, arguments, environment)
-        {
+        if let Err(error) = cmake::exec_arguments(
+            &self.native_shims.installation,
+            program,
+            arguments,
+            environment,
+        ) {
             warn!("CMake compiler launchers are unavailable: {error:#}");
         }
     }
@@ -868,6 +1049,7 @@ impl CacheSession {
             let _ = shutdown.send(());
         }
         let server = self.server.lock().unwrap().take();
+        let draining_server = server.is_some();
         // Held rather than raised: the shims have already been told their objects
         // were stored, so a listener that failed is no reason to abandon the
         // uploads that promise implies.
@@ -878,6 +1060,19 @@ impl CacheSession {
                 .and_then(|served| served),
             None => Ok(()),
         };
+        // With the shims gone, nothing is waiting for the predictions. The load
+        // still has to be stopped and joined here: left to outlive the runtime,
+        // its remote lookup cannot read files and reports the token file as
+        // unreadable.
+        let load = self.manifest_load.lock().unwrap().take();
+        if let Some(load) = load {
+            load.abort();
+            if let Err(error) = load.await
+                && !error.is_cancelled()
+            {
+                warn!("the build action manifest load failed: {error}");
+            }
+        }
         self.agent.cancel_prefetches().await;
         // Cancelling first hands the queue the transfer budget the abandoned
         // downloads were holding.
@@ -886,11 +1081,20 @@ impl CacheSession {
         // Saved after the shims are done and before the summary, so the next
         // session in this checkout starts from everything this one hashed.
         // Best-effort like the ledger itself.
-        if let Some(ledger_dir) = self.ledger_dir.lock().unwrap().take() {
-            let stamp = self.ledger_stamp.lock().unwrap().take();
-            match crate::digest_ledger::save(&ledger_dir, self.agent.file_digests(), stamp) {
-                Ok(count) => debug!("file-digest ledger saved with {count} entries"),
-                Err(error) => warn!("the file-digest ledger was not saved: {error:#}"),
+        if draining_server && let Some(ledger_dir) = self.task.ledger_dir.get() {
+            self.agent.wait_for_file_digests().await;
+            if self.agent.has_recorded_file_digests() {
+                let stamp = self.task.ledger_stamp.get().copied().flatten();
+                let cas_dir = self.agent.store_dir().join("cas");
+                match crate::digest_ledger::save_for_boot(
+                    ledger_dir,
+                    &cas_dir,
+                    self.agent.file_digests(),
+                    stamp,
+                ) {
+                    Ok(count) => debug!("file-digest ledger saved with {count} entries"),
+                    Err(error) => warn!("the file-digest ledger was not saved: {error:#}"),
+                }
             }
         }
         self.incremental_leases.lock().unwrap().clear();
@@ -1104,9 +1308,32 @@ pub struct ActionRun {
     identity: String,
     workspace_root: PathBuf,
     export_group: Option<String>,
+    /// Keeps a short disk from evicting this build's results before the
+    /// receipt that names them is written. Dropped with the run, after
+    /// `commit` has recorded that receipt.
+    _export_lease: Option<crate::store::ExportRunLease>,
     store: PathBuf,
     agent: CacheAgent,
     initialized: Option<Arc<SessionTask>>,
+}
+
+/// Keep grouped receipts and their leases together. If the build is not
+/// protected from low-disk collection, it can still run and keep its ordinary
+/// receipt, but must not promise its results are available for grouped export.
+fn export_run_lease(
+    store: &Path,
+    export_group: Option<String>,
+) -> (Option<String>, Option<crate::store::ExportRunLease>) {
+    let Some(group) = export_group else {
+        return (None, None);
+    };
+    match crate::store::lease_export_run(store) {
+        Ok(lease) => (Some(group), Some(lease)),
+        Err(error) => {
+            warn!("this build will not be recorded for export group {group:?}: {error:#}");
+            (None, None)
+        }
+    }
 }
 
 impl ActionRun {
@@ -1312,12 +1539,12 @@ fn origin_marker_from_output(output: &[u8]) -> Option<String> {
 }
 
 async fn action_remote_cache(config: &Config, store: &Path) -> Result<Option<AgentRemoteCache>> {
-    let Some(client) = crate::remote::remote_client(config).await? else {
+    // Before the client, so a remote this build may not use is not held to
+    // settings only its client needs.
+    let Some(mode) = config.remote.effective_mode() else {
         return Ok(None);
     };
-    let Some(mode) =
-        crate::policy::effective_remote_cache_mode(config.remote.mode, config.remote.trust_writes)
-    else {
+    let Some(client) = crate::remote::remote_client(config).await? else {
         return Ok(None);
     };
     Ok(Some(AgentRemoteCache {
@@ -1405,18 +1632,23 @@ pub fn run_rustdoc_shim() -> ExitCode {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     match crate::rustdoc::document(&rustdoc, &arguments) {
         Ok(code) => code,
-        Err(_error) => {
-            let _ = request_agent(&[AgentRequest::RecordBypass {
-                kind: "rustdoc".into(),
-            }]);
-            #[cfg(debug_assertions)]
-            eprintln!("mbx[warning]: rustdoc cache bypassed: {_error:#}");
+        Err(error) => {
+            record_rustdoc_bypass(&error);
             run_transparent_rustdoc(rustdoc, arguments)
         }
     }
 }
 
+pub(crate) fn record_rustdoc_bypass(_error: &eyre::Report) {
+    let _ = request_agent(&[AgentRequest::RecordBypass {
+        kind: "rustdoc".into(),
+    }]);
+    #[cfg(debug_assertions)]
+    eprintln!("mbx[warning]: rustdoc cache bypassed: {_error:#}");
+}
+
 fn run_transparent_rustdoc(rustdoc: OsString, arguments: Vec<OsString>) -> ExitCode {
+    let _lock = crate::rustdoc::lock_shared_output(&arguments);
     let status = Command::new(&rustdoc).args(arguments).status();
     match status {
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
@@ -1577,6 +1809,10 @@ const PATH_SHIM_NAMES: &[(&str, CcLanguage)] = &[
     ("cl.exe", CcLanguage::Cxx),
 ];
 
+/// A name a build links to a `clang` shim to ask for clang's `cl.exe` mode, as
+/// cargo-xwin does. mbx installs no shim under it.
+const CLANG_CL_ALIAS: &str = "clang-cl";
+
 /// The language a standalone shim name selects, if the name is one.
 fn path_shim_language(name: &str) -> Option<CcLanguage> {
     PATH_SHIM_NAMES
@@ -1603,6 +1839,7 @@ fn cc_shim_language(stem: &str) -> Option<CcLanguage> {
         CC_SHIM_STEM | LEGACY_CC_SHIM_STEM => Some(CcLanguage::C),
         CXX_SHIM_STEM => Some(CcLanguage::Cxx),
         "cl" if cfg!(windows) => Some(CcLanguage::Cxx),
+        CLANG_CL_ALIAS => Some(CcLanguage::C),
         // `mbx-cxx-...` is tested first: neither `mbx-c-` nor `mbx-cc-` is a
         // prefix of it, but reading it the other way round invites the mistake.
         other if other.starts_with(&format!("{CXX_SHIM_STEM}-")) => Some(CcLanguage::Cxx),
@@ -1655,6 +1892,9 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
     // stream, and a diagnostic mixed into it changes what they decide.
     reserve_stderr_for_compiler();
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if invoked_as_clang_cl() {
+        return run_clang_cl_alias(arguments);
+    }
     let compiler = match real_compiler(language) {
         Ok(compiler) => compiler,
         Err(error) => {
@@ -1666,6 +1906,14 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
         }
     };
     hide_shim_directories_from_compiler();
+    // After the line above, which would otherwise hand a `PATH` it had not
+    // yet seen to the compiler. Only the compiler the session found off
+    // `PATH` gets this: another one never asked for these directories.
+    if let Some(msvc) = msvc::MsvcEnvironment::from_process()
+        && msvc.is_for(&compiler)
+    {
+        msvc.apply_to_process();
+    }
     // A shim reached outside a session has no agent to ask, and this is the
     // ordinary way a persisted compiler path is invoked: a build configured
     // under `mbx exec` and then built without it. Stand aside before probing
@@ -1680,6 +1928,47 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
         }
     }
     run_transparent_cc(compiler, arguments)
+}
+
+fn invoked_as_clang_cl() -> bool {
+    std::env::args_os()
+        .next()
+        .as_deref()
+        .map(Path::new)
+        .and_then(Path::file_stem)
+        .is_some_and(|stem| stem == CLANG_CL_ALIAS)
+}
+
+/// Run an alias of the `clang` shim the way the same alias of `clang` runs.
+///
+/// clang picks its driver mode from the name it was invoked under, which the
+/// shim replaces with the real compiler's, so the mode is passed as a flag. The
+/// session's pinned `MBX_REAL_CC` is the platform's `cc`, which is not what the
+/// alias names. These compilations are not cached.
+fn run_clang_cl_alias(arguments: Vec<OsString>) -> ExitCode {
+    // Pins are keyed by the shim's name; a file on `PATH` needs its extension.
+    const CLANG: &str = "clang";
+    let file = format!("{CLANG}{}", std::env::consts::EXE_SUFFIX);
+    let compiler = match pinned_path_shim(CLANG)
+        .map(|compiler| Ok(compiler.into_os_string()))
+        .unwrap_or_else(|| compiler_on_path(&file))
+    {
+        Ok(compiler) => compiler,
+        Err(error) => {
+            eprintln!("mbx[error]: the clang-cl alias found no compiler to run: {error:#}");
+            return ExitCode::from(1);
+        }
+    };
+    hide_shim_directories_from_compiler();
+    run_transparent_cc(compiler, clang_cl_arguments(arguments))
+}
+
+/// First, so a `--driver-mode` the caller passed still wins: clang takes the
+/// last one.
+fn clang_cl_arguments(arguments: Vec<OsString>) -> Vec<OsString> {
+    std::iter::once(OsString::from("--driver-mode=cl"))
+        .chain(arguments)
+        .collect()
 }
 
 /// Drop mbx's shim directories from the `PATH` the real compiler inherits.
@@ -1723,26 +2012,75 @@ fn path_without_shim_directories(path: &OsStr) -> Option<OsString> {
 /// `CC` or a stale shim directory cannot make the shim call itself.
 fn real_compiler(language: CcLanguage) -> Result<OsString> {
     let invoked = shim_invocation_name();
-    if let Some(name) = invoked.as_deref()
-        && let Some(compiler) = pinned_path_shim(name)
-    {
-        return Ok(compiler.into_os_string());
-    }
-    let pinned = match language {
+    let pinned_target = invoked.as_deref().and_then(pinned_path_shim);
+    let pinned_host_env = match language {
         CcLanguage::C => REAL_CC_ENV,
         CcLanguage::Cxx => REAL_CXX_ENV,
     };
-    if let Some(compiler) = std::env::var_os(pinned).filter(|value| !value.is_empty()) {
+    let pinned_host = std::env::var_os(pinned_host_env).filter(|value| !value.is_empty());
+    real_compiler_with(
+        language,
+        invoked.as_deref(),
+        pinned_target,
+        pinned_host,
+        compiler_on_path,
+    )
+}
+
+fn real_compiler_with(
+    language: CcLanguage,
+    invoked: Option<&str>,
+    pinned_target: Option<PathBuf>,
+    pinned_host: Option<OsString>,
+    lookup_on_path: impl FnOnce(&str) -> Result<OsString>,
+) -> Result<OsString> {
+    if let Some(compiler) = pinned_target {
+        return Ok(compiler.into_os_string());
+    }
+    // A targeted shim stands in for a specific cross-compiler variable, never
+    // the host compiler. If it has no pin (for example, a stale hinted shim
+    // from an earlier build after `CC_<target>` changed), fail loudly rather
+    // than silently compiling target objects with `MBX_REAL_CC` or host `cc`.
+    if let Some(name) = invoked
+        && is_targeted_cc_shim_name(name)
+    {
+        eyre::bail!(
+            "no compiler is pinned for targeted shim {name}; reconfigure or re-run the build under mbx"
+        );
+    }
+    if let Some(compiler) = pinned_host {
         return Ok(compiler);
     }
     // A shim named after a real driver stands in for exactly that driver; the
     // session shim names have no driver of their own and fall back to the
     // platform default.
     let name = invoked
-        .as_deref()
         .filter(|name| path_shim_language(name).is_some())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| language.default_driver().to_string());
+    lookup_on_path(&name)
+}
+
+fn is_targeted_cc_shim_name(name: &str) -> bool {
+    let stem = strip_exe_suffix(name);
+    stem.starts_with(&format!("{CXX_SHIM_STEM}-"))
+        || stem.starts_with(&format!("{CC_SHIM_STEM}-"))
+        || stem.starts_with(&format!("{LEGACY_CC_SHIM_STEM}-"))
+}
+
+fn strip_exe_suffix(name: &str) -> &str {
+    if let Some(stem_len) = name.len().checked_sub(4)
+        && name.is_char_boundary(stem_len)
+        && name[stem_len..].eq_ignore_ascii_case(".exe")
+    {
+        &name[..stem_len]
+    } else {
+        name
+    }
+}
+
+/// The first `name` on `PATH` that is neither this binary nor another shim.
+fn compiler_on_path(name: &str) -> Result<OsString> {
     let current = std::env::current_exe().ok();
     let path = std::env::var_os("PATH").unwrap_or_default();
     for directory in std::env::split_paths(&path) {
@@ -1753,7 +2091,7 @@ fn real_compiler(language: CcLanguage) -> Result<OsString> {
         if is_shim_directory(&directory) {
             continue;
         }
-        let candidate = directory.join(&name);
+        let candidate = directory.join(name);
         if !candidate.is_file() || is_same_binary(&candidate, current.as_deref()) {
             continue;
         }
@@ -1766,9 +2104,19 @@ fn real_compiler(language: CcLanguage) -> Result<OsString> {
 fn pinned_path_shim(name: &str) -> Option<PathBuf> {
     let pins = std::env::var(PATH_SHIMS_ENV).ok()?;
     let pins: BTreeMap<String, PathBuf> = serde_json::from_str(&pins).ok()?;
-    let compiler = pins.get(name)?;
+    let compiler = lookup_pinned_path_shim(&pins, name)?;
     pin_names_a_compiler(compiler, std::env::current_exe().ok().as_deref())
         .then(|| compiler.clone())
+}
+
+fn lookup_pinned_path_shim<'a>(
+    pins: &'a BTreeMap<String, PathBuf>,
+    name: &str,
+) -> Option<&'a PathBuf> {
+    pins.get(name).or_else(|| {
+        let stem = strip_exe_suffix(name);
+        (stem.len() != name.len()).then(|| pins.get(stem)).flatten()
+    })
 }
 
 /// Whether a recorded pin names something other than a shim.
@@ -1875,6 +2223,11 @@ pub fn run_rustc_shim() -> ExitCode {
     // Cargo captures the wrapper's stderr as compiler output. Keep mbx's own
     // diagnostics out of that stream; the session agent owns their display.
     reserve_stderr_for_compiler();
+    // Before anything reads the arguments: the project's wrapper comes first,
+    // and the call it makes back into this shim is the one that caches.
+    if let Some(wrapper) = wrapper_to_run_inside() {
+        return run_inside_wrapper(wrapper);
+    }
     let mut arguments = std::env::args_os().skip(1);
     let Some(rustc) = arguments.next() else {
         report_shim_error("the rustc shim expected the rustc executable as its first argument");
@@ -1896,15 +2249,14 @@ fn run_compiler_shim(rustc: OsString, mut arguments: Vec<OsString>) -> ExitCode 
     } else {
         rustc
     };
-    if let Ok(selections) = std::env::var(MANAGED_TARGET_LINKERS_ENV)
-        && let Ok(selections) = serde_json::from_str::<BTreeMap<String, PathBuf>>(&selections)
-        && let Some(linker) = target_linker(&arguments, &selections)
-    {
-        use_managed_linker(&mut arguments, linker.as_os_str());
-    }
-    if let Some(linker) = std::env::var_os(MANAGED_LINKER_ENV).filter(|path| !path.is_empty()) {
-        use_managed_linker(&mut arguments, &linker);
-    }
+    // Before anything decides how this call runs: Cargo's first wrapped call,
+    // its target probe, is the earliest a session can learn the toolchain.
+    crate::compiler_warm::answer_request(&rustc, &arguments);
+    apply_managed_linkers(
+        &mut arguments,
+        std::env::var(MANAGED_TARGET_LINKERS_ENV).ok().as_deref(),
+        std::env::var_os(MANAGED_LINKER_ENV).as_deref(),
+    );
     let is_workspace_wrapper =
         workspace_wrapper_matches(&rustc) || is_nested_rustc_workspace_wrapper(&rustc, &arguments);
     let (wrapper_argument, compiler_arguments) = workspace_wrapper_arguments(&rustc, &arguments);
@@ -1921,7 +2273,7 @@ fn run_compiler_shim(rustc: OsString, mut arguments: Vec<OsString>) -> ExitCode 
     let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
     let (unit_id, dependencies) = crate::unit_graph::rustc_unit(&described, out_dir.as_deref());
     crate::phase_timing::identify(unit_id, dependencies);
-    let mut bypassed = false;
+    let mut bypassed = None;
     if std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).is_none()
         && (!is_workspace_wrapper || cacheable_workspace_wrapper)
     {
@@ -1934,7 +2286,11 @@ fn run_compiler_shim(rustc: OsString, mut arguments: Vec<OsString>) -> ExitCode 
             Ok(exit_code) => return exit_code,
             Err(error) => {
                 record_bypass(&error);
-                bypassed = true;
+                bypassed = Some(if bypassed_only_for_its_link(&error) {
+                    crate::rustc::Bypass::LinkOnly
+                } else {
+                    crate::rustc::Bypass::Other
+                });
             }
         }
     }
@@ -1954,33 +2310,122 @@ fn run_compiler_shim(rustc: OsString, mut arguments: Vec<OsString>) -> ExitCode 
     )
 }
 
+/// The wrapper this shim should run inside, when the session was asked to
+/// cache inside the project's own `rustc-wrapper` (`wrap_existing_wrapper`).
+///
+/// The call the wrapper makes back to this shim carries no
+/// `MBX_PREVIOUS_RUSTC_WRAPPER`, so it finds nothing to run inside and
+/// compiles or restores as an unwrapped shim does.
+fn wrapper_to_run_inside() -> Option<OsString> {
+    std::env::var_os(WRAP_EXISTING_WRAPPER_ENV).filter(|value| value == "1")?;
+    std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).filter(|wrapper| !wrapper.is_empty())
+}
+
+/// Run `<wrapper> <this shim> <arguments>`: Cargo's call with the project's
+/// wrapper in front, so a gate that waits and then runs its first argument
+/// holds its place while the shim behind it restores or compiles.
+fn run_inside_wrapper(wrapper: OsString) -> ExitCode {
+    let mut arguments = std::env::args_os();
+    let Some(shim) = arguments.next() else {
+        report_shim_error("the rustc shim could not tell what its own path is");
+        return ExitCode::from(1);
+    };
+    let mut command = Command::new(wrapper);
+    command.arg(shim).args(arguments);
+    // What tells the next call it is the inner one. The workspace wrapper stays
+    // in place: it is how that call recognizes Cargo's nested argument list.
+    command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
+    command.env(INSIDE_PROJECT_WRAPPER_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+
+        let error = command.exec();
+        report_shim_error(&format!(
+            "the rustc shim failed to run the wrapper: {error}"
+        ));
+        ExitCode::from(1)
+    }
+    #[cfg(windows)]
+    {
+        match command.status() {
+            Ok(status) => {
+                // SAFETY: this process only passes the wrapper's answer on.
+                // ExitProcess keeps Windows exception codes, which stable
+                // Rust's ExitCode cannot carry.
+                unsafe {
+                    windows_sys::Win32::System::Threading::ExitProcess(
+                        status.code().unwrap_or(1) as u32
+                    )
+                }
+            }
+            Err(error) => {
+                report_shim_error(&format!(
+                    "the rustc shim failed to run the wrapper: {error}"
+                ));
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
 /// Explicit Cargo targets must not affect host build scripts or proc macros.
+/// Add the linker `mbx cargo` selected to one rustc invocation.
+///
+/// `target_linkers` routes by the `--target` rustc names. `host_linker` was
+/// resolved for the host, so it applies only to compilations that name no
+/// target: one Cargo builds for `build.target` or `CARGO_BUILD_TARGET`, such
+/// as wasm-pack's WebAssembly build, must not inherit it.
+fn apply_managed_linkers(
+    arguments: &mut Vec<OsString>,
+    target_linkers: Option<&str>,
+    host_linker: Option<&OsStr>,
+) {
+    if let Some(selections) = target_linkers
+        && let Ok(selections) = serde_json::from_str::<BTreeMap<String, PathBuf>>(selections)
+        && let Some(linker) = target_linker(arguments, &selections)
+    {
+        use_managed_linker(arguments, linker.as_os_str());
+        return;
+    }
+    if let Some(linker) = host_linker.filter(|path| !path.is_empty())
+        && rustc_target(arguments).is_none()
+    {
+        use_managed_linker(arguments, linker);
+    }
+}
+
+/// The target a rustc invocation names, if any.
+fn rustc_target(arguments: &[OsString]) -> Option<&str> {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--target" {
+            return arguments.next().and_then(|value| value.to_str());
+        }
+        if let Some(target) = argument
+            .to_str()
+            .and_then(|value| value.strip_prefix("--target="))
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
 fn target_linker<'a>(
     arguments: &[OsString],
     selections: &'a BTreeMap<String, PathBuf>,
 ) -> Option<&'a PathBuf> {
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        let target = if argument == "--target" {
-            arguments.next().and_then(|value| value.to_str())
-        } else {
-            argument
-                .to_str()
-                .and_then(|value| value.strip_prefix("--target="))
-        };
-        if let Some(target) = target {
-            return selections.get(target).or_else(|| {
-                // Cargo versions can pass JSON paths without Windows' verbatim
-                // prefix. Canonicalize both spellings to the stored routing key.
-                if !target.ends_with(".json") {
-                    return None;
-                }
-                let canonical = std::fs::canonicalize(target).ok()?;
-                selections.get(canonical.to_str()?)
-            });
+    let target = rustc_target(arguments)?;
+    selections.get(target).or_else(|| {
+        // Cargo versions can pass JSON paths without Windows' verbatim
+        // prefix. Canonicalize both spellings to the stored routing key.
+        if !target.ends_with(".json") {
+            return None;
         }
-    }
-    None
+        let canonical = std::fs::canonicalize(target).ok()?;
+        selections.get(canonical.to_str()?)
+    })
 }
 
 /// Route native links through the selected executable while leaving metadata
@@ -2084,6 +2529,28 @@ fn is_compiler_query(described: &[OsString]) -> bool {
     })
 }
 
+/// Whether `--print` leaves this invocation with nothing to compile. Narrower
+/// than [`is_compiler_query`]: standard input is compiled, and so is a crate
+/// whose link arguments or native libraries are printed along the way.
+fn only_prints(described: &[OsString]) -> bool {
+    let mut arguments = described.iter().filter_map(|argument| argument.to_str());
+    let mut prints = false;
+    while let Some(argument) = arguments.next() {
+        let value = match argument.strip_prefix("--print") {
+            Some("") => arguments.next(),
+            Some(value) => value.strip_prefix('='),
+            None => continue,
+        };
+        if value.is_some_and(|value| {
+            value.starts_with("native-static-libs") || value.starts_with("link-args")
+        }) {
+            return false;
+        }
+        prints = true;
+    }
+    prints
+}
+
 /// Count a workspace crate that a wrapper other than clippy-driver compiles,
 /// under the wrapper's name: mbx defers to it rather than keying work it cannot
 /// see, and without this the crate is missing from the summary altogether.
@@ -2115,7 +2582,21 @@ fn transparent_compiler_demand(
     wrapped: bool,
     clippy: bool,
 ) -> crate::scheduler::Demand {
-    crate::scheduler::Demand::new(name, links_natively(described)).with_compiler_execution(
+    // Cargo names no crate type for a `harness = false` test or benchmark,
+    // which leaves rustc's default: a binary.
+    let names_a_crate_type = described.iter().any(|argument| {
+        argument.to_str().is_some_and(|argument| {
+            argument == "--crate-type" || argument.starts_with("--crate-type=")
+        })
+    });
+    let links = if names_a_crate_type {
+        links_natively(described)
+    } else {
+        let mut defaulted = described.to_vec();
+        defaulted.push("--crate-type=bin".into());
+        links_natively(&defaulted)
+    };
+    crate::scheduler::Demand::new(name, links).with_compiler_execution(
         described,
         incremental_flag,
         wrapped,
@@ -2130,7 +2611,7 @@ fn run_transparent_rustc(
     rustc: OsString,
     arguments: Vec<OsString>,
     described: &[OsString],
-    bypassed: bool,
+    bypassed: Option<crate::rustc::Bypass>,
     opaque_workspace_wrapper: bool,
 ) -> ExitCode {
     let wrapped = opaque_workspace_wrapper || compiler_runs_through_wrapper(&rustc);
@@ -2145,10 +2626,17 @@ fn run_transparent_rustc(
     // Most probes carry no --crate-name; the target-info queries carry the
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
-    let (incremental_flag, incremental_state) = bypassed
-        .then(|| crate::rustc::bypassed_library_incremental(described))
-        .flatten()
-        .map_or((None, None), |(flag, state)| (Some(flag), state));
+    if !only_prints(described) {
+        // An earlier restore may have left read-only links where this
+        // compiler is about to write.
+        crate::rustc::clear_linked_outputs_before_bypass(&rustc, described);
+    }
+    let (incremental_directory, incremental_state) = bypassed
+        .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
+        .map_or((None, None), |(directory, state)| (Some(directory), state));
+    let incremental_flag = incremental_directory
+        .as_deref()
+        .map(crate::rustc::private_incremental_flag);
     let demand = crate_name.as_deref().filter(|_| !is_query).map(|name| {
         transparent_compiler_demand(
             name,
@@ -2177,6 +2665,8 @@ fn run_transparent_rustc(
     if let Some(ref flag) = incremental_flag {
         command.arg(flag);
     }
+    let incremental_state =
+        crate::rustc::state_at_launch(incremental_directory.as_deref(), incremental_state);
     command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
     command.env_remove(PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV);
     if let Some(permit) = &permit {
@@ -2184,6 +2674,7 @@ fn run_transparent_rustc(
     }
     #[cfg(unix)]
     let eligible = permit.is_some()
+        && !inside_project_wrapper()
         && std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).is_none()
         && std::env::var_os(PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV).is_none()
         && crate_name
@@ -2214,18 +2705,25 @@ fn run_transparent_rustc(
         // lease lock is close-on-exec, so this process has to outlive the
         // compiler rather than become it.
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
             if let Some(action) = &mut action {
                 action.started();
             }
             child.wait()
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok(status) => {
-                drop(permit);
+                let own_permit = permit.is_some();
+                // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                }
+                drop(permit);
+                if let Some(demand) = &demand {
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
@@ -2251,8 +2749,11 @@ fn run_transparent_rustc(
         use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
+            crate::scheduler::note_compiler_spawned(&child);
             let status = child.wait()?;
+            crate::scheduler::note_compiler_exited();
             let mut exit_code = 1;
             // SAFETY: the child owns a valid process handle until it is
             // dropped, and `exit_code` is a valid out pointer.
@@ -2263,12 +2764,18 @@ fn run_transparent_rustc(
                 Ok((exit_code, status))
             }
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok((exit_code, status)) => {
-                drop(permit);
+                let own_permit = permit.is_some();
+                // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                }
+                drop(permit);
+                if let Some(demand) = &demand {
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
@@ -2582,6 +3089,14 @@ pub(crate) fn restore_hardlink_requested() -> bool {
     std::env::var_os(RESTORE_HARDLINK_ENV).is_none_or(|value| !value.is_empty() && value != "0")
 }
 
+/// Whether a fresh rustc output may be stored by hard link when the
+/// filesystem cannot clone it. Off when unset: a shim started outside a
+/// session, under a persistent wrapper, has no resolved setting, and a copy
+/// leaves the output as plain Cargo would.
+pub(crate) fn store_hardlink_requested() -> bool {
+    std::env::var_os(STORE_HARDLINK_ENV).is_some_and(|value| value == "1")
+}
+
 /// Whether the shim may make a compilation independent of its `OUT_DIR` so two
 /// checkouts can share it. Read the same way as verify mode.
 pub(crate) fn share_out_dir_requested() -> bool {
@@ -2594,6 +3109,12 @@ pub(crate) fn share_out_dir_requested() -> bool {
 pub(crate) fn share_workspace_root_requested() -> bool {
     std::env::var_os(SHARE_WORKSPACE_ROOT_ENV)
         .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Whether this shim was started by the project's own `rustc-wrapper` (see
+/// `wrap_existing_wrapper`), so a compilation stays on this machine.
+pub(crate) fn inside_project_wrapper() -> bool {
+    std::env::var_os(INSIDE_PROJECT_WRAPPER_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether the shim forwards the compiler's output as it arrives. Unlike the
@@ -2615,6 +3136,41 @@ pub(crate) fn eager_incremental_requested() -> bool {
     std::env::var_os(EAGER_INCREMENTAL_ENV).is_some_and(|value| value == "1")
 }
 
+/// Whether the build carries incremental state inside cached results: an
+/// eligible eager unit is looked up under a key of its own before it compiles
+/// with private state, starts from the state the previous result carried when
+/// it has none, and stores what it compiled with that state attached. Only
+/// meaningful in eager mode.
+pub(crate) fn shared_incremental_requested() -> bool {
+    std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether carried state is compiled with its working directory remapped, so a
+/// checkout at another path can use it. With [`shared_incremental_requested`]
+/// every compile of a workspace unit carries state; with
+/// [`baseline_incremental_requested`] only an unedited one does.
+pub(crate) fn shared_incremental_any_path_requested() -> bool {
+    std::env::var_os(SHARED_INCREMENTAL_ANY_PATH_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether a learned build compiles a workspace unit with private state from
+/// its first compilation and stores that result, so the unit's first edit
+/// finds state to start from. Nothing is packed or fetched, unless
+/// [`shared_incremental_any_path_requested`]: the stored result is the outputs
+/// alone, under the key a result compiled with state has. An edited unit stays
+/// private, as learned reuse keeps it.
+pub(crate) fn baseline_incremental_requested() -> bool {
+    std::env::var_os(BASELINE_INCREMENTAL_ENV).is_some_and(|value| {
+        value == "1" || (value == "primary" && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some())
+    })
+}
+
+/// Whether a build sharing incremental state packs the state it compiles,
+/// as [`crate::policy::packs_incremental_state`] decided for the session.
+pub(crate) fn incremental_state_packing_requested() -> bool {
+    std::env::var_os(PACK_INCREMENTAL_ENV).is_none_or(|value| value != "0")
+}
+
 /// The resolved aggregate incremental budget, forwarded by the session.
 /// A standalone shim without a budget applies no backstop.
 pub(crate) fn incremental_budget() -> Option<u64> {
@@ -2632,6 +3188,25 @@ pub(crate) fn incremental_budget() -> Option<u64> {
 /// Bypasses never reach the agent otherwise, so without this they are invisible
 /// outside a debug build. Reported by reason kind rather than message, since
 /// several reasons carry a path or a flag.
+/// Whether the cache declined this compilation only because of what its
+/// native link reads or embeds. rustc's front end and code generation are
+/// those of a unit the cache could have keyed, so private incremental state
+/// serves it as well as any other workspace crate; only its result stays out
+/// of the store.
+fn bypassed_only_for_its_link(error: &eyre::Report) -> bool {
+    use mbx_cache_rustc::BypassReason::*;
+    matches!(
+        error.downcast_ref::<mbx_cache_rustc::BypassReason>(),
+        Some(
+            UnportableNativeLink(_)
+                | UnmodeledLinkArgument(_)
+                | NativeLibrary(_)
+                | MissingNativeLibrary(_)
+                | CustomTargetNativeLibrary(_)
+        )
+    )
+}
+
 fn record_bypass(error: &eyre::Report) {
     let reason = error.downcast_ref::<mbx_cache_rustc::BypassReason>();
     let kind = reason.map_or("other", mbx_cache_rustc::BypassReason::kind);
@@ -2677,6 +3252,35 @@ fn record_cc_bypass(error: &eyre::Report) {
     let _ = request_agent(&[AgentRequest::RecordBypass { kind }, diagnostic]);
 }
 
+/// `agent`, keeping `gc.store_reserve_size` free on the store's disk.
+pub(crate) fn with_store_reserve(agent: CacheAgent, config: &Config) -> CacheAgent {
+    match config.gc.store_reserve {
+        Some(bytes) => agent.with_space_reserve(mbx_cache_core::SpaceReserve::new(
+            bytes,
+            |path: &std::path::Path| crate::util::disk_space(path).map(|space| space.available),
+        )),
+        None => agent,
+    }
+}
+
+/// Whether `error` is the store declining an object to keep its free-space
+/// reserve. The agent already warned about that once for the whole build, so
+/// a shim says no more than a debug line about the result it cost.
+pub(crate) fn is_space_refusal(error: &eyre::Report) -> bool {
+    format!("{error:#}").contains(mbx_cache_core::STORE_SPACE_REFUSED_MESSAGE)
+}
+
+/// Report a result that was not stored: a warning, unless the store skipped
+/// it to keep its free-space reserve.
+pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
+    let message = format!("{what} was not stored: {error:#}");
+    if is_space_refusal(error) {
+        report_shim_debug(&message);
+    } else {
+        report_shim_warning(&message);
+    }
+}
+
 /// A compiler succeeded but its result could not be cached. Do not count a
 /// second outcome: this invocation already recorded its compilation outcome.
 pub(crate) fn report_cc_publication_failure(unit: &str, error: &eyre::Report) {
@@ -2692,7 +3296,7 @@ pub(crate) fn report_cc_publication_failure(unit: &str, error: &eyre::Report) {
         reason.and_then(mbx_cache_cc::CcBypassReason::remediation),
     );
     let diagnostic = bypass_diagnostic(
-        expected_cc_bypass(reason),
+        expected_cc_bypass(reason) || is_space_refusal(error),
         &format!(
             "cc result was not published for {}: {error:#}",
             unit.escape_default()

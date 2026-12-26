@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.32](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.31...mbx-cache-cargo-v0.3.32) - 2026-12-25
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.31](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.30...mbx-cache-cargo-v0.3.31) - 2026-12-20
+
+### Other
+
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+
+## [0.3.30](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.29...mbx-cache-cargo-v0.3.30) - 2026-12-19
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.29](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.28...mbx-cache-cargo-v0.3.29) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(gc)* remove lookup records and build receipts of deleted workspaces ([#1218](https://github.com/jdx/mr-boxington/pull/1218))
+
+## [0.3.28](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.27...mbx-cache-cargo-v0.3.28) - 2026-12-16
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.27](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.26...mbx-cache-cargo-v0.3.27) - 2026-12-14
+
+### Fixed
+
+- *(cargo)* keep the cache when a cargo run program has its own --config ([#1168](https://github.com/jdx/mr-boxington/pull/1168))
+
+## [0.3.26](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.25...mbx-cache-cargo-v0.3.26) - 2026-12-06
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.25](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.24...mbx-cache-cargo-v0.3.25) - 2026-12-04
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.24](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.23...mbx-cache-cargo-v0.3.24) - 2026-12-01
+
+### Fixed
+
+- *(config)* honor XDG_CONFIG_HOME on macOS ([#1027](https://github.com/jdx/mr-boxington/pull/1027))
+
 ## [0.3.23](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.22...mbx-cache-cargo-v0.3.23) - 2026-11-24
 
 ### Fixed

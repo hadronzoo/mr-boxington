@@ -14,7 +14,7 @@ change. mbx reads configuration from three places; the first value found wins:
    or the working directory outside a checkout.
 3. `mbx/config.toml` in the platform configuration directory:
    - Linux: `~/.config/mbx/config.toml`, honoring `$XDG_CONFIG_HOME`
-   - macOS: `~/Library/Application Support/mbx/config.toml`
+   - macOS: `$XDG_CONFIG_HOME/mbx/config.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise `~/Library/Application Support/mbx/config.toml`
    - Windows: `%APPDATA%\mbx\config.toml`
 
 Anything still unset takes its default. mbx rejects unknown TOML keys, so a
@@ -69,6 +69,7 @@ accept values such as `30s`, `15m`, `1h`, and `30d`.
 | Keep the action store under a fixed size | `mbx settings set gc.max_size 20GiB` |
 | Drop cached results of Rust versions you stopped using | `mbx settings set gc.rustc_max_age 90d`; [old compiler versions](#old-compiler-versions) |
 | Keep live targets longer | `mbx settings set target.max_age 60d`; [managed target directories](/managed-targets#collection) |
+| Stop cleaning a target directory that `CARGO_TARGET_DIR` names | `mbx settings set target.keep /path/to/target`; [ordinary target directories](/managed-targets#ordinary-target-opt-out) |
 | Collect agent worktrees' targets first | `mbx settings set target.evict_first .claude/worktrees`; [managed targets](/managed-targets#keep-or-evict-specific-checkouts) |
 | Use factual savings messages | `mbx settings set savings plain` |
 | Print more cache detail | `mbx settings set summary full`; [cache results](/cache-results) |
@@ -76,6 +77,7 @@ accept values such as `30s`, `15m`, `1h`, and `30d`.
 | Pin a linker per profile or target | [Managed linkers](/linkers) |
 | Tune the shared compiler pool | [Parallel builds](/scheduling) |
 | Keep private incremental state from the first compilation | `mbx settings set eager_incremental true`; [incremental builds](/incremental#eager-incremental-reuse) |
+| Carry incremental state between CI runners | On by default in CI; `MBX_SHARED_INCREMENTAL=0` turns it off; [incremental builds](/incremental#carry-state-in-the-cache) |
 | Bound private incremental state across checkouts | `mbx settings set gc.incremental_max_size 30GiB`; [incremental builds](/incremental#storage-and-collection) |
 | Compare restored outputs with fresh compilations | `MBX_VERIFY=1`; [troubleshooting](/troubleshooting#verify-mode) |
 
@@ -119,6 +121,28 @@ configuration, so you can inspect or remove previous NFS storage. Changing the
 configuration does not copy the cache to the new disk; expect a cold cache.
 See [Change target placement](/managed-targets#change-target-placement) before
 moving managed targets to another disk.
+
+### Time Machine snapshots on macOS
+
+Time Machine keeps local snapshots of each volume it backs up, for about 24
+hours. A snapshot covers the whole volume, including folders excluded from
+backups, so space that mbx frees in `~/Library/Caches/mbx` can stay in use until
+the snapshots that hold it expire. List them with
+`tmutil listlocalsnapshots /`.
+
+To avoid this, put the cache on its own APFS volume. Add the volume in Disk
+Utility, exclude it in Time Machine's settings, and set `cache_dir` to a
+directory on it:
+
+```toml
+cache_dir = "/Volumes/mbx/cache"
+```
+
+Managed targets move with `cache_dir` unless `target.root` is an absolute path. On
+a different volume from the old ones, the next build starts with an empty target
+directory; see [Change target placement](/managed-targets#change-target-placement).
+Your checkouts can stay where they are; see
+[Checkouts on another volume](/managed-targets#checkouts-on-another-volume).
 
 ## Containers sharing a cache
 
@@ -283,6 +307,7 @@ checked-in `.mbx.toml`, which rejects them; see
 cache_dir = "/var/cache/mbx"
 incremental = false
 eager_incremental = false  # opt-in state from the first compilation
+# shared_incremental = true  # unset by default: on in CI, off elsewhere
 seed_incremental = true  # accepted for compatibility; has no effect
 share_out_dir = true
 share_workspace_root = false
@@ -312,7 +337,9 @@ events_max_sessions = 256      # default; "none" keeps any number of sessions
 rustc_max_age = "90d"    # optional, off by default
 max_total_size = "50GiB" # optional combined budget
 min_free_size = "20GiB"  # default: 10% of each disk
+store_reserve_size = "2GiB" # default; copies that would leave less free are not stored
 interval = "1h"
+max_growth_size = "5GiB" # default: 10% of gc.max_size, at least 5 GiB; free space lost before a sweep comes early
 
 [target]
 views = true
@@ -322,11 +349,12 @@ keep = ["~/src/app"]     # never collected for age or size
 evict_first = [".claude/worktrees"]  # collected first when over budget
 
 [remote]
-url = "https://cache.example.com"  # or "s3://bucket/prefix"
+url = "https://cache.example.com"  # or "s3://bucket/prefix" or "oci://ghcr.io/owner/name"
 namespace = "acme/backend"
 mode = "read-write"
 # s3_endpoint = "https://<account>.r2.cloudflarestorage.com"
 # s3_region = "auto"
+# s3_anonymous = true   # read a public bucket without AWS credentials
 
 [http]
 timeout = "30s"
@@ -335,7 +363,7 @@ retries = 3
 
 [scheduler]
 enabled = true
-cpus = 16                # default: logical CPUs
+cpus = 16                # default: the machine's logical CPUs
 reserve_cpus = 2         # default: 0
 memory = "24GiB"         # default: 85% of physical memory
 priority = "normal"      # or "low"
@@ -347,8 +375,9 @@ priority = "normal"      # or "low"
 
 A repository may check in a `.mbx.toml` containing only these settings:
 
-- `incremental`, `eager_incremental`, `share_out_dir`, `share_workspace_root`,
-  `build_script_execution`, and `cc`
+- `incremental`, `eager_incremental`, `shared_incremental`,
+  `shared_incremental_any_path`, `share_out_dir`, `share_workspace_root`,
+  `build_script_execution`, `cc`, and `wrap_existing_wrapper`
 - `linker.default` and `linker.profiles`, with any
   [selector](/linkers#selectors) except `path:`
 - `scheduler.enabled`, `scheduler.cpus`, `scheduler.reserve_cpus`,
@@ -390,7 +419,8 @@ crate rebuilt in a second checkout then comes out byte-identical, so the crates
 that depend on it still share cached results. The setting suits a machine that
 builds many checkouts of one repository. The cost is that debug information,
 `file!()`, and panic locations name the placeholder instead of the real source
-path. See
+path. C and C++ that build scripts compile get the same map; with `cl.exe` it
+also rewrites `__FILE__`. See
 [A rebuilt workspace crate records its checkout](/limits#a-rebuilt-workspace-crate-records-its-checkout).
 
 ## Build-script C and C++

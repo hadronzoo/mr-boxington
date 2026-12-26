@@ -44,6 +44,10 @@ where mbx leaves an existing `target/` in place, including every CI build, see
 [Adoption during a build](#adoption-during-a-build) and
 [Eligibility and recovery](#eligibility-and-recovery).
 
+mbx still removes unused build units from such a directory, once a build run
+through mbx has built into it. See
+[Ordinary target directories](#ordinary-target-directories).
+
 ## Checks run beside builds {#check-lanes}
 
 Cargo locks a target directory while it compiles, so a `cargo clippy` started
@@ -196,9 +200,10 @@ mbx[cache]: moved the existing target/ directory under the managed root (2.4 GiB
 ```
 
 This happens with or without a terminal, so builds run by coding agents and
-scripts adopt too. If Cargo is still writing to the directory, the build
-continues in it and a later build moves it. Set `target.views = false` to keep
-every `target/` where Cargo puts it.
+scripts adopt too. If Cargo is still writing to the directory, or a command run
+through mbx is still using it, the build continues in it and a later build
+moves it. Set `target.views = false` to keep every `target/` where Cargo puts
+it.
 
 CI builds leave an existing `target/` in place, because a CI cache step that
 saves `target/` would save only the link. A CI checkout with no `target/`
@@ -235,9 +240,12 @@ managed target instead of cloning or hard linking it.
 
 Before moving a directory, mbx takes its Cargo build locks. If a build is still
 writing there, `mbx adopt` leaves that directory in place and reports
-`Cargo is using <path>, so it was not adopted`. It goes on to the remaining
-checkouts, then exits with a failure status; run it again once the build
-finishes. Otherwise mbx renames the directory into the managed target root
+`Cargo is using <path>, so it was not adopted`. A command run through mbx that
+is still using the directory after Cargo has finished, such as `mbx test` or
+`mbx run` started with `target.views = false`, keeps it in place the same way,
+with `another command is using <path>, so it was not adopted`. `mbx adopt` goes
+on to the remaining checkouts, then exits with a failure status; run it again
+once the build or command finishes. Otherwise mbx renames the directory into the managed target root
 before creating the link. If the link or collection record cannot be created,
 mbx moves the directory back. When you accept the build-time removal option,
 mbx deletes the old outputs only after their managed replacement is ready.
@@ -280,6 +288,27 @@ Path dependencies and workspace members are never copied. Cargo trusts their
 source modification times, so a copied unit could pass as fresh with another
 checkout's contents.
 
+The same build also copies `.rustc_info.json`, the record Cargo keeps of what
+the compiler answered to its probes, into a target directory that has none.
+Before it compiles anything, Cargo asks rustc for its version and for what its
+host and target look like, and in a new target directory it starts rustc for
+each question. With the record in place it reads another checkout's answers
+instead. Cargo checks the record against the compiler it is about to run and
+files each answer under the probe's arguments, so a record from a checkout on
+another toolchain or with other flags is ignored, and Cargo asks rustc as
+before. Only the answers of probes that succeeded are copied: Cargo repeats a
+recorded failure without asking again, so a probe that failed in the other
+checkout is asked afresh here. mbx takes the record from the checkout the
+units came from when that checkout has one, and otherwise from the most
+recently used managed target that does.
+
+A build's own target directory takes the record whichever Cargo version runs
+the build. A check lane or the editor's directory takes it only once that
+directory exists. On a first build there, that means units were copied into
+it, so a lane's first build under a Cargo older than 1.100 asks rustc as
+before: mbx does not create a target directory for Cargo, because Cargo tags
+only the ones it creates itself.
+
 [Collection](#unused-build-units) removes copied units this checkout does not
 use. Where the filesystem does not record access times, as under `noatime`,
 mbx cannot tell which units the other checkout last read. It then copies every
@@ -296,7 +325,8 @@ mbx settings set target.seed false
 
 mbx records which checkout each managed target belongs to. By default, automatic
 collection is due an hour after the last completed sweep and starts after a
-build. It normally runs in the background after the build has returned, so walking every managed
+build. It is due sooner [when the cache grows quickly](#when-the-cache-grows-quickly)
+or [the disk runs low](#when-the-disk-runs-low). It normally runs in the background after the build has returned, so walking every managed
 target never holds up the build that came due. The next build reports what it
 removed. If mbx cannot start the background collector, the build collects in
 the foreground instead.
@@ -305,10 +335,12 @@ The automatic collection interval starts when a sweep finishes. If a sandbox
 kills the background collector when its build exits, the next build can retry
 immediately. A collector that panics still counts as a finished sweep, so the
 next one waits the usual interval: `gc.interval`, or at most five minutes while
+[the cache grows quickly](#when-the-cache-grows-quickly) or
 [the disk runs low](#when-the-disk-runs-low).
 
 Set `gc.interval` to change how often collection runs. To turn automatic
 collection off, including the collection described in
+[When the cache grows quickly](#when-the-cache-grows-quickly) and
 [When the disk runs low](#when-the-disk-runs-low), set `gc.auto = false`
 (`MBX_GC_AUTO=0`). `mbx gc` still collects when you run it.
 
@@ -345,7 +377,23 @@ together.
 
 A target directory is used when a build starts and again when the mbx command
 ends, even if the build fails. For `cargo run`, the command ends when the
-program exits. A target directory is also used when a program runs
+program exits. Writes by plain Cargo through an existing `target` link count as use too.
+Collection samples profile directory modification times and their immediate
+`deps/`, `build/`, `.fingerprint/`, and `incremental/` directories, plus the
+top-level `doc/` directory, for both age
+expiry and size ranking. In-place overwrites and deeper output additions can
+leave these times unchanged. Plain Cargo has no mbx lease; recent writes do
+not prevent eviction when the size budget requires it.
+
+After collecting a view whose checkout still exists, GC leaves an empty
+directory at the same path. It never changes the checkout's `target` link.
+If allocation of the placeholder fails, collection logs a warning and still
+frees the old outputs. The next mbx build recreates the missing directory. The empty placeholder is stable across
+sweeps and is not counted as a live view. Its ownership record stays until its checkout disappears; if plain Cargo
+writes into it, those writes count as use like any other view. Abandoning the
+checkout allows collection to remove the placeholder.
+
+A target directory is also used when a program runs
 one of the executables or loads one of the libraries at the top of a profile,
 such as `target/debug/app` or `target/x86_64-unknown-linux-gnu/release/app`.
 This covers a program that runs often but is rebuilt rarely, such as one a hook
@@ -354,16 +402,19 @@ that from the file's access time, so it needs a filesystem that records access
 times (`mbx doctor` warns when it does not). Under Linux's default `relatime`, a
 file's access time moves at most once a day, so a program run several times a
 day counts as used once a day. Executables under `deps/` and `build/` do not
-count, and neither does a program hard linked to the shared cache, as
-[`restore_hardlink`](/configuration#restore-hardlink) does where the
-filesystem cannot clone files: every target linking it shares one access time.
+count, and neither does a program hard linked to the shared cache: every
+target linking it shares one access time. mbx restores a program as a file of
+its own, so only a target that an older mbx release filled, on a filesystem
+that cannot clone files, holds such a link.
 Such a target counts as used when it is built, as before. A target that no build has used for `target.max_age` but whose programs
 still run keeps all of its [build units](#unused-build-units), so a library a
 program loads from `deps/` or `build/` stays too.
 
 A target directory is removed when any of these is true:
 
-- Its checkout is gone. This happens regardless of the limits below.
+- Its checkout is gone. This happens regardless of the limits below. A checkout
+  on a drive that is unplugged or not mounted is
+  [not treated as gone](#checkouts-on-another-volume).
 - It has gone unused for `target.max_age`, 30 days by default. The next build
   in that checkout can restore matching cached outputs. Evicted or unsupported
   work must compile again.
@@ -383,9 +434,33 @@ that log afresh.
 
 Removing a target directory never removes cached compilations from the store.
 When the store itself must shrink, compilations no live checkout uses go
-first. A live checkout's compilations go only when that is not enough to bring
-the store within its budget or relieve a short cache disk, and losing one
-costs a recompile.
+first. That includes compilations of a registry dependency version that no live
+checkout's `Cargo.lock` names any more: after `cargo update`, the replaced
+versions stop being protected at the next sweep. Build-script runs, compilations
+that also read your own sources, and C or C++ files compiled from outside the
+registry keep their protection. A checkout whose `Cargo.lock` mbx cannot read
+keeps everything its builds recorded. A live checkout's other
+compilations go only when that is not enough to bring the store within its
+budget or relieve a short cache disk, and losing one costs a recompile.
+
+This changes only the order. Nothing is removed while the store fits its
+budget, and switching back to an earlier lockfile still restores whatever has
+not been evicted.
+
+### Checkouts on another volume
+
+A checkout's path can be missing because someone deleted the checkout or because
+its drive is not mounted. When a checkout is on a different volume from the
+cache, each build records that volume's ID. mbx then treats the checkout as
+deleted only if the closest parent directory that still exists is on the
+recorded volume. After you unplug an external drive, that parent is on another
+volume, so mbx keeps the checkout's records and target directory. The age, size,
+and low-disk limits still apply to them.
+
+mbx reads volume IDs on macOS, on Windows, and on ext4, Btrfs, and ZFS on Linux
+5.8 or later. For other filesystems, for older Linux kernels, and for checkouts not built since mbx started recording
+the ID, it uses the cache's volume instead: a missing checkout counts as deleted
+only if its closest existing parent is on the same volume as the cache.
 
 ### Unused build units
 
@@ -410,7 +485,77 @@ its Cargo lock.
 The next build that needs a removed unit restores it from the cache or
 compiles it again. Unused units go before the size budget is weighed, so they
 are removed ahead of whole target directories. `target.max_age = "none"` keeps
-them.
+unused units, apart from the replaced executables below and units whose
+compiler is gone.
+
+Units a newer build of the same crate replaced, units whose compiler is no
+longer installed, and stale incremental state go sooner. The
+[removal rules](#ordinary-target-rules) describe each of them, and they apply
+here as they do to ordinary target directories.
+
+### Replaced dependency versions {#replaced-dependency-versions}
+
+Updating a dependency leaves the old version's units in the target directory,
+along with the units of everything built against it, workspace packages
+included. `Cargo.lock` shows that the checkout as it is now cannot use them, so
+collection removes them without waiting for `target.max_age`, once:
+
+- a build through mbx (`build`, `check`, `test`, `run`, `bench`, `clippy`,
+  `doc`, `rustc`, or `nextest`) has succeeded with the lockfile as it is. A
+  run during which `Cargo.lock` changed, including one that updated it, does
+  not count, nor does an alias that adds its own target directory, manifest,
+  or configuration, nor a `nextest` run that reuses an archive or binaries
+  built earlier;
+- that lockfile has been the one built for a day; and
+- the unit itself has gone untouched for a day, plus the day of slack described
+  above.
+
+Unlike the other unit cleanup, this works where the filesystem does not record
+access times, as is usual for APFS on macOS. There, only writes to a unit count
+as touching it. It needs Cargo 1.100 or later.
+
+A unit is replaced when it was built from a registry version of a package that
+the lockfile now lists only at other versions, or when it was built against such
+a unit. mbx leaves alone git and path packages, packages the lockfile no longer
+names at all, and anything last built with a different lockfile than the current
+one, such as a branch you switched to and have not built.
+
+Going back to the old lockfile after the removal restores those units from the
+cache, or compiles whatever the cache no longer holds. If another workspace with
+a lockfile of its own builds into the same target directory, its versions of
+shared packages can be removed this way too. To keep every unit until it ages
+out:
+
+```toml
+[target]
+prune_outdated_dependencies = false
+```
+
+### Replaced test binaries
+
+Test binaries, examples, benchmarks, and programs are the largest units in a
+target directory. An edit to a package's source rebuilds them in place, but a
+change to its features, profile settings, or dependencies links them again
+under a new hash. Switching between feature sets, bumping a dependency, or
+checking out a branch with a different lockfile leaves the previous builds
+behind, and they would otherwise wait the full `target.max_age` to go.
+
+With Cargo 1.100 or later, collection keeps the most recently used build of
+each executable and removes the older ones once no build has used them for a
+day, plus the day of slack `relatime` needs. A checkout that switches between
+two feature sets or branches during the day keeps both builds. Libraries,
+build scripts, and `cargo check` output are not affected; they wait for
+`target.max_age`. The same access-time and Cargo-lock conditions as above
+apply.
+
+`target.max_executable_builds` sets how many builds of each executable to keep:
+
+```toml
+[target]
+max_executable_builds = 3   # keep the three most recently used builds of each
+```
+
+`"none"` keeps every build until `target.max_age` removes it.
 
 ### Object files
 
@@ -481,13 +626,53 @@ mbx settings set target.evict_first .claude/worktrees,scratch
 export MBX_TARGET_EVICT_FIRST=.claude/worktrees,scratch
 ```
 
+### When the cache grows quickly
+
+Several builds at once can write far more than the budgets allow inside one
+`gc.interval`: a dozen agents building at the same time can add tens of
+gigabytes of targets, incremental state, and store objects in a few minutes.
+`gc.max_growth_size` bounds that. Each automatic sweep, and each `mbx gc`,
+records how much free space the cache disk has when it finishes, and the same
+for a custom `target.root` volume. Once those disks have lost more than
+`gc.max_growth_size` since then, the next sweep waits at most five minutes
+after the last one instead of `gc.interval`. As on a short disk, it does not
+wait for a build to finish: a compilation that misses the cache checks when it
+is done and starts collection in the background.
+
+The default is 10% of `gc.max_size`, and at least 5 GiB. A machine that writes
+less than that between sweeps is collected once per `gc.interval`, as before.
+
+```toml
+[gc]
+max_growth_size = "20GiB"  # or "none" to sweep by gc.interval alone
+```
+
+This sweep collects to the usual budgets and stops there. Collecting past
+them is only for [a disk that runs low](#when-the-disk-runs-low).
+
+The measure is the disks' free space, because nothing else tracks what builds
+write without walking the cache. That has three consequences:
+
+- Anything else written to those disks counts too. A large download can bring
+  a sweep forward that then finds nothing to collect, at most once per
+  `gc.max_growth_size` written and once every five minutes.
+- Space freed since the last collection, by you or by another program, hides
+  the same amount of growth until the next sweep records the disk again.
+  `gc.interval` and `gc.min_free_size` still apply.
+- Restored outputs that share their bytes with the store through reflinks or
+  hard links take no space, so they are not counted, although they count toward
+  the logical budgets.
+
 ### When the disk runs low
 
 The [budgets](#budgets-scale-with-the-disk) are shares of the disk's size, so
 they do not shrink when something else fills the disk. `gc.min_free_size` sets
 how much free space mbx tries to keep: by default 10% of the disk, from 5 GiB
-to 50 GiB. The cache disk and a custom `target.root` volume are each measured
-against their own size.
+to 50 GiB. A disk smaller than 20 GiB, such as a small cache volume or a tmpfs,
+keeps a quarter of its size free instead, because it may never have 5 GiB to
+spare: a 4 GiB volume keeps 1 GiB. A size you set yourself is used as written,
+and one larger than the disk leaves that disk permanently short. The cache disk
+and a custom `target.root` volume are each measured against their own size.
 
 While a disk has less free space than that, collection runs as often as every
 five minutes instead of once per `gc.interval`. It does not wait for a build to
@@ -508,9 +693,48 @@ Running commands' state and explicitly kept targets stay. A program started
 directly from `target/` without mbx does not keep its target directory here.
 The shared action
 store can go below `gc.max_size` when the cache disk is short, because keeping the build machine usable takes
-precedence over retaining every shared result. If collection cannot free
-enough, mbx logs a warning and leaves the rest to you. The next build reports
-what was removed and why:
+precedence over retaining every shared result.
+
+One kind of shared result also stays: what a CI job is about to save. A job
+that sets an [export group](/github-action#closure-bundles-for-action-transports)
+exports its results in its post step, and evicting them first would discard
+the build it just ran and fail the export with `action result is missing`.
+So on a short disk:
+
+- While a build holds the export-group lease, no shared cache object is
+  evicted. The build names its results only when it finishes, so until then
+  collection cannot tell them from the rest.
+- Afterwards, the results that build recorded stay until the group is
+  exported, for up to six hours, the longest a GitHub-hosted job can run.
+  After that they are evicted like any other result, so a job cancelled before
+  its export does not hold the disk for good.
+
+A sweep that could not free the shortfall for either reason says so:
+
+```text
+mbx[gc]: kept 5120 shared cache objects (3.2 GiB logical) that export groups recorded in the last 6 hours and have not exported yet
+```
+
+If collection cannot check the lease, it keeps the shared objects and reports
+that the lease could not be checked. It also keeps them, and says so, when a
+result a group recorded is present but cannot be read, as can happen on
+Windows while another build is rewriting it; the next sweep tries again.
+A build that cannot acquire its lease
+warns and continues, but its results are not recorded for grouped export.
+On Unix, the filesystem must support locking the export-lock file with the
+store users' permissions. For example, on NFS where exclusive locks need
+write access, give shared-store users write access to the lock at
+`build-receipts/v1/locks/export-runs.lock` beneath the store.
+On Windows, mbx prepares the lock when starting a cached build or importing
+objects. An existing store already out of space and missing the lock may need
+a small amount of space freed before low-disk collection can safely resume.
+
+The store's own `gc.max_size` budget is separate: a store over that budget
+still evicts these results, after everything else. Builds with no export
+group, which is every build outside such a CI job, are not affected.
+
+If collection cannot free enough, mbx logs a warning and leaves the rest to
+you. The next build reports what was removed and why:
 
 ```text
 mbx[gc]: 3.1 GiB free on the disk holding /home/me/.cache/mbx, under the 25.0 GiB minimum; collecting private state and managed targets past their budgets, then shared cache objects if the cache disk is short
@@ -573,22 +797,328 @@ min_free_size = "20GiB"
 ```
 
 `"none"` turns off `target.max_size`, `target.max_age`,
-`gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`, or
-`gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
+`target.max_executable_builds`, `gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`,
+`gc.max_growth_size`, or `gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
 disable collection. `gc.max_size` does not accept `"none"`; the action store
 is always bounded. To stop creating managed targets, see
 [Disable managed targets](#disable-managed-targets).
 
 ### Collection is approximate
 
-Object eviction prefers abandoned checkout data and then the objects builds
-used longest ago. mbx records a use when a build restores an object, at most
-once a day per object, so the order is to the day and does not depend on the
-filesystem's access-time settings. A poor choice costs a recompile, not
-correctness.
+Object eviction prefers abandoned checkout data, then data that live checkouts
+built before, and keeps longest the objects the most recent build of each live
+checkout used. That last class comes from the build's own record of what it
+compiled or restored, which lives in the cache directory. It holds after the
+whole cache directory is saved and restored as an archive, but not after
+`mbx cache export` and `mbx cache import`: an exported bundle does not carry
+that record, so the class stays empty until the next build that compiles or
+restores something. Within each class the objects builds used longest ago go
+first. mbx records a use when a build restores an object, at most once a day
+per object, so that order is to the day and does not depend on the
+filesystem's access-time settings. A poor choice costs a recompile, not correctness.
 
 The action-store budget covers action objects and results. Prediction data,
 checkout records, and temporary downloads add overhead.
+
+## Ordinary target directories {#ordinary-target-directories}
+
+mbx does not place every target directory. A build keeps an ordinary one when
+`--target-dir`, `CARGO_TARGET_DIR`, or Cargo's `build.target-dir` names it, when
+`target.views` is off, when a CI job restored `target/` before the build, and
+when an existing `target/` could not be moved to the managed target root.
+Cargo removes nothing from such a directory short of `cargo clean`, so it only
+grows.
+
+mbx cleans these directories too, with two differences from managed targets.
+It removes unused build units and incremental state from inside the directory
+and never the directory itself, however old it is. And these directories count
+toward no size budget: `target.max_size` weighs managed targets only.
+
+### What is removed and what is not {#ordinary-target-removals}
+
+mbx works only inside profile directories: a directory holding Cargo's
+`.cargo-lock`, up to three levels below the target directory, such as
+`target/debug`, `target/<triple>/release`, and
+`target/rust-analyzer/<triple>/debug`. Within a profile it can remove:
+
+- With Cargo 1.100 or later, a build unit: one `build/<package>/<hash>/`
+  directory, with the unit's outputs and fingerprint.
+- A crate's incremental state: one `incremental/<crate>-<hash>/` directory.
+- With earlier Cargo versions, the `.fingerprint/` directory, and the entries
+  of `deps/` and `build/` whose names carry the hash of a unit it listed.
+- The leftovers of an earlier mbx cleanup that was interrupted, in directories
+  named `.mbx-removing-*`.
+
+Everything else stays: the programs and libraries at the top of a profile,
+such as `target/debug/app`; the profile directories themselves; `doc/`,
+`package/`, and Cargo's own files at the top of the target directory; and any
+file in `deps/` that does not carry a listed unit's hash, such as a library you
+copied there. A `build/`, `incremental/`, or `.fingerprint/` directory that is a
+link is not followed. A profile inside another Cargo target directory, found
+when a target directory also holds checkouts, is left to that directory's own
+record.
+
+### Which directories qualify {#ordinary-target-checks}
+
+A directory is touched only while all of this holds, checked again at every
+sweep:
+
+- It is a real directory, not a link. A `CARGO_TARGET_DIR` that is a link is
+  recorded as the directory it leads to.
+- You own it. This is checked on Linux and macOS.
+- It holds `CACHEDIR.TAG` or `.rustc_info.json`, files Cargo writes at the top
+  of a target directory. A directory made by hand has neither.
+- It is not under the managed target root. Directories there are collected as
+  managed targets or not at all.
+- It does not contain your home directory, the managed target root, or a
+  checkout that builds into it. `CARGO_TARGET_DIR=$HOME` fails this check.
+- It is on a local filesystem. Cargo takes no lock on NFS, so nothing there
+  says that a build is running; a filesystem mbx cannot identify counts as not
+  local.
+
+A directory that fails a check is left alone, not removed.
+
+### How mbx learns about a directory {#ordinary-target-records}
+
+Only builds run through mbx tell mbx where an ordinary target directory is.
+After a command such as `mbx build` or `mbx test` has built into one, mbx
+writes a record of its path and of the checkouts that built into it, the 32
+most recent at most. It rewrites the record at most once an hour, sooner when
+a checkout the record does not name builds into the directory. A directory
+that fails the checks above is not recorded.
+
+Records are files under `plain/v1` in the managed target root, which is
+`<cache_dir>/targets` unless `target.root` says otherwise. A directory mbx never
+built into has no record and is never cleaned, including one that only plain
+`cargo` has built into. When a sweep finds a recorded directory gone, as after
+`cargo clean`, it removes the record, and the next mbx build there records it
+again.
+
+### When cleanup runs {#ordinary-target-timing}
+
+Ordinary directories are cleaned by the same sweeps as everything else:
+
+- The automatic sweep that starts after a build once `gc.interval` (one hour
+  by default) has passed since the last one. See [Collection](#collection).
+- The same sweep, as often as every five minutes, once the disk holding the
+  cache directory or the managed target root has lost more than
+  `gc.max_growth_size` of free space since the last collection. A disk that
+  holds only an ordinary target directory is not measured. See
+  [When the cache grows quickly](#when-the-cache-grows-quickly).
+- A low-disk sweep, as often as every five minutes while the disk holding the
+  cache directory or the managed target root has less than `gc.min_free_size`
+  free. An ordinary directory is given no extra to give up: it loses only what
+  the rules below select, and a running program still protects it. A disk that
+  holds only an ordinary target directory does not start a low-disk sweep. See
+  [When the disk runs low](#when-the-disk-runs-low).
+- `mbx gc`, whenever you run it, whatever `gc.auto` says.
+
+A sweep skips a directory that something is using, and takes up what it skipped
+at the next one:
+
+- **A command run through mbx.** Every such command, `mbx test` and `mbx run`
+  included, holds a lease on the directory from start to exit. A sweep cannot
+  take the lease while a command holds it. The lease is filed under the
+  directory's real path, so commands that name it through different links share
+  it.
+- **A running program.** A binary you start by hand from the directory holds no
+  lease, and can still load a library from a unit beside its own. On Linux,
+  a sweep skips a directory when any of your processes runs, maps, or has open
+  a file in it. On macOS, only the executable a process runs counts. On
+  Windows, mbx does not look at processes; the lease and Cargo's lock guard the
+  directory, and Windows may also refuse to move a unit that a running program
+  holds open. Where the process list cannot be read, as in a container
+  without `/proc`, programs are not detected. If looking takes more
+  than two seconds, the sweep leaves every ordinary directory alone. Managed
+  targets get no such protection in that case.
+- **A build.** A build holds Cargo's lock on its profile while it compiles. A
+  sweep skips the whole directory while a build holds the lock of any profile
+  in it, and otherwise holds every profile's lock while it removes units, so a
+  build that starts meanwhile waits and then finds a consistent directory.
+
+### Removal rules {#ordinary-target-rules}
+
+These rules also apply to the build units inside managed targets, which are
+described in [Unused build units](#unused-build-units). Time limits include
+one more day for access times, explained in
+[Access times](#ordinary-target-access-times).
+
+| Rule | A unit is removed when | Default |
+| --- | --- | --- |
+| Unused | No build has used it for `target.max_age`. | 30 days |
+| Replaced | A newer build of the same crate for the same profile, features, target, and compiler exists, and no build has used the older unit for `min(target.max_age, 7 days)`. | 7 days |
+| Extra executable build | It is a test binary, example, benchmark, or program that is not among the `target.max_executable_builds` most recently used builds of that executable, and no build has used it for one day. | keep 1 build |
+| Compiler gone | The compiler that built it is no longer installed. | one day after a sweep first finds it missing; two days for units where access times are recorded |
+| Stale incremental state | A crate's incremental state has not been written for `target.max_age`. | 30 days |
+
+The unit-by-unit rules need Cargo 1.100 or later. With an earlier Cargo, mbx
+removes the whole layout at once, once no build has used any of it for
+`target.max_age`, or once every compiler that built it is gone. Libraries,
+build scripts, and `cargo check` output are never an extra executable build.
+A unit is replaced only by a unit that arrived after the older one's last use,
+so a lockfile that holds two versions of a crate, or a checkout that alternates
+between two feature sets, keeps both.
+
+Incremental state also goes sooner when the same compiler has written more
+states for crates of one name than the units that remain would compile, a newer
+state has been written since, and the older ones have not been written for
+`min(target.max_age, 7 days)`.
+
+Removing a unit costs one compilation, or a restore from the cache, the next
+time a build needs it.
+
+#### Access times {#ordinary-target-access-times}
+
+mbx judges when a unit was last used by the access time of its fingerprint,
+because Cargo reads it on every build. Linux's default `relatime` refreshes an
+access time at most once a day, so each age-based limit above (unused, replaced,
+extra executable, and stale incremental state) is a day longer than its
+setting: a unit unused for `target.max_age` is removed at 31 days by
+default.
+
+Before it removes anything, a sweep checks whether the directory's filesystem
+records access times. On a filesystem mounted `noatime` it does not, and the
+unused, replaced, and extra-executable rules are skipped there, since a unit's
+last use would be only its build time. The rules that go by a last write
+still run: stale incremental state, the earlier removal of surplus incremental
+state, and compiler gone. `mbx doctor` reports access times for the managed
+target root only.
+
+#### When a compiler is gone {#ordinary-target-compilers}
+
+A unit can only be used by the compiler that built it. When that compiler is
+gone, as the previous stable is after `rustup update`, mbx removes what it
+built without waiting for `target.max_age`. Getting this wrong would empty a
+directory, so a compiler counts as gone only when all of this holds:
+
+- An earlier sweep found it installed. mbx looks at the toolchains under
+  both `RUSTUP_HOME` and `~/.rustup`, the compiler `RUSTC` names when it is an
+  absolute path, and `rustc` on `PATH`. A compiler mbx never saw is never
+  judged.
+- Every path where a sweep ever found it now holds another version or no
+  toolchain. A path that cannot be checked, such as a volume that is not
+  mounted, leaves the compiler unjudged.
+- A sweep first found it missing at least one day ago, and no sweep has found
+  it since. Reinstalling a toolchain within the day removes nothing.
+
+The first sweep that finds the compiler missing only starts the wait. Its
+incremental state goes a day after that sweep, and a unit goes one more day
+later where access times are recorded, for the reason above. A unit whose
+compiler mbx cannot identify from its files is left to the other rules.
+`mbx gc --dry-run` records nothing, so it cannot start the wait, and lists these
+units only after a real sweep has found the compiler missing.
+
+A unit used after its compiler went missing is kept. A target directory shared
+with a container or another machine can still be built there by a Rust version
+this machine no longer has, and mbx cannot see that machine's compilers. So a
+build that uses a unit, or writes its incremental state, after the sweep first
+noticed the compiler missing counts as proof that the compiler still exists
+somewhere, and the unit is left to the age rules. Without access times a unit's
+last use is its last write, so only a rebuild shows that the compiler is still
+in use.
+
+### Preview what a sweep would remove {#ordinary-target-preview}
+
+`mbx gc --dry-run` runs the sweep without removing anything. Like a real
+sweep, it writes one temporary file in each directory and deletes it again, to
+learn whether the filesystem records access times:
+
+```sh
+mbx gc --dry-run
+```
+
+Units from ordinary directories are counted with those from managed targets, in
+one line:
+
+```text
+would remove 214 unused build units from live target directories (6.3 GiB logical)
+```
+
+The preview does not name the directories. It takes no Cargo locks, so it can
+list a unit a running build is using, which a real run keeps; it asks only
+whether a command holds the directory's lease. `mbx gc --dry-run --json`
+reports the same count as `targets.removed_units`.
+
+### Protect an ordinary target directory or turn cleanup off {#ordinary-target-opt-out}
+
+There is no single switch for ordinary directories. Collection settings are
+read from the global configuration file and the environment, not from a
+checkout's `.mbx.toml`; see [Workspace policy](/configuration#workspace-policy).
+These are the three ways, from narrowest to broadest.
+
+**Keep one directory.** List it, or a checkout that builds into it, in
+`target.keep`:
+
+```toml
+[target]
+keep = ["/data/shared-target", "~/src/app"]
+```
+
+```sh
+mbx settings set target.keep '/data/shared-target,~/src/app'
+export MBX_TARGET_KEEP='/data/shared-target,~/src/app'
+```
+
+Entries match as described in
+[Keep or evict specific checkouts](#keep-or-evict-specific-checkouts): an
+absolute or `~` entry covers the path and everything under it, and a relative
+one matches wherever its components appear together. A sweep skips the
+directory entirely, whether it runs automatically, for a low disk, or from
+`mbx gc`. For one checkout, an entry in `target.evict_first` that reaches
+deeper into its path than the `target.keep` entry wins, and a tie keeps. One
+checkout that is kept keeps the directory. mbx still records the directory.
+
+The entry is checked against every checkout in the directory's record,
+including ones that are missing. A checkout on a volume that is not mounted is
+missing too, and its entry keeps protecting the directory until the volume
+returns. A checkout you deleted keeps protecting the directory for as long as the
+entry is in the configuration. Remove the entry to let the directory be cleaned.
+The entry has to be in place before a later build in the directory drops the
+missing checkout from the record, which it does for a checkout the entry does
+not name.
+
+**Turn off the age and executable limits.** Set both to `"none"`:
+
+```toml
+[target]
+max_age = "none"
+max_executable_builds = "none"
+```
+
+```sh
+export MBX_TARGET_MAX_AGE=none
+export MBX_TARGET_MAX_EXECUTABLE_BUILDS=none
+```
+
+With both off, no sweep removes anything from an ordinary directory, and the
+compiler-gone rule goes with them, since a sweep without limits does not look
+at units. Stale incremental state, `.mbx-removing-*` leftovers, and the records
+of directories that are gone stay as they are. This stops `mbx gc` and low-disk
+sweeps as well. Setting only one leaves the rest running: `max_age = "none"`
+alone still removes extra executable builds and units, and incremental state,
+whose compiler is gone, but no longer removes unused or replaced units or stale
+incremental state; `max_executable_builds = "none"` alone leaves the age-based
+rules. These two settings are not specific to ordinary directories. With both off, managed
+targets also keep their build units and are no longer removed for age. They
+are still removed when their checkout is gone, when they exceed
+`target.max_size`, and when the disk runs low.
+
+**Stop automatic sweeps.** Set `gc.auto` to false:
+
+```toml
+[gc]
+auto = false
+```
+
+```sh
+export MBX_GC_AUTO=0
+```
+
+This stops the sweeps that start after a build, low-disk sweeps included. It
+does not stop `mbx gc`, which still cleans ordinary directories under the rules
+above, and it does not stop records or leases. It also stops automatic
+collection of the cache and managed targets, so use it only when you want to
+run `mbx gc` yourself.
 
 ## Disable managed targets
 

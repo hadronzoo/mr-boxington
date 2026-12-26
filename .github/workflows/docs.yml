@@ -33,7 +33,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A changed benchmark invalidates the reels. Give a cold runner time
+    # to fetch system packages, render both videos, and still build the site.
+    timeout-minutes: 35
     # Read-only: this job also runs pull request code. configure-pages only
     # reads the site's settings; publishing needs write access, which only the
     # deploy job below has, and it runs only on main.
@@ -50,7 +52,9 @@ jobs:
         with:
           workspaces: ". -> target/mbx-bootstrap-build"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 0s
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
         if: github.ref == 'refs/heads/main'
       # The landing page plays the showreel as an MP4 at 120 or 60 fps, and the
@@ -76,7 +80,7 @@ jobs:
         if: steps.showreel.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q ffmpeg
+          sudo apt-get install -y -q --no-install-recommends ffmpeg
           (cd docs && aube install && aube exec playwright-core install --with-deps chromium-headless-shell)
           echo "SHOWREEL_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
           mise run render:showreel
@@ -100,7 +104,7 @@ jobs:
               exit 1
             fi
           done
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         if: github.ref == 'refs/heads/main'
         with:
           path: docs/.vitepress/dist

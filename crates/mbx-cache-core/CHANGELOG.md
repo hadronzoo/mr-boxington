@@ -7,6 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.26.0...mbx-cache-core-v0.26.1) - 2026-12-25
+
+### Added
+
+- *(incremental)* record why a compilation started without incremental state ([#1368](https://github.com/jdx/mr-boxington/pull/1368))
+- *(cache)* cache Linux links that select a linker with -B ([#1369](https://github.com/jdx/mr-boxington/pull/1369))
+- *(remote)* read a public S3 cache without AWS credentials ([#1359](https://github.com/jdx/mr-boxington/pull/1359))
+
+### Fixed
+
+- *(remote)* send GITHUB_TOKEN only to ghcr.io ([#1379](https://github.com/jdx/mr-boxington/pull/1379))
+- *(cache)* stop restoring native-CPU and SQLx results where they are wrong ([#1370](https://github.com/jdx/mr-boxington/pull/1370))
+- *(rustc)* key Linux links by the linker the driver runs ([#1372](https://github.com/jdx/mr-boxington/pull/1372))
+- *(cache)* stop concurrent builds refusing each other's manifest uploads ([#1355](https://github.com/jdx/mr-boxington/pull/1355))
+
+### Other
+
+- *(remote)* stop the zstd upload tests failing at random ([#1311](https://github.com/jdx/mr-boxington/pull/1311))
+- *(rustc)* memoize invocation digests, path aliases, and empty private checks ([#1309](https://github.com/jdx/mr-boxington/pull/1309))
+- speed up ledger seeding, CAS verification, and cache restores ([#1308](https://github.com/jdx/mr-boxington/pull/1308))
+
+## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.3...mbx-cache-core-v0.26.0) - 2026-12-20
+
+### Added
+
+- *(remote)* support opt-in zstd compression for S3 cache blobs ([#1293](https://github.com/jdx/mr-boxington/pull/1293))
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+
+## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.1...mbx-cache-core-v0.25.2) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(cache)* back off and keep uploading when an OCI registry answers 429 ([#1207](https://github.com/jdx/mr-boxington/pull/1207))
+- *(cache)* say when a toolchain change is why nothing was looked up ([#1202](https://github.com/jdx/mr-boxington/pull/1202))
+- *(cache)* keep shared S3 blobs from expiring early and miss quietly when one is gone ([#1190](https://github.com/jdx/mr-boxington/pull/1190))
+
+## [0.25.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.0...mbx-cache-core-v0.25.1) - 2026-12-16
+
+### Fixed
+
+- *(remote)* stop asking an s3:// remote that keeps timing out or failing ([#1173](https://github.com/jdx/mr-boxington/pull/1173))
+- *(cache)* show reuse of the checkout's own incremental state in the CI summary ([#1175](https://github.com/jdx/mr-boxington/pull/1175))
+
+## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.24.1...mbx-cache-core-v0.25.0) - 2026-12-14
+
+### Fixed
+
+- *(cache)* let slow blob uploads finish instead of timing out ([#1160](https://github.com/jdx/mr-boxington/pull/1160))
+- *(cache)* stop warning about predictions a cache server dropped ([#1161](https://github.com/jdx/mr-boxington/pull/1161))
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+- *(scheduler)* show progress and queue positions during build waits ([#1125](https://github.com/jdx/mr-boxington/pull/1125))
+
+## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.23.0...mbx-cache-core-v0.24.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+- *(stats)* split cache hits by local and remote and record compiler CPU time ([#1068](https://github.com/jdx/mr-boxington/pull/1068))
+- *(cache)* prefetch only the predictions of the profile being built ([#1062](https://github.com/jdx/mr-boxington/pull/1062))
+
+### Fixed
+
+- *(cache)* stop large C dependencies from evicting workspace crate predictions ([#1072](https://github.com/jdx/mr-boxington/pull/1072))
+- *(cache)* stop asking a remote cache that is unreachable ([#1065](https://github.com/jdx/mr-boxington/pull/1065))
+
+## [0.23.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.22.0...mbx-cache-core-v0.23.0) - 2026-12-01
+
+### Fixed
+
+- *(remote)* skip uploads and warn when the cache server predates an action schema ([#1050](https://github.com/jdx/mr-boxington/pull/1050))
+- *(remote)* report S3 throttling in doctor and honor Retry-After ([#1045](https://github.com/jdx/mr-boxington/pull/1045))
+- *(cache)* [**breaking**] keep concurrent task manifest updates on S3 buckets without conditional writes ([#1031](https://github.com/jdx/mr-boxington/pull/1031))
+
 ## [0.22.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.21.0...mbx-cache-core-v0.22.0) - 2026-11-24
 
 ### Added

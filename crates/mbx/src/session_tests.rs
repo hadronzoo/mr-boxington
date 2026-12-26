@@ -1,11 +1,13 @@
 #[cfg(unix)]
 use super::shims::remove_stranded_binary_shims;
 #[cfg(unix)]
-use super::shims::{ShimLease, first_in_path};
-use super::shims::{binary_identity, installation_identity};
+use super::shims::{NATIVE_SHIMS_ENV, ShimLease, first_in_path};
+use super::shims::{
+    binary_identity, installation_identity, targeted_shim_name, wrap_targeted_compilers_from,
+};
 use super::shims::{is_shim_directory, mark_shim_directory};
 use super::*;
-use crate::config::SummaryStyle;
+use crate::config::{SummaryStyle, SweepTriggers};
 
 #[test]
 fn low_disk_session_settings_require_an_explicit_session_policy() {
@@ -16,11 +18,16 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
             .to_string_lossy()
             .into_owned()
     };
+    let triggers = SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: Some(4096),
+    };
     assert_eq!(
-        session_gc_environment(&config, Some(crate::config::MinFree::Bytes(90))),
+        session_gc_environment(&config, triggers),
         vec![
             (GC_AUTO_ENV.to_string(), "1".to_string()),
             (GC_MIN_FREE_ENV.to_string(), "90".to_string()),
+            (GC_MAX_GROWTH_ENV.to_string(), "4096".to_string()),
             (GC_CACHE_DIR_ENV.to_string(), absolute(Path::new("/cache"))),
             (
                 GC_TARGET_ROOT_ENV.to_string(),
@@ -33,30 +40,58 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
         ]
     );
     assert_eq!(
-        low_disk_min_free_from_environment(None, Some("90")),
+        sweep_triggers_from_environment(None, Some("90"), Some("4096")),
         None,
         "a persistent wrapper has no session setting"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("0"), Some("90")),
+        sweep_triggers_from_environment(Some("0"), Some("90"), Some("4096")),
         None,
         "gc.auto=false is carried through the session"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), None),
+        sweep_triggers_from_environment(Some("1"), None, None),
         None,
-        "a missing floor leaves the hook disabled"
+        "a missing floor and growth limit leave the hook disabled"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), Some("share")),
-        Some(crate::config::MinFree::ShareOfDisk)
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("")),
+        None,
+        "both settings off, as a session writes them"
     );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("share"), Some("")),
+        Some(SweepTriggers {
+            min_free: Some(crate::config::MinFree::ShareOfDisk),
+            max_growth_bytes: None,
+        })
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("4096")),
+        Some(SweepTriggers {
+            min_free: None,
+            max_growth_bytes: Some(4096),
+        }),
+        "the growth limit alone keeps the hook"
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("90"), Some("lots")),
+        Some(triggers_without_growth()),
+        "a malformed limit turns off only its own check"
+    );
+}
+
+fn triggers_without_growth() -> SweepTriggers {
+    SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: None,
+    }
 }
 
 #[test]
 fn low_disk_session_cache_dir_is_absolute_for_shims() {
     let config = Config::for_test(Path::new("relative-cache"));
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let cache_dir = environment
         .iter()
         .find_map(|(name, value)| (name == GC_CACHE_DIR_ENV).then_some(value));
@@ -72,7 +107,7 @@ fn low_disk_session_cache_dir_is_absolute_for_shims() {
 fn low_disk_session_target_root_is_absolute_for_shims() {
     let mut config = Config::for_test(Path::new("cache"));
     config.target.root = PathBuf::from("relative-targets");
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let target_root = environment
         .iter()
         .find_map(|(name, value)| (name == GC_TARGET_ROOT_ENV).then_some(value));
@@ -243,14 +278,20 @@ fn test_config(cache_dir: &Path) -> Config {
         verify_sample_rate: 0,
         incremental: false,
         eager_incremental: false,
+        shared_incremental: None,
+        shared_incremental_any_path: false,
+        compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
+        store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
         events: false,
         cc: false,
         cc_store_path_specific: true,
         forward_compiler_notifications: true,
+        wrap_existing_wrapper: false,
         remote: Default::default(),
         http: Default::default(),
         gc: Default::default(),
@@ -277,6 +318,7 @@ async fn cmake_selection_uses_the_final_build_environment() {
         .unwrap();
     // Exercise CMake selection even on a runner with no native toolchain.
     session.cc_shims = Some(CcShims {
+        msvc: None,
         cc: None,
         cxx: None,
         targeted: Vec::new(),
@@ -361,11 +403,140 @@ async fn session_environment_directs_cargo_at_the_shim() {
             .unwrap(),
         RUSTDOC_SHIM_STEM
     );
-    assert_eq!(values.get("CARGO_INCREMENTAL").unwrap(), "0");
+    // Left to Cargo, because nothing built through the other wrapper is cached.
+    assert!(!values.contains_key("CARGO_INCREMENTAL"));
     assert_eq!(values.get(VERIFY_ENV).unwrap(), "0");
     assert_eq!(values.get(BUILD_SCRIPT_EXECUTION_ENV).unwrap(), "0");
 
     session.finish().await.unwrap();
+}
+
+/// Asked to cache inside the project's wrapper, a session still carries that
+/// wrapper to the shim, but no longer treats the build as one that caches
+/// nothing: Cargo's incremental setting is handled as in any cached build.
+#[tokio::test]
+async fn a_wrapper_the_session_runs_inside_does_not_defer_the_build() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        wrap_existing_wrapper: true,
+        ..test_config(cache.path())
+    };
+    let session = CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::from([("RUSTC_WRAPPER".into(), "existing".into())]);
+    let run = session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut values,
+        )
+        .await;
+
+    assert!(run.is_some());
+    assert_eq!(values.get(PREVIOUS_RUSTC_WRAPPER_ENV).unwrap(), "existing");
+    assert_eq!(values.get(WRAP_EXISTING_WRAPPER_ENV).unwrap(), "1");
+    assert_eq!(values.get("CARGO_INCREMENTAL").unwrap(), "0");
+
+    session.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_session_leaves_a_concurrent_digest_ledger_write_untouched() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let session = CacheSession::start(session_dir.path(), &test_config(cache.path()))
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["check".to_string()],
+            &mut values,
+        )
+        .await;
+    let root = Path::new(&values[INCREMENTAL_ROOT_ENV]);
+    crate::digest_ledger::save(root, Vec::new(), None).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(crate::digest_ledger::path(root))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let stamp = crate::digest_ledger::stamp(root).unwrap();
+    session.finish().await.unwrap();
+    assert!(session.task.ledger_stamp.get().is_none());
+    assert_eq!(crate::digest_ledger::stamp(root), Some(stamp));
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_first_shims_see_the_saved_ledger_before_recording() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let session = CacheSession::start(session_dir.path(), &test_config(cache.path()))
+        .await
+        .unwrap();
+    let mut env = BTreeMap::new();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["check".to_string()],
+            &mut env,
+        )
+        .await;
+    let root = Path::new(&env[INCREMENTAL_ROOT_ENV]);
+    let entry = |name: &str| {
+        let path = workspace.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        RecordedFileDigest {
+            file: FileIdentity::describe(&path, &path.metadata().unwrap()).unwrap(),
+            digest: CacheDigest::blake3_file(&path).unwrap(),
+        }
+    };
+    let scope = FileDigestScope::Content;
+    let seed = entry("first.rlib");
+    let added = entry("second.rlib");
+    crate::digest_ledger::save(root, vec![(scope, seed.clone())], None).unwrap();
+    let stamp = crate::digest_ledger::stamp(root);
+    assert!(session.task.ledger_stamp.get().is_none());
+    let clients = (0..2)
+        .map(|_| {
+            let socket = OsString::from(&session.socket);
+            let requests = [
+                AgentRequest::FindFileDigests {
+                    scope,
+                    files: vec![seed.file.clone()],
+                },
+                AgentRequest::RecordFileDigests {
+                    scope,
+                    entries: vec![added.clone()],
+                },
+            ];
+            std::thread::spawn(move || request_agent_at(&socket, &requests).unwrap())
+        })
+        .collect::<Vec<_>>();
+    for client in clients {
+        let responses = client.join().unwrap();
+        assert!(matches!(
+            responses.as_slice(),
+            [AgentResponse::FileDigests { digests }, AgentResponse::FileDigestsRecorded]
+                if digests == &[Some(seed.digest.clone())]
+        ));
+    }
+    assert_eq!(session.task.ledger_stamp.get(), Some(&stamp));
+    session.finish().await.unwrap();
+    let entries = crate::digest_ledger::load(root);
+    assert!(entries.contains(&(scope, seed)));
+    assert!(entries.contains(&(scope, added)));
 }
 
 #[tokio::test]
@@ -478,10 +649,53 @@ async fn a_session_with_no_shim_connection_does_not_load_a_manifest() {
         .await
         .unwrap();
 
+    assert!(session.manifest_load.lock().unwrap().is_none());
     assert!(session.task.initialized.get().is_none());
     run.commit().await.unwrap();
     assert!(session.task.initialized.get().is_none());
     assert_eq!(session.finish().await.unwrap().predictions_loaded, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finishing_waits_for_the_manifest_load_that_is_running() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let config = test_config(cache.path());
+    let mut session = CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    session.prefetch_manifest = true;
+    let workspace = tempfile::tempdir().unwrap();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    // Stand in for the load `begin` started with one that says when it is
+    // running, then stays inside one poll, where cancelling cannot take effect.
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let load = tokio::spawn(async move {
+        started.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    let begun = session.manifest_load.lock().unwrap().replace(load);
+    begun
+        .expect("begin keeps the load it starts")
+        .await
+        .unwrap();
+    running.await.unwrap();
+
+    let mut finish = std::pin::pin!(session.finish());
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut finish).await;
+    assert!(early.is_err(), "the session finished under a running load");
+
+    release.send(()).unwrap();
+    finish.await.unwrap();
 }
 
 #[test]
@@ -621,6 +835,30 @@ async fn incremental_builds_leave_cargo_incremental_alone() {
 }
 
 #[tokio::test]
+async fn cached_builds_turn_cargo_incremental_off() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let session = CacheSession::start(session_dir.path(), &test_config(cache.path()))
+        .await
+        .unwrap();
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut values,
+        )
+        .await;
+
+    assert_eq!(values["CARGO_INCREMENTAL"], "0");
+
+    session.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn verify_mode_is_passed_to_the_shim() {
     let cache = tempfile::tempdir().unwrap();
     let session_dir = tempfile::tempdir().unwrap();
@@ -694,6 +932,20 @@ fn path_shim_names_select_their_language() {
     // A versioned driver was chosen deliberately and is never intercepted.
     assert_eq!(path_shim_language("gcc-13"), None);
     assert_eq!(path_shim_language("mbx"), None);
+}
+
+#[test]
+fn a_clang_cl_alias_is_a_shim_that_keeps_a_chosen_driver_mode_last() {
+    assert_eq!(cc_shim_language("clang-cl"), Some(CcLanguage::C));
+    // It is only ever an alias somebody else made, so nothing installs it.
+    assert_eq!(path_shim_language("clang-cl"), None);
+    assert_eq!(
+        clang_cl_arguments(vec!["--driver-mode=gcc".into()]),
+        [
+            OsString::from("--driver-mode=cl"),
+            OsString::from("--driver-mode=gcc")
+        ]
+    );
 }
 
 #[test]
@@ -1319,37 +1571,57 @@ fn a_hit_on_the_literal_key_is_not_also_a_miss() {
     assert_eq!(cache_misses(&stats), 0);
 }
 
+const BETA: &str = "rustc 1.101.0-beta.6 (0b4f4a3e1 2026-11-30)";
+const STABLE: &str = "rustc 1.100.1 (5a2b1c9d0 2026-11-20)";
+
 #[test]
-fn a_loaded_manifest_that_matched_nothing_is_called_out() {
-    // The shape a toolchain update leaves behind: a warm store, a manifest
-    // full of predictions, and not one lookup all build.
-    let unmatched = agent_stats(|stats| {
-        stats.unconsulted = 255;
-        stats.predictions_loaded = 257;
+fn compilations_recorded_with_another_compiler_are_called_out() {
+    // A warm store after a toolchain update: what this build compiles was
+    // recorded before, only with the old compiler.
+    let changed = agent_stats(|stats| {
+        stats.unconsulted = 343;
+        stats.predictions_loaded = 590;
+        stats.compiler_changes = BTreeMap::from([((BETA.into(), STABLE.into()), 340)]);
     });
-    assert!(stale_manifest_note(&unmatched).unwrap().contains("257"));
+    assert_eq!(
+        compiler_change_note(&changed).unwrap(),
+        format!(
+            "mbx[cache]: 340 of them were recorded by earlier builds only with {BETA}, and this build uses {STABLE}; predictions do not carry over to another compiler (a toolchain update does this)"
+        )
+    );
 
-    // A genuinely cold store has nothing to explain.
+    // Two older compilers, most frequent first.
+    let mixed = agent_stats(|stats| {
+        stats.unconsulted = 12;
+        stats.compiler_changes = BTreeMap::from([
+            ((BETA.into(), STABLE.into()), 2),
+            (("rustc 1.99.0".into(), STABLE.into()), 10),
+        ]);
+    });
+    assert!(
+        compiler_change_note(&mixed)
+            .unwrap()
+            .contains(&format!("12 of them were recorded by earlier builds only with rustc 1.99.0 (10), {BETA} (2), and this build uses {STABLE};")),
+    );
+}
+
+#[test]
+fn compilations_nothing_recorded_are_not_blamed_on_the_compiler() {
+    // The first Clippy run after `cargo test` with one toolchain: the shared
+    // manifest predicts hundreds of compilations, none of them Clippy's, and
+    // nothing looks anything up. Nothing about the compiler changed.
+    let new_command = agent_stats(|stats| {
+        stats.unconsulted = 249;
+        stats.predictions_loaded = 343;
+    });
+    assert_eq!(compiler_change_note(&new_command), None);
+    let summary = ci_summary(&new_command);
+    assert!(!summary.contains("toolchain"), "{summary}");
+    assert!(!summary.contains("recorded by earlier builds"), "{summary}");
+
+    // A genuinely cold store has nothing to explain either.
     let cold = agent_stats(|stats| stats.unconsulted = 255);
-    assert_eq!(stale_manifest_note(&cold), None);
-
-    // A session whose lookups happened was matching its manifest fine; the
-    // stragglers are ordinary cold units, not a stale baseline.
-    let live = agent_stats(|stats| {
-        stats.unconsulted = 2;
-        stats.lookups = 253;
-        stats.predictions_loaded = 257;
-    });
-    assert_eq!(stale_manifest_note(&live), None);
-
-    // The first `cargo test --no-run` after `cargo build`: the shared manifest
-    // predicts the whole build, and the two test harnesses it has never seen
-    // are all that compiles. Nothing about the toolchain changed.
-    let new_shape = agent_stats(|stats| {
-        stats.unconsulted = 2;
-        stats.predictions_loaded = 816;
-    });
-    assert_eq!(stale_manifest_note(&new_shape), None);
+    assert_eq!(compiler_change_note(&cold), None);
 }
 
 #[test]
@@ -1370,6 +1642,22 @@ fn a_session_that_only_failed_its_remote_is_reportable() {
     let stats = agent_stats(|stats| stats.remote_failures = 3);
 
     assert!(should_display_stats(&stats));
+}
+
+#[test]
+fn a_session_that_skipped_an_unreachable_remote_is_reportable() {
+    // The outage was reported in one line as the build ran. The summary is
+    // the only place that says how much of the build went without the remote.
+    let stats = agent_stats(|stats| stats.remote_skipped = 3);
+
+    assert!(should_display_stats(&stats));
+    assert!(should_display_short_stats(&stats));
+    let summary = short_summary(&stats);
+    assert!(
+        summary.contains("3 skipped while the remote was unreachable"),
+        "{summary}"
+    );
+    assert!(!summary.contains("remote failures"), "{summary}");
 }
 
 #[test]
@@ -1456,7 +1744,10 @@ fn ci_summary_preserves_verification_and_failure_diagnostics() {
     assert!(summary.contains("6 hits, 2 misses"), "{summary}");
     assert!(summary.contains("2 verified, 1 diverged"), "{summary}");
     assert!(summary.contains("3 remote failures"), "{summary}");
-    assert!(summary.contains("4 background uploads failed"), "{summary}");
+    assert!(
+        summary.contains("4 background uploads were not published"),
+        "{summary}"
+    );
     assert!(
         summary.contains("estimated compiler time avoided (summed across compilations)"),
         "{summary}"
@@ -1466,12 +1757,21 @@ fn ci_summary_preserves_verification_and_failure_diagnostics() {
 }
 
 #[test]
-fn ci_summary_explains_an_unmatched_manifest() {
+fn ci_summary_explains_a_compiler_change() {
+    // After `test` and `clippy` with one toolchain, the manifest holds twice
+    // what either build compiles; the note no longer depends on that ratio.
     let stats = agent_stats(|stats| {
-        stats.unconsulted = 20;
-        stats.predictions_loaded = 20;
+        stats.unconsulted = 249;
+        stats.predictions_loaded = 590;
+        stats.compiler_changes = BTreeMap::from([((BETA.into(), STABLE.into()), 249)]);
     });
-    assert!(ci_summary(&stats).contains("none matched this build"));
+    let summary = ci_summary(&stats);
+    assert!(
+        summary.contains(&format!(
+            "mbx[cache]: 249 compilations had no usable prior inputs or matching prediction for a lookup\nmbx[cache]: 249 of them were recorded by earlier builds only with {BETA}, and this build uses {STABLE};"
+        )),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -1500,6 +1800,14 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
         stats.remote_blob_pack_blobs = 100;
         stats.materialization_duration_ns = 9;
         stats.predictions_loaded = 11;
+        stats.shared_state_restored_compilations = 2;
+        stats.shared_state_fetched_bytes = 300;
+        stats.shared_state_fetch_duration_ns = 12;
+        stats.shared_state_unpacked_bytes = 900;
+        stats.shared_state_unpack_duration_ns = 13;
+        stats.shared_state_packed_units = 4;
+        stats.shared_state_packed_bytes = 600;
+        stats.shared_state_pack_duration_ns = 14;
     });
 
     let mut config = Config::for_test(directory.path());
@@ -1510,8 +1818,9 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
     // Bumped whenever the report grows a field, so a reader can tell from the
     // version alone which ones it may expect.
     // Bumped to 5 when `compiler` stopped carrying an "incremental" entry and
-    // the count moved to a field of its own.
-    assert_eq!(report["version"], 5);
+    // the count moved to a field of its own, to 6 for the `shared_state_*`
+    // fields, and to 7 for `remote_absent_blobs`.
+    assert_eq!(report["version"], 7);
     assert_eq!(report["predictions_loaded"], 11);
     assert_eq!(report["session_duration_ns"], 42);
     assert_eq!(report["hits"], 2);
@@ -1534,6 +1843,55 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
     assert_eq!(report["remote_blob_pack_requests"], 2);
     assert_eq!(report["remote_blob_pack_blobs"], 100);
     assert_eq!(report["materialization_duration_ns"], 9);
+    assert_eq!(report["shared_state_restored_compilations"], 2);
+    assert_eq!(report["shared_state_fetched_bytes"], 300);
+    assert_eq!(report["shared_state_fetch_duration_ns"], 12);
+    assert_eq!(report["shared_state_unpacked_bytes"], 900);
+    assert_eq!(report["shared_state_unpack_duration_ns"], 13);
+    assert_eq!(report["shared_state_packed_units"], 4);
+    assert_eq!(report["shared_state_packed_bytes"], 600);
+    assert_eq!(report["shared_state_pack_duration_ns"], 14);
+}
+
+#[test]
+fn the_incremental_state_line_appears_only_when_state_moved() {
+    let quiet = agent_stats(|stats| stats.hits = 3);
+    assert_eq!(shared_state_summary(&quiet), None);
+    let stats = agent_stats(|stats| {
+        stats.shared_state_restored_compilations = 2;
+        stats.shared_state_fetched_bytes = 2048;
+        stats.shared_state_packed_units = 1;
+    });
+    let line = shared_state_summary(&stats).unwrap();
+    assert!(
+        line.starts_with("mbx[cache]: incremental state: 0 compilations started from this checkout's earlier state, 2 from fetched state (2.0 KiB fetched"),
+        "{line}"
+    );
+    assert!(line.contains(", 0 started empty; 1 units packed"), "{line}");
+    assert!(ci_summary(&stats).contains(&line));
+}
+
+/// On a persistent CI volume a crate starts from the state the checkout kept,
+/// nothing is fetched, and with shared incremental state off nothing is packed
+/// either. The line used to be left out then, and when something was packed it
+/// read "0 compilations started from fetched state", as though no compilation
+/// had reused any state.
+#[test]
+fn the_incremental_state_line_counts_the_checkouts_own_state() {
+    let stats = agent_stats(|stats| {
+        stats.private_state_existing_compilations = 9;
+        stats.private_state_cold_compilations = 2;
+    });
+    let line = shared_state_summary(&stats).unwrap();
+    assert!(
+        line.starts_with("mbx[cache]: incremental state: 9 compilations started from this checkout's earlier state, 0 from fetched state ("),
+        "{line}"
+    );
+    assert!(line.contains(", 2 started empty; 0 units packed"), "{line}");
+    assert!(ci_summary(&stats).contains(&line));
+    let report = serde_json::to_value(StatsReport::from(&stats)).unwrap();
+    assert_eq!(report["private_state_existing_compilations"], 9);
+    assert_eq!(report["private_state_cold_compilations"], 2);
 }
 
 #[test]
@@ -1718,6 +2076,7 @@ fn a_relative_target_is_resolved_before_it_is_linked() {
 #[test]
 fn a_missing_cpp_compiler_still_leaves_c_compilations_cached() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -1746,6 +2105,7 @@ fn a_missing_cpp_compiler_still_leaves_c_compilations_cached() {
 #[test]
 fn both_compilers_present_are_both_redirected() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -1823,6 +2183,7 @@ fn a_compiler_that_is_already_a_shim_is_not_wrapped_again() {
 #[test]
 fn a_cross_only_image_still_gets_its_named_compiler_wrapped() {
     let shims = CcShims {
+        msvc: None,
         cc: None,
         cxx: None,
         targeted: vec![TargetedCompiler {
@@ -1868,6 +2229,7 @@ fn a_compiler_named_as_a_command_is_not_wrapped() {
 #[test]
 fn naming_a_host_compiler_does_not_cost_the_cross_one_its_shim() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -1941,6 +2303,7 @@ fn the_shim_name_used_before_the_rename_is_still_recognised() {
 #[test]
 fn a_cross_compiler_is_pinned_under_its_pre_rename_name_too() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -1993,23 +2356,31 @@ fn a_cross_compiler_is_pinned_under_its_pre_rename_name_too() {
 /// variable can carry has to stay clear of both suffixes.
 #[test]
 fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
-    let targeted = |variable: &str, language: CcLanguage| {
-        format!(
-            "{}-{}",
-            language.shim_stem(),
-            variable.to_ascii_lowercase().replace(['.', '/'], "_")
-        )
-    };
-    let names = [
-        CC_SHIM_STEM.to_string(),
-        CXX_SHIM_STEM.to_string(),
-        targeted("TARGET_CC", CcLanguage::C),
-        targeted("TARGET_CXX", CcLanguage::Cxx),
-        targeted("CC_aarch64-unknown-linux-musl", CcLanguage::C),
-        targeted("CXX_aarch64-unknown-linux-musl", CcLanguage::Cxx),
-    ]
-    .into_iter()
-    .chain(PATH_SHIM_NAMES.iter().map(|(name, _)| (*name).to_string()));
+    let compilers = [
+        Path::new("/usr/bin/gcc"),
+        Path::new("/usr/bin/cc"),
+        Path::new("/usr/bin/clang"),
+        Path::new("/usr/bin/clang-cl"),
+        Path::new("/usr/bin/zig-cc"),
+        Path::new("/msvc/cl.exe"),
+        Path::new("/ndk/bin/armv7a-linux-androideabi24-clang"),
+    ];
+    let variables = [
+        ("TARGET_CC", CcLanguage::C),
+        ("TARGET_CXX", CcLanguage::Cxx),
+        ("CC_aarch64-unknown-linux-musl", CcLanguage::C),
+        ("CXX_aarch64-unknown-linux-musl", CcLanguage::Cxx),
+        ("CC_x86_64_pc_windows_msvc", CcLanguage::C),
+        ("CXX_x86_64_pc_windows_msvc", CcLanguage::Cxx),
+    ];
+    let names = [CC_SHIM_STEM.to_string(), CXX_SHIM_STEM.to_string()]
+        .into_iter()
+        .chain(variables.into_iter().flat_map(|(variable, language)| {
+            compilers
+                .into_iter()
+                .map(move |compiler| targeted_shim_name(language, variable, compiler))
+        }))
+        .chain(PATH_SHIM_NAMES.iter().map(|(name, _)| (*name).to_string()));
     for name in names {
         // The absolute form is what a build script reads, and it is the whole
         // path that the suffix is stripped from.
@@ -2020,6 +2391,364 @@ fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
                 "{installed} ends in {suffix}, which autoconf tooling reads as a machine triple"
             );
         }
+    }
+}
+
+#[test]
+fn targeted_shim_name_preserves_cc_rs_fallback_compiler_hints() {
+    let cases = [
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "clang-cl",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/usr/bin/clang-cl",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/opt/llvm/bin/clang-cl-18",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/opt/llvm/bin/clang-cl.exe",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_x86_64_pc_windows_msvc",
+            "CLANG-CL.EXE",
+            "mbx-cxx-clang-cl-cxx_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "TARGET_CC",
+            "/usr/bin/clang-cl",
+            "mbx-c-clang-cl-target_cc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_aarch64_unknown_linux_gnu",
+            "/usr/bin/clang-19",
+            "mbx-c-clang-cc_aarch64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_aarch64_unknown_linux_gnu",
+            "/usr/bin/clang++",
+            "mbx-cxx-clang-cxx_aarch64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_unknown_linux_gnu",
+            "/usr/bin/zig-cc",
+            "mbx-c-zig-cc_x86_64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/msvc/cl.exe",
+            "mbx-c-msvc-cc_x86_64_pc_windows_msvc-cl",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_x86_64_pc_windows_msvc",
+            "/msvc/cl.exe",
+            "mbx-cxx-msvc-cxx_x86_64_pc_windows_msvc-cl",
+        ),
+        (
+            CcLanguage::C,
+            "CC_aarch64-unknown-linux-musl",
+            "/usr/bin/aarch64-linux-musl-gcc",
+            "mbx-c-cc_aarch64-unknown-linux-musl",
+        ),
+    ];
+    for (language, variable, real, expected) in cases {
+        let name = targeted_shim_name(language, variable, Path::new(real));
+        assert_eq!(name, expected, "{variable}={real}");
+        assert_eq!(cc_shim_language(&name), Some(language), "{name}");
+        assert_ne!(
+            name, CLANG_CL_ALIAS,
+            "targeted shim must dispatch through the cached cc shim, not the uncached alias"
+        );
+    }
+}
+
+/// `cc-rs` leaves out its own `--target` for a compiler whose name has
+/// `android` before the last hyphen, because the NDK's wrappers pass one. A
+/// shim that hides the wrapper's name gets a second `--target`, which for armv7
+/// drops the instruction set baseline and fails to assemble `ring`.
+#[cfg(not(windows))]
+#[test]
+fn an_ndk_wrapper_shim_keeps_the_name_shape_cc_rs_recognises() {
+    let passes_its_own_target = |name: &str| {
+        name.rsplit_once('-')
+            .is_some_and(|(prefix, _)| prefix.contains("android"))
+    };
+    for (language, variable, real, expected) in [
+        (
+            CcLanguage::C,
+            "CC_armv7_linux_androideabi",
+            "/ndk/bin/armv7a-linux-androideabi24-clang",
+            "mbx-c-android-cc_armv7_linux_androideabi-clang",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_aarch64-linux-android",
+            "/ndk/bin/aarch64-linux-android24-clang++",
+            "mbx-cxx-android-cxx_aarch64-linux-android-clang",
+        ),
+        (
+            CcLanguage::C,
+            "TARGET_CC",
+            "/ndk/bin/armv7a-linux-androideabi24-clang",
+            "mbx-c-android-target_cc-clang",
+        ),
+        // A plain clang passes no target of its own, so `cc-rs` still has to.
+        (
+            CcLanguage::C,
+            "CC_armv7_linux_androideabi",
+            "/ndk/bin/clang",
+            "mbx-c-clang-cc_armv7_linux_androideabi",
+        ),
+        (
+            CcLanguage::C,
+            "CC_armv7-linux-androideabi",
+            "/ndk/bin/clang",
+            "mbx-c-clang-cc_armv7-linux-androideabi",
+        ),
+    ] {
+        let name = targeted_shim_name(language, variable, Path::new(real));
+        assert_eq!(name, expected, "{variable}={real}");
+        assert_eq!(cc_shim_language(&name), Some(language), "{name}");
+        assert_eq!(
+            passes_its_own_target(&name),
+            passes_its_own_target(real),
+            "{name} stands in for {real}"
+        );
+    }
+}
+
+/// A build configured by an earlier mbx recorded one of the earlier names, so
+/// each has to stay installed and pinned to the same compiler.
+#[cfg(not(windows))]
+#[test]
+fn an_ndk_wrapper_is_still_reached_by_its_earlier_shim_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let installation = directory.path().join("shims/native/install");
+    std::fs::create_dir_all(&installation).unwrap();
+    let executable = directory.path().join("mbx");
+    let real = directory.path().join("armv7a-linux-androideabi24-clang");
+    std::fs::write(&executable, b"mbx").unwrap();
+    std::fs::write(&real, b"wrapper").unwrap();
+
+    let targeted = wrap_targeted_compilers_from(
+        &executable,
+        &NativeShims::new(&directory.path().join("shims"), installation.clone()),
+        [(
+            "CC_armv7_linux_androideabi".to_string(),
+            real.to_string_lossy().into_owned(),
+        )],
+    )
+    .unwrap();
+    let pins = CcShims {
+        msvc: None,
+        cc: None,
+        cxx: None,
+        targeted,
+    }
+    .pins();
+    for name in [
+        "mbx-c-android-cc_armv7_linux_androideabi-clang",
+        "mbx-c-clang-cc_armv7_linux_androideabi",
+        "mbx-c-cc_armv7_linux_androideabi",
+    ] {
+        assert!(installation.join(name).is_symlink(), "{name}");
+        assert_eq!(pins.get(name), Some(&real), "{name}");
+    }
+}
+
+#[test]
+fn hinted_targeted_compiler_pins_both_hinted_and_legacy_names() {
+    let real = PathBuf::from("/usr/bin/clang-cl");
+    let shim_name = targeted_shim_name(CcLanguage::C, "CC_x86_64_pc_windows_msvc", &real);
+    let shims = CcShims {
+        msvc: None,
+        cc: None,
+        cxx: None,
+        targeted: vec![TargetedCompiler {
+            variable: "CC_x86_64_pc_windows_msvc".into(),
+            shim_name: shim_name.clone(),
+            shim: PathBuf::from(format!("/session/{shim_name}")),
+            real: real.clone(),
+        }],
+    };
+    let pins = shims.pins();
+    assert_eq!(
+        pins.get("mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        Some(&real)
+    );
+    assert_eq!(pins.get("mbx-c-cc_x86_64_pc_windows_msvc"), Some(&real));
+    assert_eq!(pins.get("mbx-cc-cc_x86_64_pc_windows_msvc"), Some(&real));
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        Some(&real)
+    );
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.exe"),
+        Some(&real)
+    );
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.EXE"),
+        Some(&real)
+    );
+}
+
+#[test]
+fn upgraded_installation_keeps_unhinted_targeted_forwarder_resolvable() {
+    let directory = tempfile::tempdir().unwrap();
+    let persistent_shims = directory.path().join("shims");
+    let old_install = persistent_shims.join("native").join("install-old");
+    let new_install = persistent_shims.join("native").join("install-new");
+    std::fs::create_dir_all(&old_install).unwrap();
+    std::fs::create_dir_all(&new_install).unwrap();
+
+    let compiler = directory.path().join("clang-cl");
+    std::fs::write(&compiler, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let old_exe = directory.path().join("mbx-old");
+    let new_exe = directory.path().join("mbx-new");
+    std::fs::write(&old_exe, b"#!/bin/sh\necho old \"$0\"\n").unwrap();
+    std::fs::write(&new_exe, b"#!/bin/sh\necho new \"$0\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&compiler, &old_exe, &new_exe] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // Simulate a pre-upgrade mbx that installed only the unhinted shim name.
+    let old_native = NativeShims::new(&persistent_shims, old_install.clone());
+    let recorded_path = old_native
+        .install(&old_exe, "mbx-c-cc_x86_64_pc_windows_msvc")
+        .unwrap();
+    assert!(recorded_path.exists());
+
+    // Remove the old installation (upgrade to a new path).
+    std::fs::remove_dir_all(&old_install).unwrap();
+
+    // The upgraded mbx wraps the same variable with the hinted shim name.
+    let new_native = NativeShims::new(&persistent_shims, new_install.clone());
+    let wrapped = wrap_targeted_compilers_from(
+        &new_exe,
+        &new_native,
+        [(
+            "CC_x86_64_pc_windows_msvc".to_string(),
+            compiler.to_string_lossy().into_owned(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(
+        wrapped[0].shim_name,
+        "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"
+    );
+    assert!(
+        new_install
+            .join(shim_file_name("mbx-c-cc_x86_64_pc_windows_msvc"))
+            .exists(),
+        "upgraded installation must also provide the unhinted shim name"
+    );
+
+    #[cfg(unix)]
+    {
+        // Invoking the previously recorded stable forwarder must resolve to the
+        // new installation both inside a session (with MBX_NATIVE_SHIMS_DIR)
+        // and outside one (scanning native/*).
+        let with_env = Command::new(&recorded_path)
+            .env(NATIVE_SHIMS_ENV, &new_install)
+            .output()
+            .unwrap();
+        assert!(
+            with_env.status.success(),
+            "forwarder failed with env: {}",
+            String::from_utf8_lossy(&with_env.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&with_env.stdout).contains("new "),
+            "unexpected output: {}",
+            String::from_utf8_lossy(&with_env.stdout)
+        );
+
+        let without_env = Command::new(&recorded_path)
+            .env_remove(NATIVE_SHIMS_ENV)
+            .output()
+            .unwrap();
+        assert!(
+            without_env.status.success(),
+            "forwarder failed without env: {}",
+            String::from_utf8_lossy(&without_env.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&without_env.stdout).contains("new "),
+            "unexpected output: {}",
+            String::from_utf8_lossy(&without_env.stdout)
+        );
+    }
+}
+
+#[test]
+fn unpinned_targeted_shim_fails_instead_of_falling_back_to_host_compiler() {
+    for (language, name) in [
+        (CcLanguage::C, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        (
+            CcLanguage::C,
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.exe",
+        ),
+        (
+            CcLanguage::Cxx,
+            "mbx-cxx-clang-cl-cxx_x86_64_pc_windows_msvc",
+        ),
+        (CcLanguage::C, "mbx-cc-cc_aarch64-unknown-linux-musl"),
+    ] {
+        let error = real_compiler_with(
+            language,
+            Some(name),
+            None,
+            Some(OsString::from("/usr/bin/cc")),
+            |_| Ok(OsString::from("/usr/bin/cc")),
+        )
+        .expect_err("unpinned targeted shim must not fall back to host compiler");
+        assert!(
+            error.to_string().contains(name),
+            "error should name the unpinned targeted shim: {error}"
+        );
+    }
+
+    // Plain host shims still fall back to MBX_REAL_CC / MBX_REAL_CXX.
+    for (language, name, host) in [
+        (CcLanguage::C, "mbx-c", "/usr/bin/cc"),
+        (CcLanguage::C, "mbx-c.exe", "cl.exe"),
+        (CcLanguage::C, "mbx-cc", "/usr/bin/cc"),
+        (CcLanguage::Cxx, "mbx-cxx", "/usr/bin/c++"),
+    ] {
+        let resolved = real_compiler_with(
+            language,
+            Some(name),
+            None,
+            Some(OsString::from(host)),
+            |_| panic!("host pin should satisfy lookup"),
+        )
+        .unwrap();
+        assert_eq!(resolved, OsString::from(host), "{name}");
     }
 }
 
@@ -2053,6 +2782,31 @@ fn managed_target_linkers_follow_rustc_target_and_leave_host_alone() {
             expected.map(Path::new)
         );
     }
+}
+
+/// wasm-pack builds through `CARGO_BUILD_TARGET`, so a host linker such as
+/// mold must not reach the WebAssembly compilation (#1011).
+#[test]
+fn host_linker_stays_off_compilations_that_name_a_target() {
+    let link = |extra: &[&str]| {
+        let mut arguments = ["--crate-name", "dlr_wasm", "--crate-type", "cdylib"]
+            .iter()
+            .chain(extra)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let before = arguments.len();
+        let host = r#"{"x86_64-unknown-linux-gnu":"/tools/mold"}"#;
+        apply_managed_linkers(&mut arguments, Some(host), Some(OsStr::new("/tools/mold")));
+        arguments[before..]
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let mold = ["-Clinker=clang", "-Clink-arg=-fuse-ld=/tools/mold"];
+    assert_eq!(link(&[]), mold);
+    assert_eq!(link(&["--target", "x86_64-unknown-linux-gnu"]), mold);
+    assert!(link(&["--target", "wasm32-unknown-unknown"]).is_empty());
+    assert!(link(&["--target=aarch64-unknown-linux-gnu"]).is_empty());
 }
 
 #[test]
@@ -2194,6 +2948,21 @@ fn bypassed_incremental_flag_is_in_the_transparent_compiler_demand() {
 }
 
 #[test]
+fn a_bypassed_link_that_names_no_crate_type_is_scheduled_as_a_link() {
+    // A link has no compile mode.
+    let links = |arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        transparent_compiler_demand("own", &arguments, None, false, false)
+            .compile_mode_key()
+            .is_none()
+    };
+    // A `harness = false` test, as Cargo builds and checks it.
+    assert!(links(&["--emit=dep-info,link", "--cfg", "test"]));
+    assert!(!links(&["--emit=dep-info,metadata", "--cfg", "test"]));
+    assert!(!links(&["--emit=dep-info,link", "--crate-type", "lib"]));
+}
+
+#[test]
 fn only_a_compiler_run_through_another_program_is_wrapped() {
     let rustc = OsStr::new("/toolchain/bin/rustc");
     let clippy = OsStr::new("/toolchain/bin/clippy-driver");
@@ -2330,6 +3099,102 @@ fn transparent_wrapped_compiles_do_not_count_samples_and_clippy_has_its_own_mode
 }
 
 #[test]
+fn scheduler_progress_preserves_compiler_stderr_without_a_live_session() {
+    const CHILD: &str = "MBX_TEST_PROGRESS_STDERR_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        if mode == "reserved" {
+            reserve_stderr_for_compiler();
+        }
+        report_shim_progress("scheduler progress regression marker");
+        diagnostics::wait_for_progress_delivery();
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for socket in [
+        None,
+        Some(OsString::new()),
+        Some(directory.path().join("missing.sock").into_os_string()),
+    ] {
+        for mode in ["reserved", "terminal"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "session::tests::scheduler_progress_preserves_compiler_stderr_without_a_live_session", "--nocapture"])
+                .current_dir(directory.path()).env(CHILD, mode).env_remove(SOCKET_ENV);
+            if let Some(socket) = &socket {
+                command.env(SOCKET_ENV, socket);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr.contains("scheduler progress regression marker"),
+                mode == "terminal",
+                "socket={socket:?}, {mode}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_progress_uses_the_inline_display_capture_without_event_recording() {
+    const CHILD: &str = "MBX_TEST_PROGRESS_CAPTURE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = crate::logging::Capture::start();
+        let session_dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let config = test_config(directory.path());
+            assert!(!config.events);
+            let session = CacheSession::start(session_dir.path(), &config)
+                .await
+                .unwrap();
+            let socket = OsString::from(&session.socket);
+            let responses = std::thread::spawn(move || {
+                request_agent_at(
+                    &socket,
+                    &[AgentRequest::RecordDebug {
+                        target: "mbx::scheduler-progress".into(),
+                        message: "queue position 2 of 3".into(),
+                    }],
+                )
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                responses.as_slice(),
+                [AgentResponse::DebugRecorded]
+            ));
+            session.finish().await.unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut output = Vec::new();
+        while !output.contains(&b'\n') && std::time::Instant::now() < deadline {
+            output.extend(capture.drain());
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "mbx[warning]: queue position 2 of 3\n"
+        );
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "session::tests::session_progress_uses_the_inline_display_capture_without_event_recording", "--nocapture"])
+        .env(CHILD, "1").env("MBX_LOG", "off").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("queue position")
+    );
+}
+
+#[test]
 fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
     const CHILD: &str = "MBX_TEST_RUSTC_WARNING_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -2362,4 +3227,207 @@ fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
         !stderr.contains("warning after rustc shim entry"),
         "{stderr}"
     );
+}
+
+#[test]
+fn only_a_build_recording_for_an_export_group_leases_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let contents = b"compiled a moment ago";
+    let digest = mbx_cache_core::CacheDigest::blake3(contents);
+    mbx_cache_core::LocalCas::new(store)
+        .store_bytes(&digest, contents)
+        .unwrap();
+
+    assert!(matches!(export_run_lease(store, None), (None, None)));
+    assert!(
+        !store.join("build-receipts").exists(),
+        "a build with no export group leaves no lease file behind"
+    );
+
+    let (group, lease) = export_run_lease(store, Some("github-run-42/job".to_owned()));
+    assert_eq!(group.as_deref(), Some("github-run-42/job"));
+    assert!(lease.is_some());
+    let swept = crate::store::gc_for_free_space(store, 0, Default::default()).unwrap();
+    assert!(
+        swept.export_run_active,
+        "a low-disk sweep sees the running build"
+    );
+    assert_eq!(swept.collected.removed_objects, 0);
+}
+
+#[test]
+fn a_build_without_a_lease_does_not_record_for_grouped_export() {
+    let directory = tempfile::tempdir().unwrap();
+    // This is not a usable store. Trying to open the lease must fail even
+    // on a machine where the tests run with elevated filesystem access.
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"not a directory").unwrap();
+
+    let (group, lease) = export_run_lease(&store, Some("github-run-42/job".to_owned()));
+
+    assert!(group.is_none());
+    assert!(lease.is_none());
+}
+
+/// Two installations sharing a shim directory, as two mbx versions installed
+/// side by side by a version manager are, hand a build the same compiler path,
+/// so updating mbx does not change `HOST_CC` and rerun every C build script.
+/// Each build still reaches its own installation through the variable the
+/// session sets, and a recorded path keeps working outside any build as long
+/// as one installation does.
+#[cfg(unix)]
+#[test]
+fn every_installation_hands_a_build_the_same_native_shim_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let shims = directory.path().join("shim's dir");
+    let mut installations = Vec::new();
+    let mut handed = Vec::new();
+    for name in ["old", "new"] {
+        // Stands in for the mbx binary: says which installation ran.
+        let executable = directory.path().join(format!("{name} install/mbx"));
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, format!("#!/bin/sh\necho {name} \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let installation = shims.join("native").join(name);
+        std::fs::create_dir_all(&installation).unwrap();
+        let native = NativeShims::new(&shims, installation.clone());
+        handed.push(native.install(&executable, CC_SHIM_STEM).unwrap());
+        assert_eq!(
+            native.environment(),
+            Some((
+                shims::NATIVE_SHIMS_ENV.to_string(),
+                installation.to_string_lossy().into_owned()
+            ))
+        );
+        installations.push((installation, executable));
+    }
+    assert_eq!(handed[0], handed[1], "the path a build sees must not move");
+    assert!(handed[0].starts_with(&shims));
+    assert!(is_shim_directory(handed[0].parent().unwrap()));
+    assert!(
+        installations[0].0.join(CC_SHIM_STEM).is_symlink(),
+        "each installation keeps its own link"
+    );
+
+    let run = |native_dir: Option<&Path>| {
+        let mut command = std::process::Command::new(&handed[0]);
+        command
+            .args(["-c", "it's.c"])
+            .env_remove(shims::NATIVE_SHIMS_ENV);
+        if let Some(native_dir) = native_dir {
+            command.env(shims::NATIVE_SHIMS_ENV, native_dir);
+        }
+        command.output().unwrap()
+    };
+    for (expected, (installation, _)) in ["old", "new"].iter().zip(&installations) {
+        let output = run(Some(installation));
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{expected} -c it's.c\n"),
+            "a build reaches the installation running it"
+        );
+    }
+    // Outside a build, and once the installation that wrote it is gone.
+    std::fs::remove_file(&installations[1].1).unwrap();
+    let output = run(None);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "old -c it's.c\n");
+    let output = run(Some(&installations[1].0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "old -c it's.c\n",
+        "a build whose installation lost the shim still compiles"
+    );
+    std::fs::remove_file(&installations[0].1).unwrap();
+    let output = run(None);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no installed mbx provides mbx-c"));
+}
+
+/// A shim directory on a `noexec` mount cannot run a script, though the
+/// symlinks build scripts were given before forwarders existed ran fine there
+/// because they execute from the mbx binary's own mount. Such a build keeps
+/// the per-installation path. A forwarder that cannot be executed stands in
+/// for that mount here.
+#[cfg(unix)]
+#[test]
+fn a_forwarder_that_cannot_run_hands_out_the_installation_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let shims = directory.path().join("shims");
+    let executable = directory.path().join("mbx");
+    std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let installation = shims.join("native").join("one");
+    std::fs::create_dir_all(&installation).unwrap();
+    let native = NativeShims::new(&shims, installation.clone());
+    let forwarder = native.install(&executable, CC_SHIM_STEM).unwrap();
+    assert!(shims::runnable(&forwarder));
+    assert_ne!(forwarder, installation.join(CC_SHIM_STEM));
+
+    std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!shims::runnable(&forwarder));
+    assert_eq!(
+        native.install(&executable, CC_SHIM_STEM).unwrap(),
+        installation.join(CC_SHIM_STEM)
+    );
+}
+
+#[test]
+fn only_an_informational_print_leaves_nothing_to_compile() {
+    let only =
+        |arguments: &[&str]| only_prints(&arguments.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(only(&["-", "--crate-name", "___", "--print=file-names"]));
+    assert!(only(&["--print", "cfg"]));
+    assert!(!only(&["-", "--crate-type", "lib"]));
+    assert!(!only(&["src/lib.rs", "--print", "native-static-libs"]));
+    assert!(!only(&["src/lib.rs", "--print=link-args=out.txt"]));
+}
+
+#[tokio::test]
+async fn a_remote_this_build_may_not_use_is_not_checked_for_its_client_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    // No namespace, which building the client would refuse.
+    let remote = crate::config::RemoteSettings {
+        url: Some("s3://cache-bucket".into()),
+        s3_anonymous: true,
+        trust_writes: true,
+        ..Default::default()
+    };
+    let config = |mode| Config {
+        remote: crate::config::RemoteSettings {
+            mode,
+            ..remote.clone()
+        },
+        ..Config::for_test(directory.path())
+    };
+
+    let write_only = config(mbx_cache_core::RemoteCacheMode::WriteOnly);
+    let disabled = action_remote_cache(&write_only, directory.path()).await;
+    assert!(disabled.unwrap().is_none());
+
+    let read_write = config(mbx_cache_core::RemoteCacheMode::ReadWrite);
+    let refused = action_remote_cache(&read_write, directory.path()).await;
+    assert!(refused.is_err());
+
+    // The setting disables nothing on another kind of remote. It is refused
+    // there, so a trusted job that inherits it does not quietly stop publishing.
+    let mut elsewhere = write_only;
+    elsewhere.remote.url = Some("https://cache.example.com".into());
+    elsewhere.remote.namespace = Some("acme".into());
+    let refused = action_remote_cache(&elsewhere, directory.path()).await;
+    let refusal = refused.err().unwrap().to_string();
+    assert!(refusal.contains("apply to an s3:// remote"), "{refusal}");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_open_a_session_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = create_session_dir().unwrap();
+    let mode = directory.path().metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
 }

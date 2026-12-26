@@ -64,6 +64,38 @@ pub(crate) fn cargo_with_settings_and_bypass_log(
     cargo_with_settings_bypass_log_and_roots(config, settings, arguments, bypass_log, None)
 }
 
+/// The leases a command mbx leaves to Cargo holds for its whole run: the
+/// view's when the checkout has one, and the target directory's own when
+/// mbx does not manage it.
+///
+/// A link an earlier placement left still sends Cargo into the view, so
+/// collection must wait for this command as it does for a managed one. A
+/// checkout with a view can still build somewhere else, into a directory
+/// `CARGO_TARGET_DIR` or `--target-dir` names; a wrapped build may have
+/// recorded that directory, collection cleans it, and the view's lease says
+/// nothing about it. So both are taken. The target directory has no lease of
+/// its own when it is the link or lies under the managed root.
+pub(super) fn passthrough_leases(
+    config: &Config,
+    roots: &Roots,
+) -> (Option<target::ViewLease>, Option<target::ViewLease>) {
+    let view_lease = target::is_recorded(&config.target.root, &roots.workspace_root)
+        .then(
+            || match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    log::warn!(
+                        "the managed target directory is not protected from collection: {error:#}"
+                    );
+                    None
+                }
+            },
+        )
+        .flatten();
+    let plain_lease = crate::target_plain::lease(&config.target.root, &roots.target_dir);
+    (view_lease, plain_lease)
+}
+
 /// Run Cargo with managed target placement and a cache session, reusing
 /// previously resolved roots when supplied. Scope placement to this invocation
 /// so tests and build scripts do not inherit an mbx-selected target directory.
@@ -88,6 +120,27 @@ fn cargo_with_settings_bypass_log_and_roots(
     // that one toolchain, so nothing can mix.
     let rustc = selected_compiler(&cargo, arguments);
     if super::launch::needs_plain_launch(arguments) {
+        // Cargo resolves the runner here, but the command is still a `cargo
+        // run`: it builds, and then runs what it built after Cargo's lock is
+        // gone. Collection has to wait for it like for any other, so ask
+        // where it builds, as a wrapped command does. A probe that fails
+        // leaves the launch as it was, without a lease.
+        let roots = roots.or_else(|| {
+            cargo_roots(
+                &cargo,
+                arguments,
+                std::env::var_os(CARGO_TARGET_DIR_ENV).as_deref(),
+            )
+        });
+        let _leases = roots
+            .as_ref()
+            .map(|roots| passthrough_leases(config, roots));
+        // The command is Cargo's own `run`, which no alias can stand for, so
+        // the arguments as given name the profile it builds.
+        #[cfg(unix)]
+        if let Some(roots) = &roots {
+            repair_launchers_for_plain_launch(roots, arguments);
+        }
         return super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
     }
     let os_arguments = arguments
@@ -141,13 +194,16 @@ fn cargo_with_settings_bypass_log_and_roots(
                     &cargo,
                     &os_arguments,
                     target_dir_env.as_deref(),
-                ) {
+                )? {
                     super::shim::FailedProbe::Roots(roots) => *roots,
                     super::shim::FailedProbe::Passthrough => {
+                        // No lease: Cargo found no manifest, or does not
+                        // know the command, so it has no local package to
+                        // build and mbx no target directory to name.
                         return run_cargo(&cargo, arguments, BTreeMap::new());
                     }
                     super::shim::FailedProbe::Reject(retry_reason) => {
-                        let reason = retry_reason.unwrap_or(reason);
+                        let reason = super::shim::probe_failure_reason(reason, retry_reason);
                         eyre::bail!(
                             "could not verify Cargo build storage: metadata probing failed; run cargo metadata --no-deps --format-version 1 with the same manifest and configuration options to diagnose it: {reason}"
                         )
@@ -175,8 +231,15 @@ fn cargo_with_settings_bypass_log_and_roots(
     };
     let mut config = config.clone();
     config.apply_workspace_policy(&roots.workspace_root)?;
-    let eager_incremental = config.eager_incremental && !config.verify;
+    // State carried in cached results is the state eager units keep, so the
+    // mode turns eager reuse on, with the same limits.
+    let shared_incremental = config.shared_incremental_enabled();
+    let eager_incremental = (config.eager_incremental || shared_incremental) && !config.verify;
     let incremental = policy::incremental_allowed(config.incremental) && !eager_incremental;
+    let pack_incremental = policy::packs_incremental_state(
+        config.remote.url.as_deref(),
+        config.remote.effective_mode(),
+    );
     if config.incremental && !incremental && !eager_incremental {
         log::warn!(
             "incremental compilation is disabled here; it needs an earlier build to build on"
@@ -199,6 +262,11 @@ fn cargo_with_settings_bypass_log_and_roots(
         && !incremental
         && !config.verify
         && !eager_incremental;
+    // A learned build seeds each workspace unit's state on its first
+    // compilation and stores that result. `shared_incremental = false` asks
+    // that nothing compiled with state is stored, which leaves learned reuse
+    // as it was: no state until a unit's first edit.
+    let baseline_incremental = learned_incremental && config.shared_incremental != Some(false);
     let config = &config;
 
     // Cargo's intermediate directory usually lies outside the target, where
@@ -223,7 +291,9 @@ fn cargo_with_settings_bypass_log_and_roots(
     {
         require_local_build_dir(build_dir)?;
     }
-    if std::fs::symlink_metadata(&roots.target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    if std::fs::symlink_metadata(&roots.target_dir)
+        .is_ok_and(|metadata| crate::target::is_real_dir(&roots.target_dir, &metadata))
+    {
         crate::storage::require_local(
             &roots.target_dir,
             "Cargo target directory",
@@ -241,25 +311,13 @@ fn cargo_with_settings_bypass_log_and_roots(
         if let Some(build_dir) = nested_build_dir {
             require_local_build_dir(build_dir)?;
         }
-        // A link an earlier placement left still sends Cargo into the view, so
-        // collection must wait for this command as it does for a managed one.
-        let view_lease = (target::is_recorded(&config.target.root, &roots.workspace_root)
-            || target::links_to_view(config, &roots.workspace_root, &roots.target_dir))
-        .then(
-            || match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
-                Ok(lease) => Some(lease),
-                Err(error) => {
-                    log::warn!(
-                        "the managed target directory is not protected from collection: {error:#}"
-                    );
-                    None
-                }
-            },
-        )
-        .flatten();
-        if let Some(lease) = &view_lease {
-            target::restore_linked_view(config, &roots.workspace_root, &roots.target_dir, lease);
-        }
+        let (view_lease, _plain_lease) = passthrough_leases(config, &roots);
+        // What Cargo will run, where an alias could be expanded: it can name
+        // a profile the arguments as given do not.
+        #[cfg(unix)]
+        repair_launchers_for_plain_launch(&roots, &expanded);
+        // An earlier build may have restored outputs here.
+        unshare_for_unwrapped_compilers(&roots.target_dir, roots.build_dir.as_deref(), &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -301,13 +359,11 @@ fn cargo_with_settings_bypass_log_and_roots(
     //
     // Taken whenever the checkout has a recorded view, not only when
     // `target.views` is on: with it off, a link an earlier placement left still
-    // sends Cargo's writes into the view (see `target::touch_managed`). So does
-    // a link whose view collection removed with its record. A checkout that
-    // never had a view gets no lock file.
+    // sends Cargo's writes into the view (see `target::touch_managed`). A
+    // checkout that never had a view gets no lock file.
     let view_lease = if existing_target.is_some()
         || placement_candidate
         || target::is_recorded(&config.target.root, &roots.workspace_root)
-        || target::links_to_view(config, &roots.workspace_root, &roots.target_dir)
     {
         match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
             Ok(lease) => Some(lease),
@@ -393,7 +449,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         };
     // Chosen after placement, because it is a directory inside the managed
     // view: a build that could not place `target/` has nowhere to put one.
-    let check_lane = check_lane(config, &roots, &placement, &cargo, &working_dir, arguments);
+    let check_lane = check_lane(config, &roots, &placement, &working_dir, &expanded);
     let lane_arguments = check_lane
         .as_ref()
         .map(|lane| lane_cargo_arguments(arguments, lane));
@@ -408,8 +464,22 @@ fn cargo_with_settings_bypass_log_and_roots(
     if let Some(build_dir) = nested_build_dir {
         require_local_build_dir(build_dir)?;
     }
-    let managed_linker =
-        crate::managed_linker::resolve(&config.linker, &config.cache_dir, &config.http, arguments)?;
+    // A target directory mbx does not manage has a lease of its own, held
+    // like the view's for the whole command, execution included. Collection
+    // removes unused units from such a directory and needs the lease
+    // exclusively to do it.
+    let plain_lease = placement
+        .directory
+        .is_none()
+        .then(|| crate::target_plain::lease(&config.target.root, &roots.target_dir))
+        .flatten();
+    let managed_linker = crate::managed_linker::resolve(
+        &config.linker,
+        &config.cache_dir,
+        &config.http,
+        &expanded,
+        || configured_build_targets(&invocation_dir(&working_dir, &expanded), &expanded),
+    )?;
     if let Some(bytes) = removed_target_bytes {
         crate::session::note(&format!(
             "mbx[gc]: removed the existing target/ directory ({} logical)",
@@ -444,12 +514,24 @@ fn cargo_with_settings_bypass_log_and_roots(
             view.to_path_buf()
         };
         // Launchers name their pinned mbx by absolute path, so a profile that
-        // has moved needs them rewritten whether or not it is also seeded.
+        // has moved needs them rewritten whether or not it is also seeded,
+        // and one that lost its pinned binaries needs them back.
         #[cfg(unix)]
         crate::target_seed::repair_all_launchers(
             &view.join(lane),
-            &crate::target_seed::profile_directories(arguments),
+            &crate::target_seed::profile_directories(&expanded),
         );
+        // A build directory Cargo keeps apart from the target holds the build
+        // scripts and their launchers itself. One outside the target did not
+        // move with it, and one further down inside it can put its profiles
+        // deeper than the levels looked at above.
+        #[cfg(unix)]
+        if let Some(build_dir) = separate_build_dir {
+            crate::target_seed::repair_all_launchers(
+                build_dir,
+                &crate::target_seed::profile_directories(&expanded),
+            );
+        }
         if config.target.seed {
             seed_target_view(
                 config,
@@ -465,15 +547,17 @@ fn cargo_with_settings_bypass_log_and_roots(
         // Placement declined, but an earlier one may have left a link this
         // build is about to write through. Keep that directory's record fresh
         // so collection does not treat it as idle.
-        if let Some(lease) = &view_lease {
-            target::restore_linked_view(
-                config,
-                &roots.workspace_root,
-                &placement.touch_path,
-                lease,
-            );
-        }
         target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
+        // A directory mbx does not manage moves too, and in CI it does so
+        // routinely: a job's cache step restores `target/` wherever that job
+        // checked the repository out, and may have saved the launchers
+        // without the mbx they exec. Build scripts live in the build
+        // directory when Cargo keeps one apart from the target directory.
+        #[cfg(unix)]
+        crate::target_seed::repair_all_launchers(
+            roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
+            &crate::target_seed::profile_directories(&expanded),
+        );
     }
 
     // Probed rather than assumed, and only on the one run that will say
@@ -488,7 +572,7 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
 
     let _interrupt = SurviveInterrupt::install();
-    let session_dir = tempfile::Builder::new().prefix("mbx-session-").tempdir()?;
+    let session_dir = crate::session::create_session_dir()?;
     let launch = super::launch::Launch::prepare(arguments, session_dir.path())?;
     let test_runner = super::test_runner::TestRunner::prepare(
         config,
@@ -497,17 +581,38 @@ fn cargo_with_settings_bypass_log_and_roots(
         session_dir.path(),
     )?;
     let cargo_jobs = cargo_job_limit(&expanded);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    // Started before the session so the compiler is coming into memory while
+    // the session sets up. Dropping it stops the thread without learning
+    // anything, which is all an early return or an interrupt should do.
+    let mut compiler_warm =
+        crate::compiler_warm::start(config, rustc.as_deref(), session_dir.path());
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Cargo owns compiler parallelism. Local session workers serve shim IPC,
+    // with file hashing on Tokio's separate blocking pool.
+    if config.remote.url.is_none()
+        && config.build_servers.is_empty()
+        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        runtime.worker_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)));
+    }
+    let runtime = runtime.enable_all().build()?;
 
+    // A lane is only used without a separate build directory, and the one Cargo
+    // reported is then the target directory the lane left, which this command
+    // neither writes nor should wait for.
+    let build_dir = roots.build_dir.as_deref().filter(|_| check_lane.is_none());
+    unshare_for_unwrapped_compilers(&roots.target_dir, build_dir, &expanded);
+
+    // Compared once Cargo is done, so a lockfile that changed underneath the
+    // build is not taken for the one it compiled.
+    let lockfile = crate::target_outdated::lockfile_digest(&roots.workspace_root).ok();
     let session_outcome = runtime.block_on(async {
         let session = match CacheSession::start_with_jobs(
             session_dir.path(),
             config,
             cargo_jobs,
             settings.events_max_size,
-            settings.retention.min_free,
+            settings.retention.sweep_triggers(),
         )
             .await
         {
@@ -530,6 +635,8 @@ fn cargo_with_settings_bypass_log_and_roots(
                 if settings.plain_output {
                     environment.insert("CARGO_TERM_PROGRESS_WHEN".into(), "never".into());
                 }
+                // No shim of this session will answer a request.
+                drop(compiler_warm.take());
                 // The lane still applies: without the session Cargo would
                 // otherwise go back to the target a build may be holding.
                 let fallback = lane_arguments.as_deref().unwrap_or(arguments);
@@ -575,17 +682,21 @@ fn cargo_with_settings_bypass_log_and_roots(
             )
             .await;
         route_primary_fix_units_through_the_shim(&expanded, &mut environment);
+        // The session has recorded a `--config` workspace wrapper. Cargo adds
+        // it from its own arguments, and exporting it here would also wrap the
+        // builds that tests and build scripts start.
+        if wrapper_config.workspace_from_cli {
+            environment.remove("RUSTC_WORKSPACE_WRAPPER");
+        }
         // Clear inherited selections, including when this build uses the system linker.
         environment.insert(session::MANAGED_LINKER_ENV.into(), String::new());
         environment.insert(session::MANAGED_TARGET_LINKERS_ENV.into(), String::new());
         if let Some(selection) = &managed_linker {
-            match selection {
-                crate::managed_linker::Selection::Single(executable) => {
-                    environment.insert(session::MANAGED_LINKER_ENV.into(), executable.to_string_lossy().into_owned());
-                }
-                crate::managed_linker::Selection::Targets(executables) => {
-                    environment.insert(session::MANAGED_TARGET_LINKERS_ENV.into(), serde_json::to_string(executables)?);
-                }
+            if let Some(executable) = &selection.host {
+                environment.insert(session::MANAGED_LINKER_ENV.into(), executable.to_string_lossy().into_owned());
+            }
+            if !selection.targets.is_empty() {
+                environment.insert(session::MANAGED_TARGET_LINKERS_ENV.into(), serde_json::to_string(&selection.targets)?);
             }
         }
         // Stated explicitly for the same reason as the session's own keys: an
@@ -596,6 +707,42 @@ fn cargo_with_settings_bypass_log_and_roots(
         environment.insert(
             session::EAGER_INCREMENTAL_ENV.into(),
             if eager_incremental { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::SHARED_INCREMENTAL_ENV.into(),
+            if shared_incremental { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::SHARED_INCREMENTAL_ANY_PATH_ENV.into(),
+            if config.shared_incremental_any_path {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+        environment.insert(
+            session::PACK_INCREMENTAL_ENV.into(),
+            if pack_incremental { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::BASELINE_INCREMENTAL_ENV.into(),
+            match (baseline_incremental, settings.baseline_primary_only) {
+                (false, _) => "0",
+                (true, true) => "primary",
+                (true, false) => "1",
+            }
+            .into(),
+        );
+        // Always stated, so a nested session's shims never answer an outer
+        // session's request, nor this one's an inner session's.
+        environment.insert(
+            session::COMPILER_WARM_REQUEST_ENV.into(),
+            compiler_warm
+                .as_ref()
+                .and_then(crate::compiler_warm::CompilerWarm::request_file)
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
         );
         environment.insert(
             session::LEARNED_INCREMENTAL_ENV.into(),
@@ -649,14 +796,39 @@ fn cargo_with_settings_bypass_log_and_roots(
                 Ok(None) => run_cargo(&cargo, cargo_arguments, environment),
                 Err(error) => Err(error),
             }
-        } else if super::plain_progress::eligible(arguments, std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref())
+        } else if super::plain_progress::eligible(
+            arguments,
+            std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
+            super::plain_progress::cargo_term_quiet(
+                &invocation_dir(&working_dir, &expanded),
+                arguments,
+                &environment,
+            ),
+        )
             && !matches!(settings.summary, SummaryStyle::Off)
             && log::max_level() < log::LevelFilter::Debug
             && (settings.plain_output || !std::io::stderr().is_terminal())
         {
-            super::plain_progress::run(&cargo, cargo_arguments, environment, || session.progress_stats())
+            super::plain_progress::run(
+                &cargo,
+                &invocation_dir(&working_dir, &expanded),
+                cargo_arguments,
+                environment,
+                || session.progress_stats(),
+            )
         } else {
             run_cargo(&cargo, cargo_arguments, environment)
+        };
+        // Cargo has exited, successfully or not: stop reading the compiler and
+        // learn which parts of it the build used. An interrupted build only
+        // stops the thread; what it paged in says little about a whole build.
+        let mut warm_report = if interrupted() {
+            drop(compiler_warm.take());
+            None
+        } else {
+            compiler_warm
+                .take()
+                .and_then(crate::compiler_warm::CompilerWarm::finish)
         };
         // The shim records a prediction only after a compilation has either
         // been restored or published successfully. Preserve that completed
@@ -666,6 +838,11 @@ fn cargo_with_settings_bypass_log_and_roots(
             && let Err(error) = run.commit().await
         {
             log::warn!("the completed build was not fully recorded: {error}");
+        }
+        // After the commit: the page map is a hint, and a slow remote cache
+        // must not hold up the record of what the build did.
+        if let Some(report) = &mut warm_report {
+            report.publish(config).await;
         }
 
         let stats = match session.finish().await {
@@ -678,10 +855,23 @@ fn cargo_with_settings_bypass_log_and_roots(
                 None
             }
         };
+        if let Some(note) = warm_report.and_then(|report| report.note())
+            && !matches!(summary.resolve(policy::is_ci()), SummaryStyle::Off)
+        {
+            crate::session::note(&note);
+        }
         Ok((status, stats))
     });
+    // Stops a warm the session never reached the end of.
+    drop(compiler_warm);
     // Tests are over; give back whatever a nextest run held for them.
     drop(test_runner);
+    // Read before a launched application runs: it, or whatever else happens
+    // while it does, may leave a lockfile nothing here was built with.
+    let built_lockfile = lockfile.filter(|before| {
+        crate::target_outdated::lockfile_digest(&roots.workspace_root)
+            .is_ok_and(|after| after == *before)
+    });
     // Finish the build session before the application takes over stderr, but
     // keep the automatic target sweep after it exits: collection must not
     // remove the executable Cargo just selected before we have started it.
@@ -706,10 +896,123 @@ fn cargo_with_settings_bypass_log_and_roots(
     // Finishing a command counts as using its target, even if Cargo failed.
     // Refresh while collection is still excluded, then release before the sweep.
     if view_lease.is_some() {
-        target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
+        let lockfile = built_lockfile.as_deref().filter(|_| {
+            compiles(&expanded)
+                && !moves_the_build(arguments, &expanded)
+                && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
+        });
+        target::finish_managed(
+            config,
+            &roots.workspace_root,
+            &placement.touch_path,
+            lockfile,
+        );
     }
     drop(view_lease);
+    if placement.directory.is_none() {
+        // A target directory mbx does not manage is cleaned only once
+        // collection knows where it is.
+        crate::target_plain::note(
+            &config.target.root,
+            &roots.target_dir,
+            &roots.workspace_root,
+            &settings.retention.target_precedence,
+        );
+    }
+    // Released before the sweep this command may start.
+    drop(plain_lease);
     account_session(config, settings, session_outcome, removed_target_bytes)
+}
+
+/// Whether a Cargo command that succeeds has built against the lockfile it
+/// leaves. `cargo update`, say, rewrites the lockfile and builds nothing.
+pub(super) fn compiles(arguments: &[String]) -> bool {
+    match super::launch::cargo_subcommand(arguments) {
+        Some(
+            "build" | "b" | "check" | "c" | "test" | "t" | "run" | "r" | "bench" | "clippy" | "doc"
+            | "d" | "rustc",
+        ) => true,
+        Some("nextest") => nextest_compiles(arguments),
+        _ => false,
+    }
+}
+
+/// Whether a nextest command builds. Some build nothing, and `run` and `list`
+/// build nothing when they reuse an archive or binaries built earlier.
+fn nextest_compiles(arguments: &[String]) -> bool {
+    let own = arguments
+        .iter()
+        .skip_while(|argument| *argument != "nextest")
+        .skip(1)
+        .take_while(|argument| *argument != "--");
+    let command = own.clone().find(|argument| {
+        [
+            "run",
+            "r",
+            "list",
+            "archive",
+            "bench",
+            "show-config",
+            "self",
+            "store",
+            "replay",
+            "debug",
+            "help",
+        ]
+        .contains(&argument.as_str())
+    });
+    let reuses = || {
+        own.clone().any(|argument| {
+            ["--archive-file", "--binaries-metadata"]
+                .iter()
+                .any(|option| {
+                    argument
+                        .strip_prefix(option)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                })
+        })
+    };
+    match command.map(String::as_str) {
+        // `archive` names the file it writes with the same option.
+        Some("archive") => true,
+        Some("run" | "r" | "list" | "bench") => !reuses(),
+        _ => false,
+    }
+}
+
+/// Whether an alias expanded into options that can send the build to another
+/// workspace or target directory. The roots and the placement were resolved
+/// from the arguments as typed, so neither describes such a build.
+pub(super) fn moves_the_build(typed: &[String], expanded: &[String]) -> bool {
+    fn count(arguments: &[String]) -> usize {
+        mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .filter(|argument| {
+                ["--target-dir", "--manifest-path", "--directory", "--config"]
+                    .iter()
+                    .any(|option| {
+                        argument
+                            .strip_prefix(option)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                    })
+                    || argument.starts_with("-C")
+            })
+            .count()
+    }
+    count(expanded) > count(typed)
+}
+
+/// Whether Cargo may run a compiler that skips the shim, and with it the
+/// unlinking of restored outputs: `cargo fix`, and `cargo clippy --fix`, which
+/// runs it under Clippy's own workspace wrapper.
+pub(super) fn starts_compilers_unwrapped(arguments: &[String]) -> bool {
+    match super::launch::cargo_subcommand(arguments) {
+        Some("fix") => true,
+        Some("clippy") => mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .any(|argument| argument == "--fix"),
+        _ => false,
+    }
 }
 
 /// Make `cargo fix` compile its primary units through the shim.
@@ -793,39 +1096,32 @@ pub(super) fn check_lane(
     config: &Config,
     roots: &Roots,
     placement: &TargetViewPlacement,
-    cargo: &std::ffi::OsStr,
     working_dir: &Path,
-    arguments: &[String],
+    expanded: &[String],
 ) -> Option<PathBuf> {
     let separate_build_dir = roots
         .build_dir
         .as_deref()
         .is_some_and(|build_dir| *build_dir != *roots.target_dir);
     // The cheap questions first: this runs on every command.
-    if !(config.target.lanes
+    (config.target.lanes
         && placement.directory.is_some()
         && !roots.target_dir_requested
         && !separate_build_dir
-        && roots.target_dir == roots.workspace_root.join("target"))
-        || build_dir_configured(working_dir, arguments)
-    {
-        return None;
-    }
-    // What Cargo will run, not what was typed: an alias can name a target of
-    // its own, which the roots probe never sees.
-    let expanded = super::cargo_invocation::expanded_arguments(cargo, arguments)?;
-    (matches!(
-        super::launch::cargo_subcommand(&expanded),
-        Some("check" | "clippy")
-    ) && !target_dir_named_in(&expanded))
+        && roots.target_dir == roots.workspace_root.join("target")
+        && matches!(
+            super::launch::cargo_subcommand(expanded),
+            Some("check" | "clippy")
+        )
+        && !target_dir_named_in(expanded)
+        && !build_dir_configured(working_dir, expanded))
     .then(|| roots.workspace_root.join(super::CHECK_LANE_TARGET_DIR))
 }
 
 /// A `--target-dir` among the arguments meant for Cargo.
 pub(super) fn target_dir_named_in(arguments: &[String]) -> bool {
-    arguments
+    mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| *argument != "--")
         .any(|argument| argument == "--target-dir" || argument.starts_with("--target-dir="))
 }
 
@@ -853,7 +1149,7 @@ pub(super) fn build_dir_configured(working_dir: &Path, arguments: &[String]) -> 
 /// arguments meant for the program.
 pub(super) fn invocation_dir(working_dir: &Path, arguments: &[String]) -> PathBuf {
     let mut directory = working_dir.to_path_buf();
-    let mut arguments = arguments.iter().take_while(|argument| *argument != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let moved = if argument == "-C" || argument == "--directory" {
             arguments.next().map(String::as_str)
@@ -873,7 +1169,7 @@ pub(super) fn invocation_dir(working_dir: &Path, arguments: &[String]) -> PathBu
 
 /// A `--config` that mentions the build directory, or names a file that could.
 pub(super) fn build_dir_named_in(arguments: &[String]) -> bool {
-    let mut arguments = arguments.iter().take_while(|argument| *argument != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let value = match argument.strip_prefix("--config=") {
             Some(value) => value,
@@ -888,6 +1184,46 @@ pub(super) fn build_dir_named_in(arguments: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Repair the build-script launchers a command handed to Cargo as it is may
+/// run. It builds without the cache, but into a directory where an earlier
+/// build through the cache can have left launchers, and Cargo runs those
+/// whoever started it. They are in the build directory when Cargo keeps one
+/// apart from the target directory.
+///
+/// `arguments` are what Cargo will run, with any alias expanded. They name
+/// the profile this command builds, which is the one whose lock is waited
+/// for; every other profile is repaired only if it is free.
+#[cfg(unix)]
+fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
+    crate::target_seed::repair_all_launchers(
+        roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
+        &crate::target_seed::profile_directories(arguments),
+    );
+}
+
+/// Prepare the output directories of a command whose compilers may skip the
+/// shim. `arguments` are what Cargo will run, with any alias expanded.
+/// `build_dir` is the separate build directory the command may be using.
+fn unshare_for_unwrapped_compilers(
+    target_dir: &Path,
+    build_dir: Option<&Path>,
+    arguments: &[String],
+) {
+    if !starts_compilers_unwrapped(arguments) {
+        return;
+    }
+    let wanted = crate::target_seed::profile_directories(arguments);
+    let build = build_dir.unwrap_or(target_dir);
+    // A build directory is walked from itself even when it is inside the
+    // target: its profiles are waited for, and a link to it is not followed.
+    if let Some(build_dir) = build_dir
+        && build_dir != target_dir
+    {
+        crate::materialize::unshare_readonly_outputs(build_dir, build, &wanted);
+    }
+    crate::materialize::unshare_readonly_outputs(target_dir, build, &wanted);
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.
@@ -934,10 +1270,11 @@ pub(super) fn place_target_view(
     }
 }
 
-/// Copy registry build units from another checkout into each profile this
-/// build writes that the checkout has not built yet. `lane` is where those
-/// profiles sit below the managed target: nowhere for a build, or the check
-/// lane's or the editor's directory.
+/// Start each profile this build writes that the checkout has not built yet
+/// from another checkout: its registry build units, and Cargo's record of the
+/// compiler's probe answers. `lane` is where those profiles sit below the
+/// managed target: nowhere for a build, or the check lane's or the editor's
+/// directory.
 fn seed_target_view(
     config: &Config,
     cargo: &std::ffi::OsStr,
@@ -953,16 +1290,45 @@ fn seed_target_view(
     {
         return;
     }
-    let donors = target::seed_donors(&config.target.root, workspace_root);
+    let mut donors = target::seed_donors(&config.target.root, workspace_root);
     if donors.is_empty() {
         return;
     }
-    let Ok(lockfile) = std::fs::read_to_string(workspace_root.join("Cargo.lock")) else {
-        return;
-    };
+    let unit_donor = seed_units(
+        config,
+        cargo,
+        workspace_root,
+        view,
+        lane,
+        arguments,
+        &profiles,
+        &donors,
+    );
+    // Any checkout's record will do if the same compiler built it, and the one
+    // whose units fit this checkout is the likeliest to be that. This comes
+    // after the units because copying them is what creates a lane's directory
+    // on the first build in it.
+    donors.sort_by_key(|donor| Some(&donor.workspace_root) != unit_donor.as_ref());
+    crate::target_seed::seed_compiler_record(view, lane, &donors);
+}
+
+/// Copy registry build units from the first of `donors` that has them, and
+/// return that checkout.
+#[allow(clippy::too_many_arguments)]
+fn seed_units(
+    config: &Config,
+    cargo: &std::ffi::OsStr,
+    workspace_root: &Path,
+    view: &Path,
+    lane: &Path,
+    arguments: &[String],
+    profiles: &[PathBuf],
+    donors: &[crate::target_seed::Donor],
+) -> Option<PathBuf> {
+    let lockfile = std::fs::read_to_string(workspace_root.join("Cargo.lock")).ok()?;
     let packages = crate::target_seed::registry_packages(&lockfile);
     if packages.is_empty() {
-        return;
+        return None;
     }
     // An older Cargo never reads units from their own directories, so copying
     // them would only cost space. Asked only on a profile's first build with
@@ -982,16 +1348,19 @@ fn seed_target_view(
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .is_some_and(|version| crate::target_seed::keeps_units_in_directories(&version));
     if !supported {
-        return;
+        return None;
     }
-    let outcome = crate::target_seed::seed(view, lane, &profiles, &packages, &donors);
-    if let Some(donor) = outcome.donor {
+    let dates =
+        crate::target_seed::DatePolicy::detect(&config.ar_determinism, workspace_root, arguments);
+    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors, dates);
+    if let Some(donor) = &outcome.donor {
         crate::session::note(&format!(
             "mbx[target]: copied {} registry build units from {}",
             outcome.units,
             donor.display()
         ));
     }
+    outcome.donor
 }
 
 /// Record the session's savings and leave the store sweep behind it.
@@ -1040,6 +1409,8 @@ pub(super) fn account_session(
         }
         delta.cached_compilations = stats.hits;
         delta.avoided_compiler_ns = stats.avoided_compiler_duration_ns;
+        delta.hit_sources.local = stats.local_hits.into();
+        delta.hit_sources.remote = stats.remote_hits.into();
         let compiler = |outcome: &str| {
             stats.compiler.get(outcome).map_or((0, 0), |compiler| {
                 (compiler.invocations, compiler.duration_ns)
@@ -1182,7 +1553,9 @@ pub(super) enum AdoptionFailure {
 pub(super) fn adoption_failure(error: &eyre::Report, roots: &Roots) -> AdoptionFailure {
     if error.downcast_ref::<target::StrandedAdoption>().is_some() {
         AdoptionFailure::Stranded
-    } else if std::fs::symlink_metadata(&roots.target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    } else if std::fs::symlink_metadata(&roots.target_dir)
+        .is_ok_and(|metadata| crate::target::is_real_dir(&roots.target_dir, &metadata))
+    {
         AdoptionFailure::LeftInPlace
     } else {
         AdoptionFailure::NotMoved
@@ -1240,9 +1613,8 @@ pub(super) fn manage_existing_target(
 
 pub(super) fn cargo_help_requested(arguments: &[String]) -> bool {
     arguments.first().is_some_and(|argument| argument == "help")
-        || arguments
+        || mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
-            .take_while(|argument| *argument != "--")
             .any(|argument| argument == "--help" || argument == "-h")
 }
 
@@ -1284,12 +1656,39 @@ pub(super) fn compiler_for_cargo(
     toolchain_rustc(cargo)
 }
 
+/// The targets Cargo builds when it is given no `--target`:
+/// `CARGO_BUILD_TARGET`, or `build.target` in its configuration files.
+fn configured_build_targets(cwd: &Path, arguments: &[String]) -> Vec<String> {
+    configured_build_targets_with(cwd, arguments, &BTreeMap::new())
+}
+
+pub(super) fn configured_build_targets_with(
+    cwd: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let configured = super::launch::load_invocation_config(cwd, arguments, environment)
+        .and_then(|config| Ok(config.build_target_for_cli(Vec::<String>::new())?));
+    match configured {
+        Ok(targets) => targets,
+        Err(error) => {
+            log::debug!("could not read Cargo's build.target: {error:#}");
+            std::env::var("CARGO_BUILD_TARGET")
+                .ok()
+                .into_iter()
+                .collect()
+        }
+    }
+}
+
 /// [`compiler_for_cargo`] for this invocation, which also leaves the choice to
 /// a `+toolchain` argument and to a compiler Cargo's configuration names
 /// (`build.rustc`): the injected RUSTC would override either.
 fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<PathBuf> {
-    let before_program = || arguments.iter().take_while(|argument| *argument != "--");
-    if before_program().any(|argument| argument.starts_with('+')) {
+    if mbx_cache_cargo::cargo_arguments(arguments)
+        .iter()
+        .any(|argument| argument.starts_with('+'))
+    {
         return None;
     }
     let rustc = compiler_for_cargo(Path::new(cargo), |name| std::env::var_os(name))?;
@@ -1308,7 +1707,7 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc"))
     };
-    let mut remaining = arguments.iter().take_while(|argument| *argument != "--");
+    let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
         let value = match argument.strip_prefix("--config=") {
             Some(value) => value,
@@ -1382,14 +1781,14 @@ pub(super) fn run_cargo(
 pub(super) struct SurviveInterrupt;
 
 /// The conventional exit code for a command ended by Ctrl+C.
-const INTERRUPTED_EXIT_CODE: u8 = 130;
+pub(super) const INTERRUPTED_EXIT_CODE: u8 = 130;
 
 #[cfg(windows)]
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether Ctrl+C or Ctrl+Break arrived while a [`SurviveInterrupt`] guard was
 /// held.
-fn interrupted() -> bool {
+pub(super) fn interrupted() -> bool {
     #[cfg(windows)]
     return INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst);
     #[cfg(not(windows))]
@@ -1439,9 +1838,8 @@ unsafe extern "system" fn swallow_interrupt(control: u32) -> i32 {
 /// Cargo's quiet flag applies to mbx's build summary as well as Cargo's own
 /// progress. Arguments after `--` belong to rustc or the program being run.
 pub(super) fn cargo_is_quiet(arguments: &[String]) -> bool {
-    arguments
+    mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| argument.as_str() != "--")
         .any(|argument| matches!(argument.as_str(), "-q" | "--quiet"))
 }
 
@@ -1465,24 +1863,7 @@ pub(super) fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     }
 }
 
-/// Settings the shim maps out of its cache keys.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Roots {
-    pub(super) workspace_members: Option<Vec<PathBuf>>,
-    pub(super) workspace_root: PathBuf,
-    pub(super) target_dir: PathBuf,
-    pub(super) build_dir: Option<PathBuf>,
-    /// Whether a flag, environment variable, or Cargo configuration named the
-    /// target directory outright.
-    ///
-    /// Cargo prefers `--target-dir` over `CARGO_TARGET_DIR`, so a build carrying
-    /// that flag cannot be moved by setting the environment: cargo would write
-    /// where the flag says while the shim had been told the managed path, and
-    /// the whole build would stop keying against anything it could reuse. The
-    /// value can equal the default location and still have been asked for, so
-    /// comparing paths cannot answer this.
-    pub(super) target_dir_requested: bool,
-}
+pub(super) use mbx_cache_cargo::CargoRoots as Roots;
 
 /// Carry rustc wrappers the caller already configured into the session.
 ///
@@ -1619,19 +2000,16 @@ pub(super) fn cargo_roots_reported(
         return remote_install_roots(arguments, &working_dir, target_dir_env)
             .ok_or_else(|| eyre::eyre!("could not resolve remote install storage"));
     }
-    let (resolved, workspace_members) = mbx_cache_cargo::try_resolve_reported_with_members(
-        cargo,
-        arguments,
-        &working_dir,
-        target_dir_env.map(std::ffi::OsStr::to_os_string),
-    )?;
-    Ok(Roots {
-        workspace_members,
-        workspace_root: resolved.workspace_root,
-        target_dir: resolved.target_dir,
-        build_dir: resolved.build_dir,
-        target_dir_requested: resolved.target_dir_requested,
-    })
+    let probe = super::shim::CargoProbe::new()?;
+    probe.finish(
+        mbx_cache_cargo::try_resolve_roots_with_members(
+            cargo,
+            arguments,
+            &working_dir,
+            target_dir_env.map(std::ffi::OsStr::to_os_string),
+        )
+        .map_err(Into::into),
+    )
 }
 
 /// Roots for `cargo install` of a registry or Git package.
@@ -1727,24 +2105,21 @@ fn cargo_job_limit(arguments: &[String]) -> Option<u64> {
     cargo_job_limit_with(
         arguments,
         std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
-        std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
+        || std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
     )
 }
 
 pub(super) fn cargo_job_limit_with(
     arguments: &[String],
     environment: Option<&str>,
-    logical_cpus: u64,
+    logical_cpus: impl FnOnce() -> u64,
 ) -> Option<u64> {
     let nextest = super::launch::cargo_subcommand(arguments) == Some("nextest");
-    let mut cli_value = None;
-    let mut cli_seen = false;
+    let arguments = mbx_cache_cargo::cargo_arguments(arguments);
+    let mut selected = environment;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
-        if argument == "--" {
-            break;
-        }
         let value = if nextest {
             if argument == "--build-jobs" {
                 index += 1;
@@ -1764,29 +2139,17 @@ pub(super) fn cargo_job_limit_with(
                 .strip_prefix("-j")
                 .filter(|value| !value.is_empty())
         };
-        if let Some(value) = value {
-            cli_seen = true;
-            cli_value = resolve_cargo_jobs(value, logical_cpus);
+        if value.is_some() {
+            selected = value;
         }
         index += 1;
     }
-    if cli_seen {
-        cli_value
-    } else {
-        environment.and_then(|value| resolve_cargo_jobs(value, logical_cpus))
-    }
-}
-
-fn resolve_cargo_jobs(value: &str, logical_cpus: u64) -> Option<u64> {
-    if value == "default" {
-        return None;
-    }
-    let jobs = value.parse::<i64>().ok()?;
+    let jobs = selected?.parse::<i64>().ok()?;
     if jobs > 0 {
         return Some(jobs as u64);
     }
     if jobs < 0 {
-        return i128::from(logical_cpus)
+        return i128::from(logical_cpus())
             .checked_add(i128::from(jobs))
             .filter(|jobs| *jobs > 0)
             .and_then(|jobs| u64::try_from(jobs).ok());

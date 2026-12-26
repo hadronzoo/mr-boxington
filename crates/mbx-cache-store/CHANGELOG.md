@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.6...mbx-cache-store-v0.3.7) - 2026-12-25
+
+### Fixed
+
+- *(cache)* stop directory exports from deleting unrelated folders ([#1381](https://github.com/jdx/mr-boxington/pull/1381))
+- *(gc)* recognize deleted checkouts when the cache is on another volume ([#1326](https://github.com/jdx/mr-boxington/pull/1326))
+
+### Other
+
+- fix the random macOS lock failure and unblock the release PR ([#1376](https://github.com/jdx/mr-boxington/pull/1376))
+
+## [0.3.6](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.5...mbx-cache-store-v0.3.6) - 2026-12-20
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+
+## [0.3.5](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.4...mbx-cache-store-v0.3.5) - 2026-12-19
+
+### Fixed
+
+- *(gc)* keep what each live checkout's latest build used when trimming to size ([#1237](https://github.com/jdx/mr-boxington/pull/1237))
+
+## [0.3.4](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.3...mbx-cache-store-v0.3.4) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(gc)* remove lookup records and build receipts of deleted workspaces ([#1218](https://github.com/jdx/mr-boxington/pull/1218))
+- *(cache)* say when a toolchain change is why nothing was looked up ([#1202](https://github.com/jdx/mr-boxington/pull/1202))
+
+## [0.3.3](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.2...mbx-cache-store-v0.3.3) - 2026-12-16
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.1...mbx-cache-store-v0.3.2) - 2026-12-14
+
+### Fixed
+
+- *(gc)* keep a CI job's unexported results when the disk runs low ([#1121](https://github.com/jdx/mr-boxington/pull/1121))
+- *(gc)* stop a checkout whose Cargo.lock never opens from blocking collection ([#1130](https://github.com/jdx/mr-boxington/pull/1130))
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+
+## [0.3.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.0...mbx-cache-store-v0.3.1) - 2026-12-06
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.2.5...mbx-cache-store-v0.3.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+
+### Other
+
+- *(cache)* evict replaced dependency versions from the store first ([#1081](https://github.com/jdx/mr-boxington/pull/1081))
+
+## [0.2.5](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.2.4...mbx-cache-store-v0.2.5) - 2026-12-01
+
+### Fixed
+
+- *(gc)* reclaim abandoned remote downloads ([#1026](https://github.com/jdx/mr-boxington/pull/1026))
+
 ## [0.2.4](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.2.3...mbx-cache-store-v0.2.4) - 2026-11-24
 
 ### Fixed

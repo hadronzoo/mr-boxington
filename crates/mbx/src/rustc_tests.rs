@@ -1,5 +1,61 @@
 use super::*;
 
+/// The specifications are cut down from what rustc prints for each host.
+#[test]
+fn the_host_link_is_read_from_the_target_specification() {
+    let link = |specification: &str| parse_host_link(specification.as_bytes()).ok();
+    for (host, specification, bundled_lld, static_libc, static_pie, machine) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            r#"{
+                "linker-flavor": "gnu-lld-cc",
+                "pre-link-args": {"gnu-cc": ["-m64"], "gnu-lld-cc": ["-m64"]},
+                "static-position-independent-executables": true
+            }"#,
+            true,
+            false,
+            true,
+            &["-m64"][..],
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            r#"{"linker-flavor": "gnu-cc"}"#,
+            false,
+            false,
+            false,
+            &[],
+        ),
+        (
+            "i686-unknown-linux-musl",
+            r#"{
+                "linker-flavor": "gnu-cc",
+                "pre-link-args": {"gnu-cc": ["-m32", "-Wl,-melf_i386"]},
+                "crt-static-default": true
+            }"#,
+            false,
+            true,
+            false,
+            &["-m32"],
+        ),
+    ] {
+        let expected = HostLink {
+            bundled_lld,
+            static_libc,
+            static_pie,
+            machine: machine.iter().map(|&option| option.to_owned()).collect(),
+        };
+        assert_eq!(link(specification), Some(expected), "{host}");
+    }
+    for silent in [
+        "",
+        "error: unknown print request",
+        "{}",
+        r#"{"linker-flavor": 1}"#,
+    ] {
+        assert_eq!(link(silent), None, "{silent:?}");
+    }
+}
+
 /// Only a toolchain's own compiler is pinned: a proxy or shim has no
 /// `rustc_driver` beside it, and its bytes say nothing about the toolchain
 /// it will pick.
@@ -79,10 +135,46 @@ fn compiler_identity_hashes_sysroot_codegen_backends() {
 /// it keep their existing keys.
 #[test]
 fn compiler_environment_keys_only_what_is_set() {
-    assert!(compiler_environment(|_| None).is_empty());
+    assert!(compiler_environment(&[], |_| None).is_empty());
     assert_eq!(
-        compiler_environment(|name| (name == "RUSTC_BOOTSTRAP").then(|| "1".into())),
+        compiler_environment(&[], |name| (name == "RUSTC_BOOTSTRAP").then(|| "1".into())),
         BTreeMap::from([("RUSTC_BOOTSTRAP".into(), Some("1".into()))])
+    );
+}
+
+/// rustc writes the deployment target into every object, so the variable the
+/// target reads is part of the key, and the others, which rustc ignores for
+/// that target, are not.
+#[test]
+fn compiler_environment_keys_the_deployment_target_the_target_reads() {
+    let set = |name: &str| match name {
+        "IPHONEOS_DEPLOYMENT_TARGET" => Some("16.0".to_owned()),
+        "MACOSX_DEPLOYMENT_TARGET" => Some("12.0".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        compiler_environment(&["IPHONEOS_DEPLOYMENT_TARGET"], set),
+        BTreeMap::from([("IPHONEOS_DEPLOYMENT_TARGET".into(), Some("16.0".into()))])
+    );
+    assert_eq!(
+        compiler_environment(&["MACOSX_DEPLOYMENT_TARGET"], set),
+        BTreeMap::from([("MACOSX_DEPLOYMENT_TARGET".into(), Some("12.0".into()))])
+    );
+    assert!(compiler_environment(&[], set).is_empty());
+}
+
+/// A result stored before deployment targets were keyed may have been built
+/// with any value. An unset variable is therefore recorded as unset, which
+/// gives the compilation a key no such result has.
+#[test]
+fn compiler_environment_records_an_unset_deployment_target() {
+    assert_eq!(
+        compiler_environment(&["MACOSX_DEPLOYMENT_TARGET"], |_| None),
+        BTreeMap::from([("MACOSX_DEPLOYMENT_TARGET".into(), None)])
+    );
+    assert_ne!(
+        compiler_environment(&["MACOSX_DEPLOYMENT_TARGET"], |_| None),
+        compiler_environment(&[], |_| None)
     );
 }
 
@@ -362,6 +454,7 @@ fn churn(sources: &str, streak: u32) -> ChurnState {
         sources: CacheDigest::blake3(sources.as_bytes()).key(),
         streak,
         dep_info: None,
+        restored: None,
     }
 }
 
@@ -376,11 +469,31 @@ fn rewriting_a_churn_record_keeps_the_dep_info_it_carries() {
     state.dep_info = Some("out/p: src/main.rs\n".to_owned());
     std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
 
-    write_churn_state(&path, &CacheDigest::blake3(b"after"), 1).unwrap();
+    write_churn_state(&path, &CacheDigest::blake3(b"after"), 1, None, None).unwrap();
 
     let rewritten = read_churn_state(&path).unwrap();
     assert_eq!(rewritten.dep_info.as_deref(), Some("out/p: src/main.rs\n"));
     assert_ne!(rewritten.sources, state.sources);
+}
+
+#[test]
+fn recording_an_edit_replaces_the_dep_info_alongside_its_source_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unit.json");
+    let sources = CacheDigest::blake3(b"changed");
+    let plan = LearnedPlan {
+        record: Some((path.clone(), sources.clone())),
+        streak: 2,
+        ..Default::default()
+    };
+    let dep_info = "out/p: src/main.rs src/added.rs\n";
+    assert!(plan.record_compiled(Some(dep_info.into())));
+    let state = read_churn_state(&path).unwrap();
+    assert_eq!(state.sources, sources.key());
+    assert_eq!(state.streak, 2);
+    assert_eq!(state.dep_info.as_deref(), Some(dep_info));
+    assert!(!plan.record_compiled(None));
+    assert_eq!(read_churn_state(&path).unwrap().dep_info, state.dep_info);
 }
 
 #[test]
@@ -499,7 +612,7 @@ fn an_unreadable_record_is_no_record() {
     let path = directory.path().join("state.json");
     let sources = CacheDigest::blake3(b"sources");
 
-    write_churn_state(&path, &sources, 2).unwrap();
+    write_churn_state(&path, &sources, 2, None, None).unwrap();
     assert_eq!(read_churn_state(&path).unwrap().streak, 2);
 
     std::fs::write(&path, br#"{"version":99,"sources":"x","streak":3}"#).unwrap();
@@ -513,11 +626,13 @@ fn an_unreadable_record_is_no_record() {
 fn compiler_timing_survives_a_changed_action_key() {
     let invocation = CacheDigest::blake3(b"invocation");
     let timing = RustcInputPrediction {
-        version: 3,
+        version: 6,
         inputs: Vec::new(),
         environment: Vec::new(),
         compiler_duration_ns: 42,
+        compiler_cpu_ns: 99,
         crate_name: "demo".into(),
+        prefetch_group: "1111111111111111".into(),
     };
     let prediction = ActionPrediction {
         invocation: invocation.clone(),
@@ -527,8 +642,72 @@ fn compiler_timing_survives_a_changed_action_key() {
     };
 
     let decoded = decode_prediction_timing(&prediction, &invocation).unwrap();
+    assert_eq!(decoded.cpu_ns, 99);
     assert_eq!(decoded.crate_name, "demo");
     assert_eq!(decoded.duration_ns, 42);
+}
+
+#[test]
+fn a_restored_older_prediction_is_re_recorded_with_its_prefetch_group() {
+    let invocation = RustcInvocation::parse(&[
+        "--crate-name".into(),
+        "demo".into(),
+        "src/lib.rs".into(),
+        "--crate-type".into(),
+        "lib".into(),
+        "--emit=dep-info,metadata,link".into(),
+        "-C".into(),
+        "opt-level=3".into(),
+        "--out-dir".into(),
+        "/work/target/release/deps".into(),
+    ])
+    .unwrap();
+    let restored = RustcInputPrediction {
+        version: 4,
+        inputs: vec!["${workspace}/src/lib.rs".into()],
+        environment: vec!["OUT_DIR".into()],
+        compiler_duration_ns: 42,
+        compiler_cpu_ns: 0,
+        crate_name: "demo".into(),
+        prefetch_group: String::new(),
+    };
+
+    let payload = grouped_prediction_payload(&restored, &invocation).unwrap();
+    let grouped: RustcInputPrediction = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        grouped,
+        RustcInputPrediction {
+            version: mbx_cache_rustc::PREDICTION_VERSION,
+            prefetch_group: invocation.prefetch_group(),
+            ..restored.clone()
+        }
+    );
+
+    // A prediction that already names its group is re-recorded exactly as it
+    // was restored.
+    assert_eq!(grouped_prediction_payload(&grouped, &invocation), None);
+
+    // Versions 2 and 3, which encode inputs uncompacted, convert as well.
+    for version in [2, 3] {
+        let older = RustcInputPrediction {
+            version,
+            ..restored.clone()
+        };
+        let payload = grouped_prediction_payload(&older, &invocation).unwrap();
+        let grouped: RustcInputPrediction = serde_json::from_str(&payload).unwrap();
+        assert_eq!(grouped.version, mbx_cache_rustc::PREDICTION_VERSION);
+        assert_eq!(grouped.prefetch_group, invocation.prefetch_group());
+        assert_eq!(grouped.inputs, restored.inputs);
+    }
+
+    // Version 2 read a native-directory entry as a plain path; version 3 gave
+    // that prefix a meaning, so such a prediction stays as it was.
+    let ambiguous = RustcInputPrediction {
+        version: 2,
+        inputs: vec!["@native-directory:${workspace}/native".into()],
+        ..restored
+    };
+    assert_eq!(grouped_prediction_payload(&ambiguous, &invocation), None);
 }
 
 #[test]
@@ -539,7 +718,9 @@ fn prediction_v1_does_not_supply_timing() {
         inputs: Vec::new(),
         environment: Vec::new(),
         compiler_duration_ns: 42,
+        compiler_cpu_ns: 0,
         crate_name: "demo".into(),
+        prefetch_group: String::new(),
     };
     let prediction = ActionPrediction {
         invocation: invocation.clone(),
@@ -694,6 +875,30 @@ fn standalone_registry_mapping_uses_the_default_cargo_home() {
             .iter()
             .any(|mapping| mapping.placeholder == "workspace")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn target_mapping_matches_the_spelling_of_the_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let physical = dir.path().canonicalize().unwrap().join("managed");
+    std::fs::create_dir(&physical).unwrap();
+    let logical = dir.path().join("target");
+    std::os::unix::fs::symlink(&physical, &logical).unwrap();
+    for (output, expected) in [
+        (None, &logical),
+        (Some(logical.join("debug/deps")), &logical),
+        (Some(physical.join("debug/deps")), &physical),
+    ] {
+        let mappings = path_mappings_with_env(dir.path(), output.as_deref(), None, |name| {
+            (name == session::TARGET_DIR_ENV).then(|| logical.clone().into_os_string())
+        });
+        assert!(
+            mappings
+                .iter()
+                .any(|m| m.placeholder == "target" && m.root == *expected)
+        );
+    }
 }
 
 /// Session mappings for a compilation of `manifest_dir`, with `home` as home.
@@ -920,6 +1125,34 @@ fn validates_exact_rustc_output_set() {
     assert_eq!(files.len(), 2);
     assert!(files.iter().any(|(_, path)| path == &outputs.files[0]));
     assert!(files.iter().any(|(_, path)| path == &outputs.dep_info));
+}
+
+#[test]
+fn split_dwarf_only_accepts_unique_sidecars_for_the_linked_unit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut outputs = test_outputs(root.path());
+    outputs.files = vec![outputs.directory.join("demo-abc123")];
+    let mut file = test_file("demo-abc123");
+    file.executable = true;
+    let mut directory = test_output_directory(file);
+    assert!(validated_outputs_with_dwarf(directory.clone(), &outputs, true).is_err());
+    let valid = "demo-abc123.demo.0123456789abcdef-cgu.0.rcgu.dwo";
+    for other in [
+        "../demo-abc123.demo.rcgu.dwo",
+        "demo-abc123../outside.rcgu.dwo",
+        "other-abc123.demo.rcgu.dwo",
+        "demo-abc123..rcgu.dwo",
+    ] {
+        let mut invalid = directory.clone();
+        invalid.files.push(test_file(other));
+        invalid.files.push(test_file(valid));
+        assert!(validated_outputs_with_dwarf(invalid, &outputs, true).is_err());
+    }
+    directory.files.push(test_file(valid));
+    assert!(validated_outputs(directory.clone(), &outputs).is_err());
+    assert!(validated_outputs_with_dwarf(directory.clone(), &outputs, true).is_ok());
+    directory.files.push(test_file(valid));
+    assert!(validated_outputs_with_dwarf(directory, &outputs, true).is_err());
 }
 
 #[test]
@@ -1205,7 +1438,7 @@ fn rejects_cached_outputs_with_the_wrong_size() {
     let staging = tempfile::tempdir_in(root.path()).unwrap();
     let node = test_file("artifact.rlib");
 
-    assert!(stage_verified_cached_output(staging.path(), 0, &source, &node).is_err());
+    assert!(stage_verified_cached_output(staging.path(), 0, &source, &node, true).is_err());
 }
 
 #[test]
@@ -1219,7 +1452,8 @@ fn materializes_read_only_cached_outputs() {
     let staging = tempfile::tempdir_in(root.path()).unwrap();
     let node = test_file("artifact.rlib");
 
-    let (output, _) = stage_verified_cached_output(staging.path(), 0, &source, &node).unwrap();
+    let (output, _) =
+        stage_verified_cached_output(staging.path(), 0, &source, &node, true).unwrap();
 
     assert_eq!(std::fs::read(output).unwrap(), b"artifact");
     assert!(std::fs::metadata(&source).unwrap().permissions().readonly());
@@ -1281,7 +1515,7 @@ fn benchmark_cached_output_materialization() {
     let mut method = None;
     for _ in 0..iterations {
         let (_, observed) =
-            stage_verified_cached_output(staging.path(), 0, &source, &node).unwrap();
+            stage_verified_cached_output(staging.path(), 0, &source, &node, true).unwrap();
         method = Some(observed);
     }
     let materialized = started.elapsed();
@@ -1636,6 +1870,22 @@ fn a_ledger_answer_decides_in_place_without_reading() {
         &destination,
         &FixedLedger(other),
     ));
+
+    // When hashing is disabled (for fast hardlink replacement), a ledger hit
+    // still reuses the output in place while a ledger miss returns false
+    // without reading the file from disk.
+    assert!(output_already_in_place_checked(
+        &node,
+        &destination,
+        &FixedLedger(node.digest.clone()),
+        false,
+    ));
+    assert!(!output_already_in_place_checked(
+        &node,
+        &destination,
+        &mbx_cache_core::NoFileDigestCache,
+        false,
+    ));
 }
 
 /// The aggregate backstop changes compilation policy without deleting state.
@@ -1790,7 +2040,7 @@ fn external_native_mappings_preserve_installation_identity() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     portable.map_external_native_paths(&invocation, &workspace);
@@ -1800,7 +2050,7 @@ fn external_native_mappings_preserve_installation_identity() {
     assert!(mapped.starts_with("${native_"));
     assert!(mapped.ends_with("/libssl.a"));
     assert!(
-        portable.arguments.is_empty(),
+        portable.remaps.is_empty(),
         "external paths are not remapped in compiler output"
     );
     let other = directory.path().join("other/lib");
@@ -1834,7 +2084,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     portable.map_external_native_paths(&invocation, &workspace);
@@ -1852,7 +2102,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
         )
         .unwrap()
     );
-    assert!(portable.arguments.is_empty());
+    assert!(portable.remaps.is_empty());
     let absolute_invocation = RustcInvocation::parse(&[
         "--crate-type=lib".into(),
         "--emit=metadata,link".into(),
@@ -1862,7 +2112,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut absolute_portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     absolute_portable.map_external_native_paths(&absolute_invocation, &workspace);
@@ -1958,6 +2208,16 @@ fn object_cleanup_reads_the_unit_from_a_response_file() {
 }
 
 #[test]
+fn a_proc_macro_is_recognized_through_a_response_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc.args");
+    std::fs::write(&argfile, "--crate-type\nproc-macro\n").unwrap();
+    let arguments: Vec<OsString> = vec![format!("@{}", argfile.display()).into()];
+
+    assert!(compiles_a_proc_macro(&arguments, "macros"));
+}
+
+#[test]
 fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
     let directory = tempfile::tempdir().unwrap();
     let present = directory.path().join("present.rs");
@@ -1981,7 +2241,10 @@ fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
 #[test]
 fn mbx_incremental_safety_tracks_optimization_lto_and_codegen_units() {
     let safe = |arguments: &[&str]| {
-        mbx_incremental_is_safe(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+        mbx_incremental_is_safe(
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            false,
+        )
     };
     assert!(safe(&["-C", "opt-level=0"]));
     for level in ["1", "2", "3", "s", "z"] {
@@ -2056,14 +2319,86 @@ fn mbx_incremental_safety_tracks_optimization_lto_and_codegen_units() {
     assert!(!safe(&["-Copt-level=1", "-O"]));
 }
 
+#[test]
+fn mbx_incremental_safety_reads_underscored_option_names() {
+    // rustc accepts `_` for `-` in a codegen option's name.
+    let reason = |arguments: &[&str]| {
+        mbx_incremental_unsafe_reason(
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            false,
+        )
+    };
+    let pairs = [
+        (vec!["-Copt-level=2"], vec!["-Copt_level=2"]),
+        (vec!["-C", "opt-level=0"], vec!["-C", "opt_level=0"]),
+        (
+            vec!["-Copt-level=2", "-Ccodegen-units=1"],
+            vec!["-Copt_level=2", "-Ccodegen_units=1"],
+        ),
+        (
+            vec!["-Copt-level=2", "-Ccodegen-units=1", "-Ccodegen-units=4"],
+            vec![
+                "-Copt-level=2",
+                "-Ccodegen_units=1",
+                "--codegen=codegen_units=4",
+            ],
+        ),
+        (vec!["-Clto=thin"], vec!["-Clto=thin"]),
+        (
+            vec!["-Copt-level=3", "-Clto=off"],
+            vec!["--codegen", "opt_level=3", "-Clto=off"],
+        ),
+    ];
+    for (hyphens, underscores) in pairs {
+        assert_eq!(reason(&hyphens), reason(&underscores), "{underscores:?}");
+    }
+    assert_eq!(
+        reason(&["-Copt_level=2"]),
+        Some("optimized compile with local ThinLTO")
+    );
+    assert_eq!(reason(&["-Copt_level=2", "-Ccodegen_units=1"]), None);
+}
+
+#[test]
+fn mbx_incremental_safety_refuses_linker_plugin_lto() {
+    let reason = |arguments: &[&str]| {
+        mbx_incremental_unsafe_reason(
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            false,
+        )
+    };
+    for arguments in [
+        vec!["-Clinker-plugin-lto"],
+        vec!["-C", "linker-plugin-lto"],
+        vec!["-Clinker-plugin-lto=yes"],
+        vec!["--codegen=linker_plugin_lto=on"],
+        vec!["-Clinker-plugin-lto=/usr/lib/LLVMgold.so"],
+        vec!["-Clinker-plugin-lto=off", "-Clinker-plugin-lto"],
+    ] {
+        assert_eq!(
+            reason(&arguments),
+            Some("linker-plugin LTO"),
+            "{arguments:?}"
+        );
+    }
+    for off in ["n", "no", "off", "false"] {
+        let arguments = [
+            "-Clinker-plugin-lto".to_string(),
+            format!("-Clinker-plugin-lto={off}"),
+        ];
+        let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(reason(&arguments), None, "{off}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn mbx_incremental_safety_ignores_non_utf8_arguments() {
     use std::os::unix::ffi::OsStringExt as _;
     let arguments = vec![OsString::from_vec(vec![0xff]), "-Copt-level=0".into()];
-    assert!(mbx_incremental_is_safe(&arguments));
+    assert!(mbx_incremental_is_safe(&arguments, false));
     let arguments = vec![OsString::from_vec(vec![0xff]), "-Clto=thin".into()];
-    assert!(!mbx_incremental_is_safe(&arguments));
+    assert!(!mbx_incremental_is_safe(&arguments, false));
 }
 
 #[test]
@@ -2076,7 +2411,7 @@ fn mbx_incremental_safety_expands_response_files() {
         std::fs::write(&response, contents).unwrap();
         let mut arguments = vec![argument.clone()];
         arguments.extend(overrides.iter().map(OsString::from));
-        mbx_incremental_is_safe(&arguments)
+        mbx_incremental_is_safe(&arguments, false)
     };
 
     assert!(!safe("-C\nopt-level=3\n", &[]));
@@ -2101,9 +2436,30 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    assert!(bypassed_library_incremental_flag(&arguments).is_none());
+    assert!(
+        bypassed_library_incremental_flag(OsStr::new("rustc"), &arguments, Bypass::Other).is_none()
+    );
     assert!(!bypassed_library_incremental_is_enabled(
-        &arguments, true, false
+        false, &arguments, true, false
+    ));
+    // `-Copt-level=3` keeps the refusal even on a compiler that builds each
+    // session from scratch; opt-level 1 does not.
+    assert!(!bypassed_library_incremental_is_enabled(
+        true, &arguments, true, false
+    ));
+    let development = [
+        "--crate-type=staticlib",
+        "--crate-name=library",
+        "-Copt-level=1",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect::<Vec<_>>();
+    assert!(bypassed_library_incremental_is_enabled(
+        true,
+        &development,
+        true,
+        false
     ));
 
     let safe = [
@@ -2114,11 +2470,81 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    assert!(bypassed_library_incremental_is_enabled(&safe, true, false));
-    assert!(!bypassed_library_incremental_is_enabled(
-        &safe, false, false
+    assert!(bypassed_library_incremental_is_enabled(
+        false, &safe, true, false
     ));
-    assert!(!bypassed_library_incremental_is_enabled(&safe, true, true));
+    assert!(!bypassed_library_incremental_is_enabled(
+        false, &safe, false, false
+    ));
+    assert!(!bypassed_library_incremental_is_enabled(
+        false, &safe, true, true
+    ));
+}
+
+#[test]
+fn eager_reuse_keeps_bypassed_state_unless_ci_is_sharing_it() {
+    // Learned reuse alone, as a local build has by default.
+    assert!(bypassed_library_reuse_requested(true, false, false, false));
+    // `eager_incremental` and `shared_incremental` turn learned reuse off.
+    assert!(bypassed_library_reuse_requested(false, true, false, false));
+    assert!(bypassed_library_reuse_requested(false, true, true, false));
+    assert!(bypassed_library_reuse_requested(false, true, false, true));
+    // A CI runner starts without the state, and nothing carries it there.
+    assert!(!bypassed_library_reuse_requested(false, true, true, true));
+    assert!(!bypassed_library_reuse_requested(
+        false, false, false, false
+    ));
+}
+
+#[test]
+fn a_link_bypass_keeps_state_for_any_unit_but_a_build_script() {
+    let arguments = |crate_type: &str, name: &str| {
+        [
+            format!("--crate-type={crate_type}"),
+            format!("--crate-name={name}"),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>()
+    };
+    // A test binary is not an uncacheable library, so only a bypass caused by
+    // its link gives it state.
+    let test = ["--test", "--crate-name=rind"]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    assert!(bypassed_unit_keeps_incremental_state(
+        &test,
+        Bypass::LinkOnly
+    ));
+    assert!(!bypassed_unit_keeps_incremental_state(&test, Bypass::Other));
+    assert!(bypassed_unit_keeps_incremental_state(
+        &arguments("bin", "tool"),
+        Bypass::LinkOnly
+    ));
+    assert!(!bypassed_unit_keeps_incremental_state(
+        &arguments("bin", "build_script_build"),
+        Bypass::LinkOnly
+    ));
+    // Only a `bin` is a build script; another unit that shares the name is
+    // not.
+    assert!(bypassed_unit_keeps_incremental_state(
+        &arguments("proc-macro", "build_script_helper"),
+        Bypass::LinkOnly
+    ));
+    let named_test = ["--test", "--crate-name=build_script_helper"]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    assert!(bypassed_unit_keeps_incremental_state(
+        &named_test,
+        Bypass::LinkOnly
+    ));
+    // An uncacheable library keeps state whatever bypassed it.
+    assert!(bypassed_unit_keeps_incremental_state(
+        &arguments("staticlib", "library"),
+        Bypass::Other
+    ));
 }
 
 /// A quote in a root is escaped in JSON diagnostics; it must still normalize to
@@ -2292,6 +2718,47 @@ fn compiler_kind_comes_from_rustc_flags() {
 }
 
 #[test]
+fn only_outputs_nobody_addresses_may_be_restored_by_link() {
+    let outputs = RustcOutputs {
+        directory: PathBuf::from("/target/debug/deps"),
+        files: vec![
+            PathBuf::from("/target/debug/deps/libapp-0123.rlib"),
+            PathBuf::from("/target/debug/deps/libapp-0123.rmeta"),
+            PathBuf::from("/target/debug/deps/app-0123"),
+        ],
+        dep_info: PathBuf::from("/target/debug/deps/app-0123.d"),
+    };
+    let rlib = Path::new("/target/debug/deps/libapp-0123.rlib");
+    let rmeta = Path::new("/target/debug/deps/libapp-0123.rmeta");
+    let program = Path::new("/target/debug/deps/app-0123");
+    for kind in [None, Some("bin"), Some("lib"), Some("test")] {
+        assert!(output_may_be_linked(kind, &outputs, rlib), "{kind:?}");
+        assert!(output_may_be_linked(kind, &outputs, rmeta), "{kind:?}");
+    }
+    for kind in ["build-script", "test", "proc-macro"] {
+        assert!(
+            output_may_be_linked(Some(kind), &outputs, program),
+            "{kind}"
+        );
+    }
+    // Binaries, examples, harness = false targets, cdylibs, and anything whose
+    // kind the arguments do not say get a writable file of their own.
+    for kind in [None, Some("bin"), Some("lib")] {
+        assert!(!output_may_be_linked(kind, &outputs, program), "{kind:?}");
+    }
+    // An object is read by path, and rustc may write one of its name again.
+    for object in ["demo.1.rcgu.o", "demo.1.rcgu.dwo"] {
+        let path = outputs.directory.join(object);
+        for kind in [Some("test"), Some("build-script"), Some("lib"), None] {
+            assert!(
+                !output_may_be_linked(kind, &outputs, &path),
+                "{kind:?} {object}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unconsulted_reasons_follow_wrapper_precedence() {
     assert_eq!(
         classify_skip_reason(false, true, true, true, true, true, false),
@@ -2334,6 +2801,94 @@ fn unconsulted_reasons_follow_wrapper_precedence() {
 }
 
 #[test]
+fn eager_units_look_up_first_only_when_sharing_state() {
+    // verify, private inputs, eager, shared state, baseline, engaged, learned
+    // record, dep-info
+    let decide = lookup_before_private_state;
+    // Eager mode as released: never looked up, whatever else holds.
+    assert_eq!(
+        decide(false, false, true, false, false, true, false, false),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, true, false, false, true, true, true),
+        LookupFirst::No
+    );
+    // Shared state looks an eager unit up even with no dep-info, as on a
+    // fresh runner whose target directory is empty.
+    assert_eq!(
+        decide(false, false, true, true, false, true, false, false),
+        LookupFirst::EagerPublish
+    );
+    // A unit that consumes a private artifact stays private, and verification
+    // and units without state are never set aside.
+    assert_eq!(
+        decide(false, true, true, true, false, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(true, false, true, true, false, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, true, true, false, false, false, true),
+        LookupFirst::No
+    );
+    // Learned mode is unchanged by shared state.
+    for shared in [false, true] {
+        assert_eq!(
+            decide(false, false, false, shared, false, true, true, true),
+            LookupFirst::Learned
+        );
+        assert_eq!(
+            decide(false, false, false, shared, false, true, true, false),
+            LookupFirst::No
+        );
+        assert_eq!(
+            decide(false, false, false, shared, false, true, false, true),
+            LookupFirst::No
+        );
+    }
+}
+
+#[test]
+fn a_baseline_is_looked_up_first_and_never_displaces_eager_or_private_units() {
+    // verify, private inputs, eager, shared state, baseline, engaged, learned
+    // record, dep-info
+    let decide = lookup_before_private_state;
+    // With or without a record or dep-info: a first build has neither.
+    for (record, dep_info) in [(false, false), (true, true), (true, false)] {
+        assert_eq!(
+            decide(false, false, false, false, true, true, record, dep_info),
+            LookupFirst::Baseline
+        );
+    }
+    // Eager and shared builds keep their own decision.
+    assert_eq!(
+        decide(false, false, true, false, true, true, false, false),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, true, true, true, true, false, false),
+        LookupFirst::EagerPublish
+    );
+    // A consumer of a private artifact, a verifying build and a unit with
+    // nowhere to keep state are never stored as a baseline.
+    assert_eq!(
+        decide(false, true, false, false, true, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(true, false, false, false, true, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, false, false, true, false, false, true),
+        LookupFirst::No
+    );
+}
+
+#[test]
 fn private_incremental_state_is_named_under_a_new_generation() {
     // State from versions that seeded between checkouts is never reused,
     // even for an invocation whose digest did not change.
@@ -2355,6 +2910,13 @@ fn coverage_instrumentation_follows_the_last_codegen_option() {
     };
     assert!(coverage(&["-Cinstrument-coverage"]));
     assert!(coverage(&["-C", "instrument-coverage=all"]));
+    assert!(coverage(&["-Cinstrument_coverage"]));
+    assert!(coverage(&["--codegen=instrument_coverage=all"]));
+    assert!(!coverage(&[
+        "-Cinstrument-coverage",
+        "-Cinstrument_coverage=off"
+    ]));
+    assert!(!coverage(&["-Cinstrument-coveragex"]));
     assert!(!coverage(&["--crate-name", "demo"]));
     for off in ["off", "no", "n", "false", "0"] {
         let disabled = format!("-Cinstrument-coverage={off}");
@@ -2375,7 +2937,7 @@ fn a_non_utf8_workspace_root_is_keyed_to_its_checkout() {
                 PathBuf::from(OsStr::from_bytes(name)),
                 "workspace",
             )],
-            arguments: Vec::new(),
+            remaps: Vec::new(),
             build_script_inputs: None,
         };
         portable.key_workspace_to_checkout(false);
@@ -2460,4 +3022,714 @@ fn miri_target_builds_key_only_the_crate_types_the_driver_writes() {
             "{compiler} {mode:?} {arguments:?}"
         );
     }
+}
+
+fn convergence_file(name: &str, bytes: &[u8]) -> CacheFileNode {
+    CacheFileNode {
+        digest: CacheDigest::blake3(bytes),
+        ..test_file(name)
+    }
+}
+
+#[test]
+fn convergence_replaces_only_differing_outputs() {
+    let fresh = [
+        convergence_file("demo.d", b"fresh rules"),
+        convergence_file("libdemo.rlib", b"fresh archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"fresh rules"),
+        convergence_file("libdemo.rlib", b"stored archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Replace(vec!["libdemo.rlib".into()])
+    );
+}
+
+#[test]
+fn convergence_keeps_outputs_when_metadata_differs() {
+    let fresh = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"fresh archive"),
+        convergence_file("libdemo.rmeta", b"fresh metadata"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"stored archive"),
+        convergence_file("libdemo.rmeta", b"stored metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Keep("the metadata differs")
+    );
+}
+
+#[test]
+fn convergence_keeps_outputs_when_names_differ() {
+    let fresh = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"fresh archive"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo-other.rlib", b"stored archive"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Keep("the output names differ")
+    );
+    // A missing output is a different set as well.
+    assert_eq!(
+        convergence_plan(&fresh, &stored[..1], "demo.d"),
+        ConvergencePlan::Keep("the output names differ")
+    );
+}
+
+#[test]
+fn convergence_keeps_identical_outputs() {
+    let files = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&files, &files, "demo.d"),
+        ConvergencePlan::Keep("no output differs")
+    );
+}
+
+#[test]
+fn convergence_never_replaces_the_dep_info() {
+    let fresh = [
+        convergence_file("demo.d", b"this checkout's rules"),
+        convergence_file("libdemo.rlib", b"archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"another checkout's rules"),
+        convergence_file("libdemo.rlib", b"archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Keep("no output differs")
+    );
+    let stored = [
+        convergence_file("demo.d", b"another checkout's rules"),
+        convergence_file("libdemo.rlib", b"stored archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Replace(vec!["libdemo.rlib".into()])
+    );
+}
+
+#[test]
+fn a_compilation_kind_names_what_a_compiler_change_does_not_alter() {
+    let kind = |driver: Option<&str>, extra: &[&str]| {
+        let arguments: Vec<OsString> = [
+            "--crate-name",
+            "serde",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/work/target/debug/deps",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(OsString::from)
+        .collect();
+        let invocation = RustcInvocation::parse(&arguments).unwrap();
+        compilation_kind(&arguments, &invocation, driver)
+    };
+    let test = kind(None, &["--emit=dep-info,link"]);
+    let check = kind(None, &["--emit=dep-info,metadata"]);
+    let clippy = kind(
+        Some("clippy 0.1.101 (0b4f4a3e1 2026-11-30)"),
+        &["--emit=dep-info,metadata"],
+    );
+    let release = kind(None, &["--emit=dep-info,link", "-C", "opt-level=3"]);
+    let other_crate = {
+        let arguments: Vec<OsString> = [
+            "--crate-name",
+            "tokio",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "dep-info,link",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "metadata=fedcba9876543210",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let invocation = RustcInvocation::parse(&arguments).unwrap();
+        compilation_kind(&arguments, &invocation, None)
+    };
+
+    assert!(test.starts_with("rustc;lib;dep-info,link;"), "{test}");
+    assert!(
+        clippy.starts_with("clippy;lib;dep-info,metadata;"),
+        "{clippy}"
+    );
+    // `cargo test` and Clippy compile different kinds, and so do profiles.
+    let kinds = BTreeSet::from([&test, &check, &clippy, &release]);
+    assert_eq!(kinds.len(), 4, "{kinds:?}");
+    // Crates of one kind share it, whatever Cargo's per-compiler metadata hash.
+    assert_eq!(test, other_crate);
+    // Cargo moves a long command line into a response file.
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc-args");
+    std::fs::write(
+        &argfile,
+        "--crate-name\nserde\nsrc/lib.rs\n--crate-type\nlib\n--emit=dep-info,link\n-C\ndebuginfo=2\n-C\nmetadata=0123456789abcdef\n",
+    )
+    .unwrap();
+    let response = vec![OsString::from(format!("@{}", argfile.display()))];
+    let invocation = RustcInvocation::parse(&response).unwrap();
+    assert_eq!(compilation_kind(&response, &invocation, None), test);
+    // An output's path is not part of what it is.
+    assert_eq!(
+        test,
+        kind(
+            None,
+            &["--emit=dep-info,link=/work/target/debug/deps/libserde.rlib"]
+        )
+    );
+}
+
+#[test]
+fn a_compiler_label_is_the_first_line_of_its_version() {
+    assert_eq!(
+        compiler_label(
+            "rustc 1.100.1 (5a2b1c9d0 2026-11-20); commit-hash: 5a2b1c9d0; commit-date: 2026-11-20; LLVM version: 21.1.0"
+        ),
+        "rustc 1.100.1 (5a2b1c9d0 2026-11-20)"
+    );
+}
+
+#[test]
+fn fresh_incremental_sessions_lift_the_local_thinlto_guard() {
+    let optimized: Vec<OsString> = ["-Copt-level=1", "-Ccodegen-units=8"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    assert!(!mbx_incremental_is_safe(&optimized, false));
+    assert!(mbx_incremental_is_safe(&optimized, true));
+    // Higher levels are release-like and keep the refusal on every compiler.
+    for level in ["2", "3", "s", "z"] {
+        let arguments = vec![OsString::from(format!("-Copt-level={level}"))];
+        assert!(!mbx_incremental_is_safe(&arguments, true), "{level}");
+    }
+    assert!(!mbx_incremental_is_safe(&[OsString::from("-O")], true));
+    // Explicit and linker-plugin LTO stay refused whatever the compiler.
+    for flag in ["-Clto=thin", "-Clto", "-Clinker-plugin-lto"] {
+        let arguments = vec![OsString::from("-Copt-level=1"), OsString::from(flag)];
+        assert!(!mbx_incremental_is_safe(&arguments, true), "{flag}");
+    }
+}
+
+#[test]
+fn only_compilers_with_fresh_sessions_are_recognized() {
+    for version in [
+        "rustc 1.100.0 (abc 2026-12-01)",
+        "rustc 1.100.1 (abc 2026-12-10)",
+        "rustc 1.100.0-beta.2 (abc 2026-11-20)",
+        "rustc 1.101.0-nightly (abc 2026-12-15)",
+        "rustc 1.101.0-beta.1 (abc 2026-12-15)",
+        "rustc 2.0.0 (abc 2030-01-01)",
+    ] {
+        assert!(release_builds_sessions_from_scratch(version), "{version}");
+    }
+    for version in [
+        "rustc 1.99.1 (abc 2026-11-01)",
+        "rustc 1.100.0-nightly (abc 2026-10-01)",
+        "rustc 1.100.0-dev",
+        "rustc 1.9.0 (abc 2020-01-01)",
+        "rustc nonsense",
+        "rustc 1.100 (abc 2026-12-01)",
+        "rustc 1.100.invalid (abc 2026-12-01)",
+        "rustc 1.100.0foo (abc 2026-12-01)",
+        "",
+    ] {
+        assert!(!release_builds_sessions_from_scratch(version), "{version}");
+    }
+}
+
+#[test]
+fn a_cwd_remapped_compile_is_given_no_argument_naming_its_checkout() {
+    let compile = |root: &str, shared: bool| {
+        let root = Path::new(root);
+        let mut remaps = vec![(
+            root.join("target/debug/build/fixture-1/out"),
+            "${target}/debug/build/fixture-1/out".to_string(),
+        )];
+        if shared {
+            remaps.insert(0, (root.to_path_buf(), "${workspace}".to_string()));
+        }
+        let portable = Portable {
+            mappings: vec![PathMapping::new(root, "workspace")],
+            remaps,
+            build_script_inputs: None,
+        };
+        let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+        portable.for_cwd_remap(&applied, root)
+    };
+    for (shared, expected) in [(true, "${workspace}"), (false, ".")] {
+        let (first, prefix) = compile("/first", shared);
+        assert_eq!(prefix, expected);
+        assert_eq!(first, [OsString::from("src/lib.rs")]);
+        assert_eq!(compile("/second", shared), (first, prefix));
+    }
+}
+
+#[test]
+fn a_program_is_told_from_a_library() {
+    let program = |values: &[&str]| {
+        compiles_a_program(&values.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert!(program(&["--crate-type", "bin"]));
+    assert!(program(&["--test", "src/lib.rs"]));
+    assert!(program(&["--cfg", "test", "tests/plain.rs"]));
+    assert!(!program(&["--crate-type", "lib"]));
+    assert!(!program(&["--crate-type=lib", "--cfg", "test"]));
+    assert!(!program(&["src/lib.rs"]));
+}
+
+/// The flag is the same for every generated tree, and what rustc records
+/// under it translates back to the tree.
+#[test]
+fn remapping_every_out_dir_does_not_name_the_tree() {
+    let root = Path::new("/cache/out-dirs/v1");
+    let compile = |digest: &str| {
+        let out_dir = root.join(digest);
+        let mut portable = Portable {
+            mappings: vec![PathMapping::new(&out_dir, "out_dir")],
+            remaps: vec![(out_dir, "${out_dir}".to_string())],
+            build_script_inputs: None,
+        };
+        portable.remap_every_out_dir();
+        portable
+    };
+    let (first, second) = (compile("aaaa"), compile("bbbb"));
+    assert_eq!(first.remaps, second.remaps);
+    assert_eq!(
+        first.applied_to(&[]),
+        ["--remap-path-prefix=/cache/out-dirs/v1=${out_dirs}"]
+    );
+    let restored =
+        OutputPaths::new(&first.mappings).denormalize(b" --> ${out_dirs}/aaaa/gen.rs:1:1\n");
+    assert_eq!(
+        String::from_utf8(restored).unwrap(),
+        format!(" --> {}/aaaa/gen.rs:1:1\n", root.display())
+    );
+    // The key still names the tree for the variable.
+    assert_eq!(
+        normalize_mapped_path(&root.join("aaaa/gen.rs"), root, &first.mappings).unwrap(),
+        "${out_dir}/gen.rs"
+    );
+}
+
+/// A shared root above the working directory is not what the working
+/// directory's remap stands for, so its flag stays.
+#[test]
+fn a_cwd_remap_below_the_workspace_root_keeps_the_root_flag() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(root.to_path_buf(), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, &root.join("member")),
+        (applied.clone(), ".")
+    );
+}
+
+/// The working directory's remap only covers its own spelling, so a root flag
+/// written another way stays.
+#[test]
+fn a_cwd_remap_keeps_a_root_flag_spelled_another_way() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(PathBuf::from("/alias"), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, root),
+        (applied.clone(), "${workspace}")
+    );
+}
+
+#[test]
+fn a_cwd_remapped_compile_names_its_output_directory_relative_to_the_checkout() {
+    let compile = |root: &str| {
+        let root = std::env::temp_dir().join(root);
+        let deps = root.join("target").join("deps");
+        let joined = format!("--out-dir={}", deps.display());
+        let split = [OsString::from("--out-dir"), deps.into_os_string()];
+        let mut arguments = vec![OsString::from(joined)];
+        arguments.extend(split);
+        RelativeOutDir::new(arguments, &root, None)
+            .arguments
+            .clone()
+    };
+    let relative = Path::new("target").join("deps");
+    assert_eq!(
+        compile("first"),
+        [
+            OsString::from(format!("--out-dir={}", relative.display())),
+            OsString::from("--out-dir"),
+            relative.into_os_string(),
+        ]
+    );
+    assert_eq!(compile("first"), compile("second"));
+}
+
+#[test]
+fn an_output_directory_outside_the_working_directory_stays_absolute() {
+    let root = std::env::temp_dir().join("checkout");
+    let outside = std::env::temp_dir().join("shared-target");
+    let arguments = vec![OsString::from("--out-dir"), outside.into_os_string()];
+    let given = RelativeOutDir::new(arguments.clone(), &root, None);
+    assert_eq!(given.arguments, arguments);
+}
+
+/// Cargo moves a long command line into an `@argfile`.
+#[test]
+fn a_cwd_remapped_compile_rewrites_its_output_directory_in_a_response_file() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let deps = root.join("target").join("deps");
+    let original = root.join("arguments");
+    let contents = format!("--crate-name\nfixture\n--out-dir\n{}\n", deps.display());
+    std::fs::write(&original, &contents).unwrap();
+    let mut flag = OsString::from("@");
+    flag.push(&original);
+
+    let given = RelativeOutDir::new(vec![flag], root, None);
+    let rewritten = profile_arguments(&given.arguments);
+    assert_eq!(
+        rewritten,
+        [
+            OsString::from("--crate-name"),
+            OsString::from("fixture"),
+            OsString::from("--out-dir"),
+            Path::new("target").join("deps").into_os_string(),
+        ]
+    );
+    // Cargo's own file is left as it wrote it.
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), contents);
+}
+
+/// The dep-info is cached and restored into other target layouts, so it has to
+/// name its outputs by the path Cargo passed.
+#[test]
+fn a_cwd_remapped_compile_leaves_dep_info_naming_absolute_outputs() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let deps = root.join("my target").join("deps");
+    let arguments = vec![OsString::from("--out-dir"), deps.clone().into_os_string()];
+    let given = RelativeOutDir::new(arguments, root, None);
+    let relative = Path::new("my target").join("deps");
+    let dep_info = root.join("demo.d");
+    let written = |out_dir: &Path| {
+        format!(
+            "{}: src/lib.rs\n\n{}: src/lib.rs\n\nsrc/lib.rs:\n",
+            out_dir.join("demo.d").display(),
+            out_dir.join("libdemo.rlib").display(),
+        )
+    };
+    std::fs::write(&dep_info, written(&relative)).unwrap();
+
+    given.finish(&dep_info).unwrap();
+
+    assert_eq!(std::fs::read_to_string(&dep_info).unwrap(), written(&deps));
+}
+
+#[test]
+fn a_relative_output_directory_is_never_read_as_a_response_file() {
+    let root = std::env::temp_dir().join("checkout");
+    let deps = root.join("@target").join("deps");
+    let arguments = vec![OsString::from("--out-dir"), deps.into_os_string()];
+    let given = RelativeOutDir::new(arguments, &root, None);
+    assert_eq!(
+        given.arguments[1],
+        Path::new(".").join("@target").join("deps")
+    );
+}
+
+#[test]
+fn unpacked_debug_info_keeps_an_absolute_output_directory_outside_apple() {
+    let root = std::env::temp_dir().join("checkout");
+    let arguments = vec![
+        OsString::from("--out-dir"),
+        root.join("target").into_os_string(),
+        OsString::from("-C"),
+        OsString::from("split-debuginfo=unpacked"),
+    ];
+    let linux = RelativeOutDir::new(arguments.clone(), &root, Some("x86_64-unknown-linux-gnu"));
+    assert_eq!(linux.arguments, arguments);
+    let apple = RelativeOutDir::new(arguments, &root, Some("aarch64-apple-darwin"));
+    assert_eq!(apple.arguments[1], "target");
+}
+
+#[test]
+fn the_working_directory_is_remapped_only_where_state_survives_it() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let stable = "rustc 1.100.0 (abc 2026-11-12)";
+    let nightly = "rustc 1.101.0-nightly (abc 2026-10-01)";
+    let policy = |version, values: &[&str]| cwd_remap_policy(version, &arguments(values), false);
+    assert_eq!(policy(stable, &[]), Some(CwdRemap { bootstrap: true }));
+    assert_eq!(policy(nightly, &[]), Some(CwdRemap { bootstrap: false }));
+    assert_eq!(
+        policy(nightly, &["-Zthreads=8"]),
+        Some(CwdRemap { bootstrap: false })
+    );
+    assert_eq!(policy("rustc 1.99.0 (abc 2026-10-01)", &[]), None);
+    assert_eq!(policy(stable, &["-Zthreads=8"]), None);
+    assert_eq!(policy(stable, &["-Z", "threads=8"]), None);
+    assert_eq!(policy(nightly, &["-Zremap-cwd-prefix=/x"]), None);
+    assert_eq!(cwd_remap_policy(stable, &[], true), None);
+}
+
+#[test]
+fn a_dep_info_record_of_the_bootstrap_variable_is_noticed() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep_info = directory.path().join("demo.d");
+    for (text, read) in [
+        ("# env-dep:RUSTC_BOOTSTRAP\n", true),
+        ("# env-dep:RUSTC_BOOTSTRAP=1\n", true),
+        ("# env-dep:RUSTC_BOOTSTRAP_X=1\n", false),
+        ("demo.rlib: src/lib.rs\n", false),
+    ] {
+        std::fs::write(&dep_info, text).unwrap();
+        assert_eq!(reads_bootstrap(&dep_info), read, "{text}");
+    }
+}
+
+#[test]
+fn a_bypassed_compilation_unlinks_the_read_only_outputs_it_will_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let dylib = format!(
+        "{}demo-0a1b{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let mut names = vec![dylib, "demo-0a1b.d".into(), "libdemo-0a1b.rmeta".into()];
+    names.push("libother-0a1b.rlib".into());
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"object").unwrap();
+    let mut permissions = std::fs::metadata(&store).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&store, permissions).unwrap();
+    for name in &names {
+        std::fs::hard_link(&store, directory.path().join(name)).unwrap();
+    }
+
+    let mut arguments = [
+        "--crate-name",
+        "demo",
+        "--crate-type",
+        "proc-macro",
+        "--emit=dep-info,link",
+        "-C",
+        "extra-filename=-0a1b",
+        // Unknown to the parser, which is one way to bypass.
+        "-Zunmodelled",
+        "--out-dir",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    arguments.push(directory.path().into());
+    clear_linked_outputs_before_bypass(OsStr::new("rustc"), &arguments);
+
+    let left: Vec<bool> = names
+        .iter()
+        .map(|name| directory.path().join(name).exists())
+        .collect();
+    // Metadata was not asked for, and the last file is another unit's.
+    assert_eq!(left, [false, false, true, true]);
+    assert_eq!(std::fs::read(&store).unwrap(), b"object");
+}
+
+#[test]
+fn a_bypass_asks_rustc_what_only_the_source_declares() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("lib.rs");
+    std::fs::write(
+        &source,
+        "#![crate_name = \"real\"]\n#![crate_type = \"rlib\"]\n",
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let arguments = [source.into_os_string()];
+    assert_eq!(
+        declared_in_source(&rustc, &arguments),
+        ["--crate-name", "real", "--crate-type", "rlib"].map(OsString::from)
+    );
+}
+
+#[test]
+fn a_bypass_reads_output_paths_in_every_spelling() {
+    let paths = |arguments: &[&str]| {
+        bypassed_output_paths(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        paths(&[
+            "--crate-name=demo",
+            "--codegen=extra-filename=-1",
+            "--out-dir=out",
+            "--emit",
+            "metadata,dep-info=deps/demo.d",
+        ]),
+        [
+            PathBuf::from("out").join("libdemo-1.rmeta"),
+            PathBuf::from("deps/demo.d"),
+        ]
+    );
+    let linked =
+        |target: &str| paths(&["src/my-tool.rs", "--crate-type", "bin", "--target", target]);
+    assert_eq!(
+        linked("x86_64-unknown-linux-gnu"),
+        [PathBuf::from("my_tool")]
+    );
+    assert!(linked("my-board").contains(&PathBuf::from("my_tool.exe")));
+    assert_eq!(
+        linked("x86_64-pc-windows-msvc"),
+        ["my_tool.exe", "my_tool.lib", "my_tool.exp", "my_tool.pdb"].map(PathBuf::from)
+    );
+    assert_eq!(
+        paths(&["--crate-name", "demo", "-o", "bin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    assert_eq!(
+        paths(&["src/demo.rs", "-obin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    let remapped = paths(&[
+        "demo.rs",
+        "--remap-path-prefix",
+        "/a=b.rs",
+        "--emit=metadata",
+    ]);
+    assert_eq!(remapped, [PathBuf::from("libdemo.rmeta")]);
+    let rlib = paths(&["demo.rs", "--sysroot", "tools.rs", "--crate-type", "rlib"]);
+    assert_eq!(rlib, [PathBuf::from("libdemo.rlib")]);
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=out/a.rmeta", "-o", "unused"]),
+        [PathBuf::from("out/a.rmeta")]
+    );
+    assert!(paths(&["demo.rs", "-o", "-", "--emit=dep-info=-,link"]).is_empty());
+    assert_eq!(
+        paths(&["demo.rs", "--emit=dep-info,metadata", "-o", "out/name.bin"]),
+        [
+            PathBuf::from("out").join("name.d"),
+            PathBuf::from("out").join("libname.rmeta"),
+        ]
+    );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "-oout/name"
+        ]),
+        [
+            PathBuf::from("out").join("libname.rmeta"),
+            PathBuf::from("out").join("libdemo.rlib"),
+        ]
+    );
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=old", "--emit=metadata=new"]),
+        [PathBuf::from("new")]
+    );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--emit=metadata,dep-info",
+            "-oout/name",
+            "-Cextra-filename=-abc"
+        ]),
+        [
+            PathBuf::from("out").join("libname-abc.rmeta"),
+            PathBuf::from("out").join("name-abc.d"),
+        ]
+    );
+}
+
+#[test]
+fn a_source_list_that_cannot_be_read_is_not_taken_for_clean() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep_info = directory.path().join("widget.d");
+    let any = |succeeded, answer| {
+        compiled_from_any(&dep_info, directory.path(), succeeded, |files| {
+            assert_eq!(files, [directory.path().join("src/main.rs")]);
+            answer
+        })
+    };
+    // rustc failed before it could write any, or should have written one.
+    assert!(!any(false, true));
+    assert!(any(true, false));
+    // Not UTF-8, as a path in it need not be.
+    std::fs::write(&dep_info, b"widget: src/\xff.rs\n").unwrap();
+    assert!(any(false, false));
+    assert!(any(true, false));
+    std::fs::write(&dep_info, "widget: src/main.rs\n").unwrap();
+    for succeeded in [false, true] {
+        assert!(any(succeeded, true));
+        assert!(!any(succeeded, false));
+    }
+}
+
+/// A compile can wait long for its turn, and collection does not wait for it.
+#[test]
+fn state_is_read_again_as_the_compiler_starts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let unit = checkout.path().join("unit");
+    let session = unit.join("widget-0abc/s-1-a-finished");
+    std::fs::create_dir_all(&session).unwrap();
+    let state = |source: &str| {
+        Some(IncrementalState {
+            source: source.into(),
+            reason: None,
+        })
+    };
+    let launch = |planned| {
+        let state = state_at_launch(Some(&unit), planned).unwrap();
+        (state.source, state.reason)
+    };
+    assert_eq!(launch(state("existing")), ("existing".into(), None));
+    assert_eq!(launch(state("fetched")), ("fetched".into(), None));
+    // Another build filled it.
+    assert_eq!(
+        launch(Some(cold_state("no-earlier-state"))),
+        ("existing".into(), None)
+    );
+    // It was emptied meanwhile.
+    std::fs::remove_dir_all(unit.join("widget-0abc")).unwrap();
+    assert_eq!(
+        launch(state("existing")),
+        ("cold".into(), Some("no-earlier-state".into()))
+    );
+    assert_eq!(
+        launch(state("existing")),
+        ("cold".into(), Some("no-finished-session".into()))
+    );
+    assert_eq!(state_at_launch(None, None), None);
 }

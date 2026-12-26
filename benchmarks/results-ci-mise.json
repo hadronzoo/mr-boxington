@@ -1,0 +1,235 @@
+{
+  "schema": 2,
+  "subject": "mise",
+  "revision": "603ddb87b8d49e82e0284da29f2daadc251fd9dd",
+  "parent": "809489d68c0f7a0c2eca0dd55d3757f6072b072b",
+  "toolchain": "1.100.1",
+  "platform": "Linux x86_64",
+  "runner": "GitHub-hosted ubuntu-26.04 runners",
+  "workflow_run": "49327248717",
+  "commit": "1529217d1d9b23579cede65efe0901485d590639",
+  "versions": {
+    "mbx": "mbx 2.1.0",
+    "mr-boxington-action": "1.10.0",
+    "rust-cache": "2.9.3",
+    "kache": "kache 2.5.1",
+    "kache-action": "v1",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "runners": {
+    "sizes": [
+      {
+        "cpus": 4,
+        "memory_gb": 15,
+        "jobs": 5
+      },
+      {
+        "cpus": 4,
+        "memory_gb": 16,
+        "jobs": 35
+      }
+    ],
+    "root_devices": {
+      "/dev/mapper/cow-root": 5,
+      "/dev/nvme0n1": 19,
+      "/dev/sda": 16
+    },
+    "cpu_models": {
+      "AMD EPYC 7763 64-Core Processor": 8,
+      "AMD EPYC 9V45 96-Core Processor": 6,
+      "AMD EPYC 9V74 80-Core Processor": 14,
+      "INTEL(R) XEON(R) PLATINUM 8573C": 4,
+      "Intel(R) Xeon(R) 6975P-C": 5,
+      "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz": 3
+    },
+    "images": {
+      "ubuntu26/20261129.15.1": 43
+    }
+  },
+  "notes": [
+    "Of the 40 measured jobs, 5 ran with 4 CPUs and 15 GB, 35 ran with 4 CPUs and 16 GB; 5 had their root disk on /dev/mapper/cow-root, 19 had their root disk on /dev/nvme0n1, 16 had their root disk on /dev/sda. They ran on 6 CPU models."
+  ],
+  "passed": true,
+  "failures": [],
+  "scenarios": [
+    {
+      "scenario": "ci-no-change",
+      "description": "a fresh runner restores the parent commit's cache and builds the same commit",
+      "kind": "ci",
+      "baseline": "uncached baseline",
+      "results": [
+        {
+          "tool": "cargo",
+          "wall_duration_ns": 451954631605,
+          "trials": 5,
+          "wall_durations_ns": [
+            525336281948,
+            451954631605,
+            531537051349,
+            450817629454,
+            410382934916
+          ],
+          "restore_duration_ns": 17964229,
+          "build_duration_ns": 443555939316,
+          "fetch_duration_ns": 9235125179,
+          "compiled_units": 994,
+          "excluded_trials": 0
+        },
+        {
+          "tool": "rust-cache",
+          "wall_duration_ns": 241353968296,
+          "trials": 5,
+          "wall_durations_ns": [
+            241353968296,
+            272479359021,
+            208064892193,
+            211676528599,
+            246739948341
+          ],
+          "restore_duration_ns": 34026436979,
+          "build_duration_ns": 196502659067,
+          "fetch_duration_ns": 6518984728,
+          "compiled_units": 21,
+          "excluded_trials": 0,
+          "cache_bytes": 1267386315
+        },
+        {
+          "tool": "kache",
+          "wall_duration_ns": 287189796705,
+          "trials": 5,
+          "wall_durations_ns": [
+            314062128292,
+            240188176560,
+            275369941553,
+            287189796705,
+            308420390289
+          ],
+          "restore_duration_ns": 49565501422,
+          "build_duration_ns": 226921598244,
+          "fetch_duration_ns": 10369650544,
+          "compiled_units": 994,
+          "excluded_trials": 0,
+          "cache_bytes": 1620115404,
+          "stats": {
+            "hits": 1270,
+            "lookups": 1678
+          }
+        },
+        {
+          "tool": "mbx",
+          "wall_duration_ns": 31850347229,
+          "trials": 5,
+          "wall_durations_ns": [
+            26903150649,
+            31776154475,
+            41761564051,
+            35139748775,
+            31850347229
+          ],
+          "restore_duration_ns": 30496055103,
+          "build_duration_ns": 1062827379,
+          "fetch_duration_ns": 1438951516,
+          "compiled_units": 0,
+          "excluded_trials": 0,
+          "cache_bytes": 3088464944
+        }
+      ],
+      "notes": [
+        "kache: 4 of 5 jobs answered far fewer compiler calls from its cache (1,270 of 1,678) than the rest. They are counted. Without them the median is 240.2s over 1 job.",
+        "In the median job, Cargo compiled 21 packages under rust-cache; kache answered 1,270 of 1,678 compiler calls from its cache; Cargo compiled 0 packages under mbx.",
+        "Saved cache entries: rust-cache 1,267 MB, kache 1,620 MB, mbx 3,088 MB.",
+        "First build, with nothing to restore (one job each): rust-cache 428.2s, kache 407.0s, mbx 506.5s."
+      ],
+      "skipped": []
+    },
+    {
+      "scenario": "ci-commit",
+      "description": "a fresh runner restores the parent commit's cache and builds the next commit",
+      "kind": "ci",
+      "baseline": "uncached baseline",
+      "results": [
+        {
+          "tool": "cargo",
+          "wall_duration_ns": 478603227606,
+          "trials": 5,
+          "wall_durations_ns": [
+            579400603005,
+            478603227606,
+            383742442805,
+            462291758053,
+            527002758656
+          ],
+          "restore_duration_ns": 18318256,
+          "build_duration_ns": 470125841330,
+          "fetch_duration_ns": 8460869782,
+          "compiled_units": 994,
+          "excluded_trials": 0
+        },
+        {
+          "tool": "rust-cache",
+          "wall_duration_ns": 258969343036,
+          "trials": 5,
+          "wall_durations_ns": [
+            235209677152,
+            267770429539,
+            258969343036,
+            309391284153,
+            237214228826
+          ],
+          "restore_duration_ns": 20338238866,
+          "build_duration_ns": 233995971318,
+          "fetch_duration_ns": 6400315798,
+          "compiled_units": 21,
+          "excluded_trials": 0,
+          "cache_bytes": 1267386315
+        },
+        {
+          "tool": "kache",
+          "wall_duration_ns": 294132781937,
+          "trials": 5,
+          "wall_durations_ns": [
+            325145874452,
+            294132781937,
+            242146350136,
+            225708672175,
+            322374091705
+          ],
+          "restore_duration_ns": 39471672253,
+          "build_duration_ns": 253186361325,
+          "fetch_duration_ns": 8612039457,
+          "compiled_units": 994,
+          "excluded_trials": 0,
+          "cache_bytes": 1620115404,
+          "stats": {
+            "hits": 1270,
+            "lookups": 1678
+          }
+        },
+        {
+          "tool": "mbx",
+          "wall_duration_ns": 68699802868,
+          "trials": 5,
+          "wall_durations_ns": [
+            65457246513,
+            85540376813,
+            58955391075,
+            68699802868,
+            72020810276
+          ],
+          "restore_duration_ns": 36243099466,
+          "build_duration_ns": 28609887077,
+          "fetch_duration_ns": 1286410930,
+          "compiled_units": 1,
+          "excluded_trials": 0,
+          "cache_bytes": 3088464944
+        }
+      ],
+      "notes": [
+        "kache: 3 of 5 jobs answered far fewer compiler calls from its cache (1,270 of 1,678) than the rest. They are counted. Without them the median is 233.9s over 2 jobs.",
+        "In the median job, Cargo compiled 21 packages under rust-cache; kache answered 1,270 of 1,678 compiler calls from its cache; Cargo compiled 1 package under mbx."
+      ],
+      "skipped": []
+    }
+  ]
+}

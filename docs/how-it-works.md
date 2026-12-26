@@ -54,6 +54,14 @@ compilers can be wrapped; see the
 [C and C++ limits](/limits#c-and-c-caching-covers-the-host-compiles-mbx-drives).
 `MBX_CC=0` turns this caching off.
 
+Cargo reruns a build script when a variable it watches changes, and the `cc`
+and `cmake` crates watch these. On Linux and macOS the paths mbx puts in them
+are therefore the same for every mbx installation sharing a shim directory: a
+small script under `<shims_dir>/stable` runs the shim of the mbx running the
+build. Updating mbx, which a version manager or the GitHub Action installs at a
+new path, does not rerun those build scripts. On Windows the paths still
+change with each mbx binary.
+
 The C shim requests a private dependency list and keys the compilation on the
 files it names. A cold call may need to compile before that list is known; the
 stored result and [prediction](#prediction-and-dep-info) can serve later builds.
@@ -107,6 +115,17 @@ which history is available. For GitHub Actions' default pull-request merge
 checkout, `fetch-depth: 2` includes the base parent; a depth-one checkout relies
 on local store records.
 
+A lockfile's predictions are kept in one manifest, which holds at most 16,384
+predictions and 15 MiB, so a remote cache can always serve it. The predictions
+recorded or used most recently are kept, so a manifest that has to give
+something up drops what the latest commands did not need. Among one command's
+own predictions, the ones that save the least compiler time for the space they
+take go first, and build-script predictions go last. A compilation whose
+prediction was dropped compiles in its next build without a cache lookup and
+records its prediction again. A C or C++ prediction lists every header the
+compilation read; mbx writes those lists with their shared directory prefixes
+removed, so a large C dependency takes a small fraction of the manifest.
+
 ### Shared file hashing
 
 The cache agent also shares the work of hashing the files each compilation
@@ -122,12 +141,27 @@ content validation. If an entry cannot be validated, mbx hashes the file again.
 
 Cargo invokes rustdoc through a separate shim. Each documentation action keys
 the rustdoc version and arguments, the package source tree, explicit compiler
-artifacts, and Cargo's compile-time environment. In mergeable-output mode,
+artifacts, and Cargo's package variables. Like the [rustc adapter](#prediction-and-dep-info),
+it adds only the other variables and files that rustdoc reports reading, such as
+`env!`, `option_env!`, and build-script output pulled in with `include!`. The
+stored action records these values as digests. A
+procedural macro that reads a variable with `std::env::var` without tracking it
+does not add it to the key, so changing only that variable can restore the
+earlier documentation.
+
+In mergeable-output mode,
 rustdoc separates deterministic per-crate pages from files, such as the search
 index, that combine every documented crate. mbx caches the per-crate pages
 with the crate's merge metadata. After restoring them, it runs rustdoc's
 inexpensive finalization step, so cached dependency documentation remains
-composable and the shared indexes do not depend on restore order.
+composable and the shared indexes do not depend on restore order. One run covers
+every crate installed before it started, so crates that finish while it is
+running share the next one instead of each running their own.
+
+A crate that cannot be cached, such as one whose source tree contains a
+symbolic link, still writes its own per-crate metadata, so it stays in the shared
+indexes. Its pages are rendered straight into the output and are not stored. The exception is an invocation that picks its own merge or
+output mode: rustdoc runs exactly as Cargo asked, and finalization waits for it.
 
 ## Output restoration
 
@@ -146,10 +180,16 @@ first of these methods that works:
    [`restore_hardlink`](/configuration#restore-hardlink) is enabled, which it
    is by default, mbx hard links the store object into place. The output is
    then the store object itself; see
-   [Hard-linked outputs](#hard-linked-outputs).
+   [Hard-linked outputs](#hard-linked-outputs). Only outputs nobody addresses
+   by path are linked: `.rlib` and `.rmeta` files, proc macros, build scripts,
+   and test and bench harnesses.
 3. **Copy.** mbx copies the bytes when `restore_hardlink` is off, when it can
-   neither clone nor link, and when the output needs a mode the store object
-   cannot carry (see [Hard-linked outputs](#hard-linked-outputs)).
+   neither clone nor link, when another target directory already holds the
+   store object, when the output is a binary, an example, a
+   `harness = false` test or bench, or a `cdylib`, `dylib`, or `staticlib`
+   library, which a job may strip, patch, or sign in place, and when the
+   output needs a mode the store object cannot carry (see
+   [Hard-linked outputs](#hard-linked-outputs)).
 
 None of these methods produces a placeholder or relies on a userspace
 on-demand filesystem: every restored output is a complete, regular file in the
@@ -159,7 +199,7 @@ reaches the store.
 
 Most Linux CI runners and many Linux developer machines use ext4, which has no
 clone support at all, so on those machines linking is what keeps a warm
-restore from writing every cached byte. Windows never hard links a restored
+restore into a single target directory from writing every cached byte. Windows never hard links a restored
 output: a read-only file there cannot be deleted until its attribute is
 cleared, and the store object relies on staying read-only. Without ReFS
 cloning, restores on Windows copy whatever `restore_hardlink` says.
@@ -170,19 +210,24 @@ handled. `MBX_STATS_REPORT` includes the same values as
 `reflinked_output_files`, `reflinked_output_bytes`, `hardlinked_output_files`,
 `hardlinked_output_bytes`, `copied_output_files`, and `copied_output_bytes`.
 An output whose destination already holds the same bytes stays where it is;
-mbx refreshes the modification time of a Rust output kept this way. The
+mbx refreshes the modification time of a Rust output kept this way, unless the
+file is also linked into another target directory, in which case it replaces
+it. The
 summary counts it as `already in place`, and the report as
 `reused_output_files` and `reused_output_bytes`.
 
 `mbx doctor` reports which method (reflink, hard link, or copy) restores to a
-given target directory will use. On Windows, a hard link in that report means
-a copy, since restores there never hard link.
+given target directory will use. On Windows, restores never hard link, so
+where cloning fails the report warns that every restored byte is copied.
 
 ### Hard-linked outputs
 
 A hard link is another name for the store object rather than a copy of it, so
 it shares that object's mode and modification time with every other path
-linked to it. mbx makes the object read-only before linking to it, so the
+linked to it. A restore sets the modification time to now, which Cargo in
+another target directory holding the same file would read as a rebuild, so mbx
+links a cached file into one target directory at a time and copies it into any
+other. mbx makes the object read-only before linking to it, so the
 filesystem refuses a compiler that would overwrite a restored output instead
 of letting it rewrite bytes every other checkout shares. mbx unlinks such an
 output before it runs a real compiler, so rebuilding through mbx
@@ -222,13 +267,22 @@ targets can otherwise repeat the same dependency compilations. With mbx, a
 compilation identical to one already running against the same cache directory
 waits for that one to finish and tries to restore its result from the cache.
 
-For Rust builds orchestrated by mbx, this deduplication applies only to packages
-that are not workspace members. Vendored dependencies remain eligible.
-Workspace crates still reuse completed cache results, but a cache miss goes
-directly to the permit pool. Different worktrees editing the same workspace
-crate therefore do not wait behind each other's compiler invocations.
-Standalone compiler wrappers skip deduplication for Cargo's explicitly selected
-packages; identifying all workspace members requires a build session.
+A workspace member waits under a stricter rule, because edited worktrees pass
+it the same arguments. It waits only for a build whose crate has the same action
+key, predicted from an earlier compile of it, so builds with different sources
+compile at once. It also has to compile without incremental state: a restored
+result carries none, so a crate that keeps state compiles it instead of
+waiting. Learned incremental builds keep state for workspace crates by default,
+so this mostly applies with
+[`shared_incremental = false`](/configuration#shared-incremental), to
+dependencies of the selected packages with
+[`baseline_primary_only`](/configuration#baseline-primary-only), and to builds
+that mbx compiles without incremental state. If the first compile leaves nothing
+to restore, no waiting build queues behind another. Waiting on a workspace crate
+works between builds on one machine only, not through a cache server. Vendored
+dependencies that are not workspace members follow the dependency rule.
+Standalone compiler wrappers cannot identify all workspace members; that needs a
+build session.
 
 Compilations with the same arguments can still read different source files,
 for example in two external path dependencies with different edits. When the
@@ -258,10 +312,13 @@ and native links start with two. The share is the memory budget divided by the
 CPU budget. Link history replaces that guess; a new link uses the heaviest of
 this machine's recent links. Each test binary has its own crate name, so this
 window helps a cold `cargo test --no-run` whose links have no per-crate history.
+A program that has never been linked is not charged less than the two-share
+guess on the strength of other links. While one build links such a program,
+other builds wait to link it until that link ends. Neither applies with memory
+scheduling off.
 A compilation the Linux OOM killer stops is recorded heavier than it measured,
 so its retry runs with more room. These are scheduling estimates, not operating
-system memory limits. Compiler memory use is measured only on Unix; Windows
-keeps the unmeasured guesses.
+system memory limits.
 
 The pool size, memory budget, and priority are settings; see
 [machine-wide compile scheduling](/scheduling#machine-wide-compile-scheduling).
@@ -283,7 +340,22 @@ cache. Compilations that keep private incremental state, through
 [learned](/incremental#learned-incremental-reuse) or
 [eager incremental reuse](/incremental#eager-incremental-reuse), are never
 published either, but the build summary counts them as `incremental`, not as
-bypasses.
+bypasses. A local build's
+[first compilation of a workspace crate](/incremental#state-from-the-first-build)
+is published, without its state. Under the
+[`shared_incremental` setting](/incremental#carry-state-in-the-cache), on by
+default in CI, mbx stores them with the state they were compiled with, under
+keys that results compiled without it never share.
+
+A proc macro's dependents are keyed by the compilation that produced it and the
+crate metadata rustc embedded in its library, not by all of the library's bytes,
+because two links of the same macro need not be identical. The metadata holds
+the crate hash that rustc checks when it loads a dependent. That hash can depend
+on where the macro was compiled, so a workspace proc macro compiled separately
+in two checkouts does not share its dependents. One restored from the cache
+does. mbx leaves a `.mbx-action` file beside each proc macro it builds or
+restores, except one compiled with private incremental state. A library without
+one, or one rebuilt since without mbx, is keyed by its bytes.
 
 A compilation that links nothing is cached whatever its crate type:
 `cargo check` and `cargo clippy` compile every binary and test target that

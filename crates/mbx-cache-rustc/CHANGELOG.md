@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.26.0...mbx-cache-rustc-v0.26.1) - 2026-12-25
+
+### Added
+
+- *(rustc)* cache builds that pass `-C linker-features=-lld` ([#1371](https://github.com/jdx/mr-boxington/pull/1371))
+- *(cache)* cache Linux links that select a linker with -B ([#1369](https://github.com/jdx/mr-boxington/pull/1369))
+
+### Fixed
+
+- *(cache)* stop restoring native-CPU and SQLx results where they are wrong ([#1370](https://github.com/jdx/mr-boxington/pull/1370))
+- *(rustc)* key Linux links by the linker the driver runs ([#1372](https://github.com/jdx/mr-boxington/pull/1372))
+
+## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.3...mbx-cache-rustc-v0.26.0) - 2026-12-20
+
+### Added
+
+- *(rustc)* support checksum freshness, Linux split DWARF, and primary-only baselines ([#1284](https://github.com/jdx/mr-boxington/pull/1284))
+- *(cache-rustc)* cache Windows binaries that embed a build script icon or version resource ([#1259](https://github.com/jdx/mr-boxington/pull/1259))
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+
+## [0.25.3](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.2...mbx-cache-rustc-v0.25.3) - 2026-12-19
+
+### Added
+
+- *(cache)* cache Windows executables that export symbols with /EXPORT: ([#1240](https://github.com/jdx/mr-boxington/pull/1240))
+
+### Fixed
+
+- *(cache-rustc)* cache compiles that pass -Znext-solver=no ([#1247](https://github.com/jdx/mr-boxington/pull/1247))
+- *(cache)* restore the PDB of an MSVC link built without debuginfo ([#1246](https://github.com/jdx/mr-boxington/pull/1246))
+
+## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.1...mbx-cache-rustc-v0.25.2) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(cache)* treat a harness = false test target as a native link ([#1229](https://github.com/jdx/mr-boxington/pull/1229))
+- *(cache)* cache rustc builds when Cargo terminal hyperlinks are on ([#1217](https://github.com/jdx/mr-boxington/pull/1217))
+- *(cache)* cache native links that use rustc's bundled rust-lld on Windows ([#1210](https://github.com/jdx/mr-boxington/pull/1210))
+
+### Security
+
+- *(cache)* keep rustc environment values out of descriptors and dep-info ([#1195](https://github.com/jdx/mr-boxington/pull/1195))
+
+## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.24.1...mbx-cache-rustc-v0.25.0) - 2026-12-14
+
+### Added
+
+- *(cache)* cache the compilations of cargo fuzz builds ([#1112](https://github.com/jdx/mr-boxington/pull/1112))
+
+### Fixed
+
+- *(rustc)* cache Linux links that pass -Wl,--threads=N ([#1153](https://github.com/jdx/mr-boxington/pull/1153))
+
+## [0.24.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.24.0...mbx-cache-rustc-v0.24.1) - 2026-12-06
+
+### Fixed
+
+- *(rustc)* rebuild crates when the Apple deployment target changes ([#1089](https://github.com/jdx/mr-boxington/pull/1089))
+
+## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.23.0...mbx-cache-rustc-v0.24.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+- *(cache)* cache builds that use -Zub-checks and -Zmir-enable-passes ([#1076](https://github.com/jdx/mr-boxington/pull/1076))
+- *(stats)* split cache hits by local and remote and record compiler CPU time ([#1068](https://github.com/jdx/mr-boxington/pull/1068))
+- *(cache)* prefetch only the predictions of the profile being built ([#1062](https://github.com/jdx/mr-boxington/pull/1062))
+
+### Fixed
+
+- *(cache)* stop large C dependencies from evicting workspace crate predictions ([#1072](https://github.com/jdx/mr-boxington/pull/1072))
+- *(rustc)* cache builds that pass -C unsafe-allow-abi-mismatch ([#1058](https://github.com/jdx/mr-boxington/pull/1058))
+
+### Other
+
+- *(cache)* reuse compilations with native directory aliases ([#1077](https://github.com/jdx/mr-boxington/pull/1077))
+
+## [0.23.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.22.0...mbx-cache-rustc-v0.23.0) - 2026-12-01
+
+### Fixed
+
+- *(cache)* cache Rust builds that use Nix store paths ([#1028](https://github.com/jdx/mr-boxington/pull/1028))
+
 ## [0.22.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.21.0...mbx-cache-rustc-v0.22.0) - 2026-11-24
 
 ### Added

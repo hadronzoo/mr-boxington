@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Wire protocol version used between an in-process cache agent and its shims.
-pub const AGENT_PROTOCOL_VERSION: u8 = 13;
+pub const AGENT_PROTOCOL_VERSION: u8 = 16;
 
 /// Facts the compiler wrapper determined about one action, recorded on its
 /// session event row. Every field is optional, and absent means unknown.
@@ -29,6 +29,39 @@ pub struct CompileMetadata {
     /// Where a compilation's private incremental state came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_state: Option<IncrementalState>,
+    /// What carrying incremental state in cached results cost this
+    /// compilation, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_state: Option<SharedStateMetrics>,
+}
+
+/// Incremental state a compilation fetched from, or stored with, its cached
+/// result. Sizes are bytes and durations nanoseconds; zero means that step did
+/// not happen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedStateMetrics {
+    /// Whether the compilation started from state fetched with an earlier
+    /// result.
+    #[serde(default)]
+    pub restored: bool,
+    /// Packed state read from the local store or downloaded.
+    #[serde(default)]
+    pub fetched_bytes: u64,
+    /// Time spent fetching it.
+    #[serde(default)]
+    pub fetch_ns: u64,
+    /// Files unpacked into the unit, before compression.
+    #[serde(default)]
+    pub unpacked_bytes: u64,
+    /// Time spent unpacking it.
+    #[serde(default)]
+    pub unpack_ns: u64,
+    /// Packed state stored with the result, after compression.
+    #[serde(default)]
+    pub packed_bytes: u64,
+    /// Time spent packing it.
+    #[serde(default)]
+    pub pack_ns: u64,
 }
 
 /// Where a compilation's private incremental state came from.
@@ -36,7 +69,17 @@ pub struct CompileMetadata {
 pub struct IncrementalState {
     /// `existing` when a finished session is present, or `cold` when starting empty.
     pub source: String,
-    /// Why state started cold: `empty-directory` (no finished session).
+    /// Why state started cold:
+    ///
+    /// - `no-earlier-state`: nothing says this unit had state in this checkout.
+    /// - `no-finished-session`: rustc ran, but saved no session. The
+    ///   compilation failed, was interrupted, or is still running.
+    /// - `collected-size`, `collected-age`, `collected-disk`: garbage
+    ///   collection removed it for the size budget, its age, or free space.
+    /// - `discarded`: mbx removed it after a compilation, because it could
+    ///   have hidden a changed file.
+    /// - `empty-directory`: any of these, as versions before the reasons
+    ///   above recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -196,6 +239,12 @@ pub enum AgentRequest {
         digest: CacheDigest,
         /// File to verify and import.
         source: PathBuf,
+        /// Whether the store may hard-link `source` where it cannot clone it,
+        /// making it read-only; see [`crate::LocalCas::store_compiler_output`].
+        /// Only a compiler's final output qualifies, never a file that is
+        /// written again in place.
+        #[serde(default)]
+        link: bool,
     },
     /// Look up an action-result record.
     FindActionResult {
@@ -361,6 +410,12 @@ pub enum AgentRequest {
     /// Emit a routine shim log through the owning session's logger.
     /// Filtering uses the original target; these records never consume the
     /// warning/error allowance or enter compiler output.
+    /// The reserved `mbx::scheduler-progress` target prints transient progress
+    /// at warning level without retaining it in diagnostic history. The
+    /// reserved `mbx::compilation-recorded` and `mbx::compilation-unconsulted`
+    /// targets carry a JSON [`crate::CompilationRecord`] naming what kind of
+    /// compilation recorded or lacked a prediction and with which compiler.
+    /// Older agents treat these targets as ordinary filtered debug records.
     RecordDebug {
         /// Original logging module target.
         target: String,
@@ -416,6 +471,9 @@ pub struct RestoreStats {
     /// Compiler wall time recorded when this action was originally produced.
     /// Zero means no timing hint was available.
     pub avoided_compiler_duration_ns: u64,
+    /// Compiler CPU time, user and system, recorded when this action was
+    /// originally produced. Zero means it was not measured.
+    pub avoided_compiler_cpu_ns: u64,
     /// Number of compiler output files restored.
     pub output_files: u64,
     /// Declared size of compiler output files restored.
@@ -441,7 +499,7 @@ pub struct RestoreStats {
 
 /// One accounted cache decision, as it happens.
 ///
-/// The agent already folds every one of these into [`AgentStats`]; an observer
+/// The agent already folds every one of these into [`super::AgentStats`]; an observer
 /// sees the same decisions individually, before that summing loses the crate
 /// they belong to. Delivered synchronously from the request handler, so an
 /// observer that blocks slows the build it is watching.

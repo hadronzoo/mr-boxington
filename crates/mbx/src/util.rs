@@ -5,6 +5,173 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// `path` as Windows spells it with 8.3 short names, where that differs from
+/// `path` itself. `None` when the path does not exist or its volume keeps no
+/// short names. Separators stay as they were written.
+#[cfg(windows)]
+pub(crate) fn short_spelling(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; wide.len().max(260)];
+    loop {
+        let size = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `wide` is NUL-terminated, and `size` is the length of the
+        // writable `buffer`.
+        let length =
+            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) } as usize;
+        if length == 0 {
+            return None;
+        }
+        // A buffer that is too small is answered with the size it needs.
+        if length < buffer.len() {
+            let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+            return (short.as_os_str() != path.as_os_str()).then_some(short);
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+/// Only Windows has short names.
+#[cfg(not(windows))]
+pub(crate) fn short_spelling(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// The start of a path's 8.3 spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShortStart {
+    pub(crate) text: String,
+    /// Whether `text` ends inside a generated name, so that the rest of that
+    /// name has to hold its `~1`. Otherwise `text` is the whole spelling.
+    pub(crate) numbered: bool,
+}
+
+/// How any 8.3 spelling of a Windows `path` starts, whether the directory is
+/// there, is gone, or was made again, or `None` when it has none of its own.
+///
+/// The number in a short name changes when the directory is made again and
+/// cannot be worked out once it is gone, but Windows keeps the first two
+/// usable characters before a long name's extension in every form it gives
+/// one, so this ends after those.
+pub(crate) fn short_start(
+    path: &str,
+    exists: impl Fn(&Path) -> bool,
+    short_spelling: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<ShortStart> {
+    let path = path.trim_end_matches(['\\', '/']);
+    // The nearest directory above it that is still there, with its separator so that a
+    // drive means its root.
+    let end = path
+        .rmatch_indices(['\\', '/'])
+        .map(|(index, _)| index + 1)
+        .find(|&end| exists(Path::new(&path[..end])))?;
+    let short = short_spelling(Path::new(&path[..end]));
+    let mut prefix = short.as_ref().map_or_else(
+        || path[..end].to_owned(),
+        |short| short.to_string_lossy().into_owned(),
+    );
+    for name in path[end..].split(['\\', '/']) {
+        if !prefix.ends_with(['\\', '/']) {
+            prefix.push('\\');
+        }
+        if is_short_name(name) {
+            prefix.push_str(name);
+            continue;
+        }
+        // Spaces and dots are dropped, and what else is not allowed replaced.
+        // The part after the last dot is kept apart, as the extension.
+        let name = name.trim_start_matches(['.', ' ']);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        prefix.extend(
+            stem.chars()
+                .filter(|character| !matches!(character, ' ' | '.'))
+                .take(2)
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                })
+                .map(|character| character.to_ascii_uppercase()),
+        );
+        return Some(ShortStart {
+            text: prefix,
+            numbered: true,
+        });
+    }
+    short.is_some().then_some(ShortStart {
+        text: prefix,
+        numbered: false,
+    })
+}
+
+/// Whether `name` already fits 8.3, so that Windows gives it no other name.
+fn is_short_name(name: &str) -> bool {
+    let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+    let plain = |part: &str| {
+        part.chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_~$!#%&@()".contains(character))
+    };
+    (1..=8).contains(&stem.len()) && extension.len() <= 3 && plain(stem) && plain(extension)
+}
+
+/// Preserve PATH order and duplicates. Only overlap independent probes once
+/// the scan has spent a millisecond on I/O, as on a network or WSL mount.
+pub(crate) fn filter_paths(
+    paths: impl Iterator<Item = PathBuf>,
+    keep: impl Fn(&Path) -> bool + Sync,
+) -> Vec<PathBuf> {
+    let started = std::time::Instant::now();
+    let mut kept = Vec::new();
+    let mut paths = paths;
+    for path in paths.by_ref() {
+        if keep(&path) {
+            kept.push(path);
+        }
+        if started.elapsed() >= Duration::from_millis(1) {
+            break;
+        }
+    }
+    let remaining: Vec<_> = paths.collect();
+    if remaining.len() < 2 {
+        kept.extend(remaining.into_iter().filter(|path| keep(path)));
+        return kept;
+    }
+    // Slow mounts often appear together. Claim one path at a time so one
+    // worker doesn't serialize a whole run of mounted directories.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let decisions: Vec<_> = remaining.iter().map(|_| AtomicBool::new(false)).collect();
+    let probe = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = remaining.get(index) else {
+                break;
+            };
+            decisions[index].store(keep(path), Ordering::Relaxed);
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(3);
+        for _ in 1..remaining.len().min(4) {
+            if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, probe) {
+                workers.push(worker);
+            }
+        }
+        probe();
+        // The shim mutates PATH next. Explicit joins wait for TLS destructors.
+        for worker in workers {
+            worker.join().expect("PATH probe panicked");
+        }
+    });
+    kept.extend(
+        remaining
+            .into_iter()
+            .zip(decisions)
+            .filter_map(|(path, result)| result.into_inner().then_some(path)),
+    );
+    kept
+}
+
 /// Capture clock-independent snapshots for compiler inputs known up front.
 ///
 /// A source file is snapshotted by its metadata change token, which catches a
@@ -326,31 +493,30 @@ pub(crate) fn disk_space(path: &Path) -> Option<DiskSpace> {
 /// Whether `a` and `b`, or their nearest existing ancestors, are on the same
 /// filesystem. `false` when either cannot be examined.
 pub(crate) fn same_disk(a: &Path, b: &Path) -> bool {
-    let existing = |path: &Path| {
-        path.ancestors()
-            .find(|ancestor| ancestor.exists())
-            .map(Path::to_path_buf)
-    };
-    let (Some(a), Some(b)) = (existing(a), existing(b)) else {
-        return false;
-    };
-    same_disk_at(&a, &b)
+    same_disk_if_known(a, b).unwrap_or(false)
+}
+
+/// [`same_disk`], with `None` when either path cannot be examined, for a
+/// caller that must not take two paths it could not compare for two disks.
+pub(crate) fn same_disk_if_known(a: &Path, b: &Path) -> Option<bool> {
+    fn existing(path: &Path) -> Option<&Path> {
+        path.ancestors().find(|ancestor| ancestor.exists())
+    }
+    same_disk_at(existing(a)?, existing(b)?)
 }
 
 #[cfg(unix)]
-fn same_disk_at(a: &Path, b: &Path) -> bool {
+fn same_disk_at(a: &Path, b: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
 
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
-    }
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|metadata| metadata.dev());
+    Some(device(a)? == device(b)?)
 }
 
 /// By drive or share: a volume mounted into a folder shares the drive letter
 /// of its parent and reads as the same disk, which only costs a warning.
 #[cfg(windows)]
-fn same_disk_at(a: &Path, b: &Path) -> bool {
+fn same_disk_at(a: &Path, b: &Path) -> Option<bool> {
     let prefix = |path: &Path| {
         std::fs::canonicalize(path)
             .ok()
@@ -361,7 +527,7 @@ fn same_disk_at(a: &Path, b: &Path) -> bool {
                 _ => None,
             })
     };
-    matches!((prefix(a), prefix(b)), (Some(a), Some(b)) if a == b)
+    Some(prefix(a)? == prefix(b)?)
 }
 
 /// Apple's `statvfs` counts blocks in a 32-bit field, which wraps somewhere
@@ -453,6 +619,52 @@ fn disk_space_at(path: &Path) -> Option<DiskSpace> {
     }
 }
 
+/// Online logical CPUs of the machine, independent of process affinity or quota.
+pub fn machine_cpus() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf reads a system constant and takes no pointers.
+        let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if let Ok(cpus) = u64::try_from(cpus)
+            && cpus > 0
+        {
+            return cpus;
+        }
+    }
+    std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64)
+}
+
+/// Physical RAM, without the process's cgroup memory limit.
+#[cfg(not(target_os = "linux"))]
+pub fn physical_memory_bytes() -> Option<u64> {
+    memory_total_bytes()
+}
+
+/// CPUs a scheduler pool shared with other cgroups can count on: the
+/// machine's online CPUs, or a lower quota or cpuset inherited from a parent
+/// cgroup that siblings may share. A quota on the process's own cgroup is left to
+/// its local ceiling.
+pub fn shared_pool_cpus() -> u64 {
+    let machine = machine_cpus();
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = crate::cgroup::inherited_cpu_limit() {
+        return machine.min(limit).max(1);
+    }
+    machine
+}
+
+/// Memory a scheduler pool shared with other cgroups can count on: physical
+/// RAM, or a lower limit inherited from a parent cgroup that siblings may
+/// share. A limit on the process's own cgroup is left to its local ceiling.
+pub fn shared_pool_memory_bytes() -> Option<u64> {
+    let physical = physical_memory_bytes()?;
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = crate::cgroup::inherited_memory_limit() {
+        return Some(physical.min(limit));
+    }
+    Some(physical)
+}
+
 /// Physical memory installed in this machine, when it can be measured.
 #[cfg(target_vendor = "apple")]
 pub fn memory_total_bytes() -> Option<u64> {
@@ -482,6 +694,16 @@ pub fn memory_total_bytes() -> Option<u64> {
 /// out-of-memory kill rather than a slow build.
 #[cfg(target_os = "linux")]
 pub fn memory_total_bytes() -> Option<u64> {
+    let physical = physical_memory_bytes()?;
+    Some(match crate::cgroup::memory().limit {
+        Some(limit) => physical.min(limit),
+        None => physical,
+    })
+}
+
+/// Physical RAM reported by the kernel, without cgroup limits.
+#[cfg(target_os = "linux")]
+pub fn physical_memory_bytes() -> Option<u64> {
     // SAFETY: `sysinfo` only writes into the zeroed struct it is given.
     let info = unsafe {
         let mut info = std::mem::zeroed::<libc::sysinfo>();
@@ -496,11 +718,7 @@ pub fn memory_total_bytes() -> Option<u64> {
     let unit = u64::from(info.mem_unit);
     #[allow(clippy::useless_conversion)]
     let total = u64::try_from(info.totalram).ok()?;
-    let physical = total.checked_mul(unit).filter(|total| *total > 0)?;
-    Some(match crate::cgroup::memory().limit {
-        Some(limit) => physical.min(limit),
-        None => physical,
-    })
+    total.checked_mul(unit).filter(|total| *total > 0)
 }
 
 /// The parsing half, separated so it can be tested without a cgroup mount.
@@ -740,8 +958,44 @@ pub fn memory_available() -> Option<Available> {
     pages.checked_mul(page_size).map(Available::host)
 }
 
+/// Memory the machine could hand a new process right now, when measurable.
+///
+/// Windows has two ways to run short, so it reports two limits. Without
+/// available physical memory (the standby, free and zero lists) the machine
+/// pages. Without available commit, allocations fail however much RAM is free,
+/// because Windows does not overcommit.
+#[cfg(windows)]
+pub fn memory_available() -> Option<Available> {
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: the struct is a valid out parameter of the size passed.
+    let info = unsafe {
+        let mut info = std::mem::zeroed::<PERFORMANCE_INFORMATION>();
+        if GetPerformanceInfo(&mut info, size) == 0 {
+            return None;
+        }
+        info
+    };
+    // These are system-wide, unlike `GlobalMemoryStatusEx`'s `ullAvailPageFile`,
+    // which is what the calling process may still commit. Every process in the
+    // pool shares one pressure state, so they must all read the same figure.
+    let bytes = |pages: usize| (pages as u64).saturating_mul(info.PageSize as u64);
+    let physical = bytes(info.PhysicalAvailable);
+    let commit = bytes(info.CommitLimit.saturating_sub(info.CommitTotal));
+    Some(Available {
+        bytes: physical.min(commit),
+        limits: [physical, commit]
+            .map(|bytes| Limit {
+                cgroup: None,
+                bytes,
+            })
+            .into(),
+    })
+}
+
 /// Fallback for hosts with no supported probe.
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 pub fn memory_available() -> Option<Available> {
     None
 }
@@ -788,9 +1042,160 @@ pub fn random_string(length: usize) -> String {
         .collect()
 }
 
+/// Create a directory under the system's temporary one that only its owner may
+/// open.
+///
+/// Linux users often share `/tmp`, and the umask alone would usually leave the
+/// directory readable. Use this for anything mbx puts there. Windows and macOS
+/// give each user a temporary directory of their own.
+pub(crate) fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_deleted_path_prefix_agrees_with_the_names_windows_gives() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "checkout-one",
+            "a.checkout",
+            "a.b.checkout",
+            ".hidden-checkout",
+            "a b-checkout",
+            "x+y=checkout",
+            "ab.c",
+            "é-checkout",
+        ] {
+            let path = root.path().join(name);
+            // Later names of one start get a hash in place of most letters.
+            for suffix in ["", "1", "2", "3", "4", "5", "6"] {
+                let path = PathBuf::from(format!("{}{suffix}", path.display()));
+                std::fs::create_dir(&path).unwrap();
+                let Some(short) = short_spelling(&path) else {
+                    continue;
+                };
+                std::fs::remove_dir(&path).unwrap();
+                let start = short_start(&path.to_string_lossy(), Path::exists, short_spelling);
+                std::fs::create_dir(&path).unwrap();
+                assert!(
+                    start.as_ref().is_some_and(|start| {
+                        short
+                            .to_string_lossy()
+                            .strip_prefix(start.text.as_str())
+                            // A name that was short already is known in full.
+                            .is_some_and(|rest| {
+                                if start.numbered {
+                                    rest.contains('~')
+                                } else {
+                                    rest.is_empty()
+                                }
+                            })
+                    }),
+                    "{} is {}, not {start:?}",
+                    path.display(),
+                    short.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_deleted_path_is_recognized_by_how_its_short_name_started() {
+        let prefix = |path: &str, existing: &str, short: Option<&str>| {
+            short_start(
+                path,
+                |candidate| candidate == Path::new(existing),
+                |_| short.map(PathBuf::from),
+            )
+            .map(|start| (start.text, start.numbered))
+        };
+        assert_eq!(
+            prefix(r"C:\work\checkout-one", r"C:\work\", None),
+            Some((r"C:\work\CH".to_owned(), true))
+        );
+        assert_eq!(
+            prefix(
+                r"C:\my work\.a b-checkout\target",
+                r"C:\my work\",
+                Some(r"C:\MYWORK~1\")
+            ),
+            Some((r"C:\MYWORK~1\AB".to_owned(), true))
+        );
+        // The extension is no part of the start.
+        assert_eq!(
+            prefix(r"C:\work\a.checkout", r"C:\work\", None),
+            Some((r"C:\work\A".to_owned(), true))
+        );
+        // The deleted name was short already, and a directory below it was not.
+        assert_eq!(
+            prefix(r"C:\work\a\long-named-app", r"C:\work\", None),
+            Some((r"C:\work\a\LO".to_owned(), true))
+        );
+        assert_eq!(prefix(r"C:\work\a", r"C:\work\", None), None);
+        assert_eq!(
+            prefix(r"C:\my work\a", r"C:\my work\", Some(r"C:\MYWORK~1\")),
+            Some((r"C:\MYWORK~1\a".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn slow_path_scan_probes_each_remaining_entry_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for count in [1, 2, 3, 5, 6, 37] {
+            let calls: Vec<_> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+            let paths = (0..count).map(|i| PathBuf::from(i.to_string()));
+            let kept = filter_paths(paths.clone(), |path| {
+                let index = path.to_str().unwrap().parse::<usize>().unwrap();
+                calls[index].fetch_add(1, Ordering::Relaxed);
+                if index == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                true
+            });
+            assert_eq!(kept, paths.collect::<Vec<_>>());
+            assert!(calls.into_iter().all(|n| n.into_inner() == 1));
+        }
+    }
+
+    #[test]
+    fn slow_path_probes_preserve_order_and_duplicate_entries() {
+        let paths = (0..37).map(|i| std::path::PathBuf::from((i % 5).to_string()));
+        let kept = super::filter_paths(paths.clone(), |path| {
+            if path == std::path::Path::new("0") {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            path != std::path::Path::new("2")
+        });
+        assert_eq!(
+            kept,
+            paths
+                .filter(|p| p != std::path::Path::new("2"))
+                .collect::<Vec<_>>()
+        );
+    }
+
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_physical_and_commit_headroom() {
+        let available = memory_available().expect("Windows has a memory probe");
+        assert_eq!(available.limits.len(), 2);
+        assert!(available.limits.iter().all(|limit| limit.cgroup.is_none()));
+        assert_eq!(
+            available.limits.iter().map(|limit| limit.bytes).min(),
+            Some(available.bytes)
+        );
+        // Physical memory cannot exceed what is installed.
+        assert!(available.limits[0].bytes <= memory_total_bytes().unwrap());
+    }
 
     #[cfg(unix)]
     #[test]

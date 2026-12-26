@@ -46,7 +46,7 @@ pub(super) fn run(config: &Config, settings: &CliSettings, args: &ExecArgs) -> R
 
     crate::storage::check_cache(config)?;
     let _interrupt = SurviveInterrupt::install();
-    let session_dir = tempfile::Builder::new().prefix("mbx-session-").tempdir()?;
+    let session_dir = crate::session::create_session_dir()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -67,7 +67,7 @@ pub(super) fn run(config: &Config, settings: &CliSettings, args: &ExecArgs) -> R
             session_dir.path(),
             config,
             settings.events_max_size,
-            settings.retention.min_free,
+            settings.retention.sweep_triggers(),
         )
         .await?;
         let mut environment = inherited_environment(|name| std::env::var(name).ok(), &working_dir);

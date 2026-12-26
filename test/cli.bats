@@ -41,8 +41,8 @@ setup() {
   assert_line --index 0 "--wait"
   local config_path
   config_path="$(sed -n '2p' "$editor_log")"
+  assert_equal "$config_path" "$config_root/mbx/config.toml"
   assert_file_empty "$config_path"
-  [[ "$config_path" == *" "* ]]
 }
 
 @test "edit opens invalid existing config unchanged and empty VISUAL falls back to EDITOR" {
@@ -182,16 +182,39 @@ PY
   assert_output --partial "0 B"
 }
 
-# Where the platform configuration directory puts mbx's global file.
+# The test environment sets XDG_CONFIG_HOME.
 global_config_file() {
-  if [[ "$(uname -s)" == Darwin ]]; then
-    echo "$HOME/Library/Application Support/mbx/config.toml"
-  else
-    echo "$XDG_CONFIG_HOME/mbx/config.toml"
-  fi
+  echo "$XDG_CONFIG_HOME/mbx/config.toml"
+}
+
+@test "macOS settings use Application Support when XDG_CONFIG_HOME is unset or invalid" {
+  [[ "$(uname -s)" == Darwin ]] || skip "macOS only"
+  local platform_config="$HOME/Library/Application Support/mbx/config.toml"
+  unset MBX_SAVINGS
+
+  run env -u XDG_CONFIG_HOME "$MBX_BIN" settings set savings off
+  assert_success
+  assert_file_exists "$platform_config"
+
+  run env -u XDG_CONFIG_HOME "$MBX_BIN" settings get savings
+  assert_success
+  assert_output "off"
+
+  run env XDG_CONFIG_HOME= "$MBX_BIN" settings get savings
+  assert_success
+  assert_output "off"
+
+  run env XDG_CONFIG_HOME=relative "$MBX_BIN" settings get savings
+  assert_success
+  assert_output "off"
+
+  run "$MBX_BIN" settings get savings
+  assert_success
+  assert_output "quips"
 }
 
 @test "settings set writes the global configuration file and unset removes it" {
+  unset MBX_GC_MAX_SIZE
   config="$(global_config_file)"
 
   run "$MBX_BIN" settings set gc.max_size 20GiB
@@ -230,6 +253,25 @@ global_config_file() {
   assert_output --partial "was not changed"
   run cat "$config"
   assert_output 'savings = "plain"'
+}
+
+@test "settings set refuses a linker selector no build could use" {
+  config="$(global_config_file)"
+
+  run "$MBX_BIN" settings set savings plain
+  assert_success
+  for selector in __invalid__ mold mold@latest; do
+    run "$MBX_BIN" settings set linker.default "$selector"
+    assert_failure
+    assert_output --partial "was not changed: invalid linker.default"
+  done
+  run cat "$config"
+  assert_output 'savings = "plain"'
+
+  run "$MBX_BIN" settings set linker.default mold@2.42.0
+  assert_success
+  run "$MBX_BIN" settings get linker.default
+  assert_output "mold@2.42.0"
 }
 
 @test "settings set repairs one setting while another is still invalid" {
@@ -316,6 +358,59 @@ global_config_file() {
   assert_output --partial "missed crates"
   assert_output --partial "inputs changed since the last recording"
   assert_output --partial "src/lib.rs"
+}
+
+@test "explain --last explains a feature change that skipped the lookup" {
+  export MBX_LEARNED_INCREMENTAL=0
+  # CI compiles workspace members eagerly with shared incremental state,
+  # which skips the lookup for a reason other than a missing prediction.
+  export MBX_SHARED_INCREMENTAL=0
+  cargo init --lib --vcs none featured-project
+  cd featured-project
+  printf '\n[features]\nextra = []\n' >>Cargo.toml
+
+  run "$MBX_BIN" check
+  assert_success
+  run "$MBX_BIN" check --features extra
+  assert_success
+
+  run "$MBX_BIN" explain --last
+  assert_success
+  refute_output --partial "no cache misses were recorded"
+  assert_output --partial "compared with build"
+  assert_output --partial "crates compiled without a cache lookup"
+  assert_output --partial "argument --cfg (a Cargo feature or a --cfg flag)"
+}
+
+@test "explain --against compares with session files copied from another store" {
+  export MBX_LEARNED_INCREMENTAL=0
+  # CI compiles workspace members eagerly with shared incremental state,
+  # which skips the lookup for a reason other than a missing prediction.
+  export MBX_SHARED_INCREMENTAL=0
+  cargo init --lib --vcs none ci-project
+  cd ci-project
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/main-store" run "$MBX_BIN" check
+  assert_success
+  baseline="$BATS_TEST_TMPDIR/baseline"
+  cp -R "$BATS_TEST_TMPDIR/main-store/actions/sessions/v1" "$baseline"
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" check --release
+  assert_success
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" explain --last
+  assert_success
+  assert_output --partial "pass its session files with --against"
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" explain --last --against "$baseline"
+  assert_success
+  assert_output --partial "against: $baseline (1 recorded build)"
+  assert_output --partial "crates compiled without a cache lookup"
+  assert_output --partial "key details changed since the last recording"
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" explain --against does-not-exist
+  assert_failure
+  assert_output --partial "no recorded build does-not-exist was found"
 }
 
 @test "explain --last and analyze read a checkout nested inside another project" {

@@ -34,9 +34,7 @@ fn prediction_priority(prediction: &ActionPrediction) -> u64 {
     if !matches!(prediction.adapter.as_str(), "rustc" | "cc") {
         return u64::MAX;
     }
-    let recorded_duration = serde_json::from_str::<CompilerTiming>(&prediction.payload)
-        .ok()
-        .and_then(|timing| timing.0);
+    let recorded_duration = recorded_compiler_duration(prediction);
     match (prediction.adapter.as_str(), recorded_duration) {
         ("rustc" | "cc", Some(duration)) => duration,
         ("rustc" | "cc", None) => 0,
@@ -45,6 +43,15 @@ fn prediction_priority(prediction: &ActionPrediction) -> u64 {
         // them ahead of the capped compiler tail.
         _ => u64::MAX,
     }
+}
+
+/// The compiler time an adapter recorded in a prediction's payload: a
+/// `compiler_duration_ns` number at the top level of a JSON object. An adapter
+/// that records none, or a payload that is not JSON, has none.
+pub(super) fn recorded_compiler_duration(prediction: &ActionPrediction) -> Option<u64> {
+    serde_json::from_str::<CompilerTiming>(&prediction.payload)
+        .ok()
+        .and_then(|timing| timing.0)
 }
 
 // Ranking only needs the timing field. The already-validated adapter payload
@@ -78,6 +85,71 @@ impl<'de> serde::Deserialize<'de> for CompilerTiming {
             }
         }
         deserializer.deserialize_map(TimingVisitor)
+    }
+}
+
+/// The prefetch group an adapter recorded in a prediction's payload, if any.
+///
+/// Read without knowing the adapter's payload schema, the same way the
+/// compiler timing is: only a `prefetch_group` string at the top level of a
+/// JSON object counts. Anything else, including a payload that is not JSON,
+/// has no group and is prefetched with the adapter's other ungrouped
+/// predictions.
+pub(super) fn prediction_prefetch_group(prediction: &ActionPrediction) -> Option<String> {
+    serde_json::from_str::<PrefetchGroup>(&prediction.payload)
+        .ok()
+        .and_then(|group| group.0)
+}
+
+/// A prefetched action is unusable because one object it names did not arrive.
+///
+/// It names the object, so that whoever reports the action can tell whether
+/// its absence has been accounted for.
+#[derive(Debug)]
+pub(super) struct PrefetchObjectMissing {
+    what: &'static str,
+    pub(super) digest: CacheDigest,
+}
+
+impl std::fmt::Display for PrefetchObjectMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.what)
+    }
+}
+
+impl std::error::Error for PrefetchObjectMissing {}
+
+struct PrefetchGroup(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for PrefetchGroup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct GroupVisitor;
+        impl<'de> serde::de::Visitor<'de> for GroupVisitor {
+            type Value = PrefetchGroup;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a prediction object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut group = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "prefetch_group" {
+                        group = match map.next_value::<serde_json::Value>()? {
+                            serde_json::Value::String(value) if !value.is_empty() => Some(value),
+                            _ => None,
+                        };
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(PrefetchGroup(group))
+            }
+        }
+        deserializer.deserialize_map(GroupVisitor)
     }
 }
 
@@ -184,7 +256,8 @@ impl CacheAgent {
             return;
         }
         self.stats.prefetch_runs.fetch_add(1, Ordering::Relaxed);
-        let _timer = AtomicDurationTimer::start(&self.stats.prefetch_duration_ns);
+        // Runs for different prefetch groups overlap; count that time once.
+        let _timer = self.stats.prefetch_duration.start();
         let actions = select_prefetch_actions(predictions);
         // One request per predicted action is the bulk of a prefetch's latency on
         // a large workspace, so ask for them together where the server allows it.
@@ -192,8 +265,9 @@ impl CacheAgent {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
-                self.note_remote_failure();
-                warn!("remote action batch lookup failed: {error}");
+                if self.note_remote_failure(&error) {
+                    warn!("remote action batch lookup failed: {error}");
+                }
             }
         }
         let mut actions = ranked_prefetch_actions(&actions).into_iter();
@@ -226,11 +300,12 @@ impl CacheAgent {
                 Ok(Ok(Some(action))) => resolved.push(action),
                 Ok(Ok(None)) => {}
                 Ok(Err(error)) => {
-                    self.note_remote_failure();
-                    warn!("remote action prefetch failed: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote action prefetch failed: {error}");
+                    }
                 }
                 Err(error) => {
-                    self.note_remote_failure();
+                    self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
                     warn!("remote action prefetch task failed: {error}");
                 }
             }
@@ -303,8 +378,9 @@ impl CacheAgent {
                     continue;
                 }
                 Err(error) => {
-                    self.note_remote_failure();
-                    warn!("remote action batch lookup failed: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote action batch lookup failed: {error}");
+                    }
                     answered = false;
                     continue;
                 }
@@ -435,11 +511,17 @@ impl CacheAgent {
                 top_level.insert(digest.clone(), ());
             }
         }
+        // What an unreachable remote kept from this prefetch, and what the
+        // remote no longer holds. The outage was reported when it was found
+        // and the session summary counts the absent blobs, so an action that
+        // is incomplete only for want of these is not reported again below.
+        let mut lost = BTreeSet::new();
         let mut verified = self
-            .fetch_remote_blobs(
+            .fetch_remote_blobs_noting_outage(
                 remote,
                 top_level.into_keys().collect(),
                 Some(&self.prefetch_transfers),
+                &mut lost,
             )
             .await;
 
@@ -461,6 +543,7 @@ impl CacheAgent {
                         queue_prefetch_digest(&verified, &mut next, metadata.stderr.clone());
                         rustc_metadata.insert(metadata_digest.clone(), metadata);
                     }
+                    Err(_) if lost.contains(metadata_digest) => {}
                     Err(error) => warn!(
                         "remote rustc action metadata prefetch failed for {}: {error}",
                         action.result.action.hash
@@ -495,8 +578,13 @@ impl CacheAgent {
                         for file in &directory.files {
                             queue_prefetch_digest(&verified, &mut next, file.digest.clone());
                             if next.len() >= MAX_PREFETCH_OBJECTS_PER_WAVE {
-                                self.flush_prefetch_digest_batch(remote, &mut verified, &mut next)
-                                    .await;
+                                self.flush_prefetch_digest_batch(
+                                    remote,
+                                    &mut verified,
+                                    &mut next,
+                                    &mut lost,
+                                )
+                                .await;
                             }
                         }
                         for child in &directory.directories {
@@ -512,12 +600,18 @@ impl CacheAgent {
                             }
                             queue_prefetch_digest(&verified, &mut next, child.digest.clone());
                             if next.len() >= MAX_PREFETCH_OBJECTS_PER_WAVE {
-                                self.flush_prefetch_digest_batch(remote, &mut verified, &mut next)
-                                    .await;
+                                self.flush_prefetch_digest_batch(
+                                    remote,
+                                    &mut verified,
+                                    &mut next,
+                                    &mut lost,
+                                )
+                                .await;
                             }
                         }
                         parsed_directories.insert(digest, directory);
                     }
+                    Err(_) if lost.contains(&digest) => {}
                     Err(error) => warn!(
                         "remote action output directory prefetch failed for {}: {error}",
                         digest.hash
@@ -528,7 +622,7 @@ impl CacheAgent {
                     break;
                 }
             }
-            self.flush_prefetch_digest_batch(remote, &mut verified, &mut next)
+            self.flush_prefetch_digest_batch(remote, &mut verified, &mut next, &mut lost)
                 .await;
             if following.is_empty() {
                 break;
@@ -544,6 +638,10 @@ impl CacheAgent {
                 &parsed_directories,
             ) {
                 Ok(()) => {
+                    // No hit sees the result before knowing where it came
+                    // from.
+                    let publication = self.publication_lock(&action.result.action);
+                    let _guard = publication.lock().await;
                     if let Err(error) = self.actions.store(&action.result) {
                         warn!(
                             "remote action prefetch could not publish {}: {error}",
@@ -551,6 +649,7 @@ impl CacheAgent {
                         );
                         continue;
                     }
+                    self.first_uses.published(&action.result.action);
                     self.pending_remote_actions
                         .lock()
                         .unwrap()
@@ -564,6 +663,10 @@ impl CacheAgent {
                         .prefetched_actions
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                Err(error)
+                    if error
+                        .downcast_ref::<PrefetchObjectMissing>()
+                        .is_some_and(|missing| lost.contains(&missing.digest)) => {}
                 Err(error) => warn!(
                     "remote action prefetch was incomplete for {}: {error}",
                     action.result.action.hash
@@ -577,14 +680,20 @@ impl CacheAgent {
         remote: &RemoteCacheClient,
         verified: &mut BTreeMap<CacheDigest, PathBuf>,
         pending: &mut BTreeMap<CacheDigest, ()>,
+        lost: &mut BTreeSet<CacheDigest>,
     ) {
         if pending.is_empty() {
             return;
         }
         let digests = std::mem::take(pending).into_keys().collect();
         verified.extend(
-            self.fetch_remote_blobs(remote, digests, Some(&self.prefetch_transfers))
-                .await,
+            self.fetch_remote_blobs_noting_outage(
+                remote,
+                digests,
+                Some(&self.prefetch_transfers),
+                lost,
+            )
+            .await,
         );
     }
 
@@ -593,6 +702,20 @@ impl CacheAgent {
         remote: &RemoteCacheClient,
         digests: Vec<CacheDigest>,
         prefetch_limit: Option<&tokio::sync::Semaphore>,
+    ) -> BTreeMap<CacheDigest, PathBuf> {
+        self.fetch_remote_blobs_noting_outage(remote, digests, prefetch_limit, &mut BTreeSet::new())
+            .await
+    }
+
+    /// Fetch `digests`, adding to `lost` those that did not arrive for a
+    /// reason that needs no further report: the remote cache is unreachable,
+    /// or no longer holds them.
+    pub(super) async fn fetch_remote_blobs_noting_outage(
+        &self,
+        remote: &RemoteCacheClient,
+        digests: Vec<CacheDigest>,
+        prefetch_limit: Option<&tokio::sync::Semaphore>,
+        lost: &mut BTreeSet<CacheDigest>,
     ) -> BTreeMap<CacheDigest, PathBuf> {
         let mut verified = BTreeMap::new();
         let mut missing = BTreeMap::new();
@@ -618,7 +741,9 @@ impl CacheAgent {
             Ok(Some(limits)) => Some(limits),
             Ok(None) => None,
             Err(error) => {
-                warn!("remote cache blob pack negotiation failed: {error}");
+                if !self.reported_as_unreachable(&error) {
+                    warn!("remote cache blob pack negotiation failed: {error}");
+                }
                 None
             }
         };
@@ -653,6 +778,12 @@ impl CacheAgent {
             match result {
                 Ok(path) => {
                     verified.insert(digest, path);
+                }
+                Err(error) if self.reported_as_unreachable(&error) => {
+                    lost.insert(digest);
+                }
+                Err(error) if self.noted_as_absent(&digest, &error) => {
+                    lost.insert(digest);
                 }
                 Err(error) => warn!(
                     "remote cache blob prefetch failed for {}: {error}",
@@ -742,7 +873,11 @@ impl CacheAgent {
             Ok(Some(pack)) => pack,
             Ok(None) => return Vec::new(),
             Err(error) => {
-                warn!("remote cache blob pack failed; falling back to individual blobs: {error}");
+                if !self.reported_as_unreachable(&error) {
+                    warn!(
+                        "remote cache blob pack failed; falling back to individual blobs: {error}"
+                    );
+                }
                 return Vec::new();
             }
         };
@@ -837,21 +972,33 @@ impl CacheAgent {
         rustc_metadata: &BTreeMap<CacheDigest, RustcMetadata>,
         directories: &BTreeMap<CacheDigest, CacheDirectory>,
     ) -> Result<()> {
+        let missing = |what: &'static str, digest: &CacheDigest| {
+            eyre::Report::new(PrefetchObjectMissing {
+                what,
+                digest: digest.clone(),
+            })
+        };
         if !verified.contains_key(&action.result.action) {
-            bail!("remote action descriptor is missing");
+            return Err(missing(
+                "remote action descriptor is missing",
+                &action.result.action,
+            ));
         }
         if let Some(metadata) = &action.result.metadata {
             if action.adapter == "rustc" {
                 let metadata = rustc_metadata
                     .get(metadata)
-                    .ok_or_else(|| eyre::eyre!("remote rustc action metadata is missing"))?;
+                    .ok_or_else(|| missing("remote rustc action metadata is missing", metadata))?;
                 for digest in [&metadata.stdout, &metadata.stderr] {
                     if !verified.contains_key(digest) {
-                        bail!("remote rustc action diagnostic blob is missing");
+                        return Err(missing(
+                            "remote rustc action diagnostic blob is missing",
+                            digest,
+                        ));
                     }
                 }
             } else if !verified.contains_key(metadata) {
-                bail!("remote action metadata is missing");
+                return Err(missing("remote action metadata is missing", metadata));
             }
         }
         let mut pending = action
@@ -870,10 +1017,13 @@ impl CacheAgent {
             }
             let directory = directories
                 .get(&digest)
-                .ok_or_else(|| eyre::eyre!("remote action output directory is missing"))?;
+                .ok_or_else(|| missing("remote action output directory is missing", &digest))?;
             for file in &directory.files {
                 if !verified.contains_key(&file.digest) {
-                    bail!("remote action output file is missing");
+                    return Err(missing(
+                        "remote action output file is missing",
+                        &file.digest,
+                    ));
                 }
             }
             pending.extend(

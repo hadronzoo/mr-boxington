@@ -7,6 +7,257 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0](https://github.com/jdx/mr-boxington/compare/v2.5.1...v2.6.0) - 2026-12-25
+
+### Added
+
+- *(rustc)* cache links that name GCC with `-C linker` ([#1375](https://github.com/jdx/mr-boxington/pull/1375))
+- *(incremental)* record why a compilation started without incremental state ([#1368](https://github.com/jdx/mr-boxington/pull/1368))
+- *(rustc)* cache builds that pass `-C linker-features=-lld` ([#1371](https://github.com/jdx/mr-boxington/pull/1371))
+- *(cache)* cache Linux links that select a linker with -B ([#1369](https://github.com/jdx/mr-boxington/pull/1369))
+- *(remote)* read a public S3 cache without AWS credentials ([#1359](https://github.com/jdx/mr-boxington/pull/1359))
+- *(incremental)* start a new checkout's first edit from carried state without storing edits ([#1353](https://github.com/jdx/mr-boxington/pull/1353))
+- *(incremental)* carry shared state to a checkout at another path ([#1319](https://github.com/jdx/mr-boxington/pull/1319))
+- *(scheduler)* measure compiler memory and CPU on Windows ([#1312](https://github.com/jdx/mr-boxington/pull/1312))
+- *(scheduler)* pause admissions on low memory on Windows ([#1314](https://github.com/jdx/mr-boxington/pull/1314))
+
+### Fixed
+
+- *(session)* keep other users out of temporary documentation directories ([#1384](https://github.com/jdx/mr-boxington/pull/1384))
+- *(cache)* keep restored files inside the output directory ([#1378](https://github.com/jdx/mr-boxington/pull/1378))
+- *(cache)* stop directory exports from deleting unrelated folders ([#1381](https://github.com/jdx/mr-boxington/pull/1381))
+- *(session)* keep other users out of the session directory ([#1380](https://github.com/jdx/mr-boxington/pull/1380))
+- *(remote)* send GITHUB_TOKEN only to ghcr.io ([#1379](https://github.com/jdx/mr-boxington/pull/1379))
+- *(cache)* stop restoring native-CPU and SQLx results where they are wrong ([#1370](https://github.com/jdx/mr-boxington/pull/1370))
+- *(rustc)* key Linux links by the linker the driver runs ([#1372](https://github.com/jdx/mr-boxington/pull/1372))
+- *(incremental)* keep a program's state when its asm! reads no file ([#1360](https://github.com/jdx/mr-boxington/pull/1360))
+- *(incremental)* keep a program's state when its build script output changes ([#1352](https://github.com/jdx/mr-boxington/pull/1352))
+- *(gc)* stop Windows builds from waiting for the automatic collector ([#1350](https://github.com/jdx/mr-boxington/pull/1350))
+- *(cc)* resolve each directory once when preparing the MSVC environment ([#1347](https://github.com/jdx/mr-boxington/pull/1347))
+- *(incremental)* keep private state for bypassed crates under eager and shared reuse ([#1346](https://github.com/jdx/mr-boxington/pull/1346))
+- *(cli)* say that cargo miri builds are not cached ([#1343](https://github.com/jdx/mr-boxington/pull/1343))
+- *(scheduler)* keep build scripts, libraries and failed compiles out of a program's first link ([#1341](https://github.com/jdx/mr-boxington/pull/1341))
+- *(scheduler)* stop concurrent first links of a program from exhausting memory ([#1340](https://github.com/jdx/mr-boxington/pull/1340))
+- *(incremental)* reuse carried codegen units in a checkout at another path ([#1337](https://github.com/jdx/mr-boxington/pull/1337))
+- *(cache)* restore aws-lc-sys paths as the receiving checkout's own on Windows ([#1333](https://github.com/jdx/mr-boxington/pull/1333))
+- *(incremental)* reuse carried state in another checkout despite remap flags ([#1331](https://github.com/jdx/mr-boxington/pull/1331))
+- *(gc)* recognize deleted checkouts when the cache is on another volume ([#1326](https://github.com/jdx/mr-boxington/pull/1326))
+- *(cache)* do not restore crates beside a proc macro they were not built against ([#1329](https://github.com/jdx/mr-boxington/pull/1329))
+- *(target)* seed --target build units when Cargo has tagged the triple directory ([#1325](https://github.com/jdx/mr-boxington/pull/1325))
+- *(cc)* keep the NDK compiler's own target in armv7 Android builds ([#1328](https://github.com/jdx/mr-boxington/pull/1328))
+- *(cli)* let cargo clippy --fix rewrite outputs restored from the cache ([#1315](https://github.com/jdx/mr-boxington/pull/1315))
+- *(cache)* rerun build scripts that embed an escaped checkout path in other checkouts ([#1320](https://github.com/jdx/mr-boxington/pull/1320))
+- *(rustc)* replace read-only restored outputs when a compilation bypasses the cache ([#1318](https://github.com/jdx/mr-boxington/pull/1318))
+- *(explain)* suggest share_workspace_root for C objects tied to the workspace ([#1316](https://github.com/jdx/mr-boxington/pull/1316))
+- *(cache)* reuse Windows links across console code pages ([#1313](https://github.com/jdx/mr-boxington/pull/1313))
+
+### Other
+
+- *(cache)* wait for identical workspace compiles in other checkouts ([#1321](https://github.com/jdx/mr-boxington/pull/1321))
+- *(rustc)* memoize invocation digests, path aliases, and empty private checks ([#1309](https://github.com/jdx/mr-boxington/pull/1309))
+- speed up ledger seeding, CAS verification, and cache restores ([#1308](https://github.com/jdx/mr-boxington/pull/1308))
+
+## [2.5.1](https://github.com/jdx/mr-boxington/compare/v2.5.0...v2.5.1) - 2026-12-21
+
+### Fixed
+
+- *(cli)* stop plain progress lines once cargo test finishes building ([#1296](https://github.com/jdx/mr-boxington/pull/1296))
+- *(cc)* skip automatic cl.exe discovery on Windows ARM64 ([#1298](https://github.com/jdx/mr-boxington/pull/1298))
+
+## [2.5.0](https://github.com/jdx/mr-boxington/compare/v2.4.0...v2.5.0) - 2026-12-20
+
+### Added
+
+- *(remote)* support opt-in zstd compression for S3 cache blobs ([#1293](https://github.com/jdx/mr-boxington/pull/1293))
+- *(rustc)* support checksum freshness, Linux split DWARF, and primary-only baselines ([#1284](https://github.com/jdx/mr-boxington/pull/1284))
+- *(cc)* cache C and C++ builds from a plain Windows shell by finding cl.exe ([#1262](https://github.com/jdx/mr-boxington/pull/1262))
+- *(cache-rustc)* cache Windows binaries that embed a build script icon or version resource ([#1259](https://github.com/jdx/mr-boxington/pull/1259))
+- *(cc)* map the workspace root for build-script C/C++ under share_workspace_root ([#1261](https://github.com/jdx/mr-boxington/pull/1261))
+- *(incremental)* keep state for opt-level 1 compiles on rustc 1.100 ([#1253](https://github.com/jdx/mr-boxington/pull/1253))
+
+### Fixed
+
+- *(cc)* preserve compiler family name in targeted shims for cc-rs fallback detection ([#1290](https://github.com/jdx/mr-boxington/pull/1290))
+- *(windows)* fall back to NTFS junction when managed target symlink lacks privilege ([#1295](https://github.com/jdx/mr-boxington/pull/1295))
+- *(windows)* unlink read-only outputs without unlocking cache blobs ([#1294](https://github.com/jdx/mr-boxington/pull/1294))
+- *(windows)* allow lld-link and rust-lld without Visual Studio ([#1292](https://github.com/jdx/mr-boxington/pull/1292))
+- *(cc)* ignore leftover archive temp files and match ZERO_AR_DATE case-insensitively on Windows ([#1289](https://github.com/jdx/mr-boxington/pull/1289))
+- *(gc)* keep build-server inputs under a budget and name other accounts' caches on a short disk ([#1272](https://github.com/jdx/mr-boxington/pull/1272))
+- *(cc)* keep MSVC build-script archives stable so a second Windows checkout hits ([#1266](https://github.com/jdx/mr-boxington/pull/1266))
+- *(cc)* make MSVC objects built by build scripts reproducible across checkouts ([#1260](https://github.com/jdx/mr-boxington/pull/1260))
+- *(cache)* share a library across clones when its build script watches git metadata ([#1270](https://github.com/jdx/mr-boxington/pull/1270))
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+- run lint and tests in parallel jobs and shard the slowest tests ([#1249](https://github.com/jdx/mr-boxington/pull/1249))
+
+## [2.4.0](https://github.com/jdx/mr-boxington/compare/v2.3.0...v2.4.0) - 2026-12-19
+
+### Added
+
+- *(build-server)* send dependency compiles before this machine fills up ([#1243](https://github.com/jdx/mr-boxington/pull/1243))
+- *(config)* cache inside a project's own rustc-wrapper with wrap_existing_wrapper ([#1241](https://github.com/jdx/mr-boxington/pull/1241))
+- *(cache)* cache Windows executables that export symbols with /EXPORT: ([#1240](https://github.com/jdx/mr-boxington/pull/1240))
+
+### Fixed
+
+- *(build-server)* report a missing sandbox ahead of a missing target ([#1244](https://github.com/jdx/mr-boxington/pull/1244))
+- *(build-server)* refuse cross-compiles for a target the server lacks ([#1236](https://github.com/jdx/mr-boxington/pull/1236))
+- *(shim)* fall back to rustup's Cargo when PATH has none ([#1242](https://github.com/jdx/mr-boxington/pull/1242))
+- *(build-server)* offload crates with credential-named Rust modules such as syn ([#1238](https://github.com/jdx/mr-boxington/pull/1238))
+
+## [2.3.0](https://github.com/jdx/mr-boxington/compare/v2.2.0...v2.3.0) - 2026-12-18
+
+### Added
+
+- *(build-server)* compile queued workspace libraries on another machine ([#1205](https://github.com/jdx/mr-boxington/pull/1205))
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(doctor)* warn on Windows that restores copy where cloning fails ([#1231](https://github.com/jdx/mr-boxington/pull/1231))
+- *(cache)* treat a harness = false test target as a native link ([#1229](https://github.com/jdx/mr-boxington/pull/1229))
+- *(gc)* remove lock files of deleted managed targets ([#1219](https://github.com/jdx/mr-boxington/pull/1219))
+- *(gc)* remove lookup records and build receipts of deleted workspaces ([#1218](https://github.com/jdx/mr-boxington/pull/1218))
+- *(cache)* cache native links that use rustc's bundled rust-lld on Windows ([#1210](https://github.com/jdx/mr-boxington/pull/1210))
+- *(scheduler)* charge compiles for the cores their codegen keeps busy ([#1204](https://github.com/jdx/mr-boxington/pull/1204))
+- *(cache)* say when a toolchain change is why nothing was looked up ([#1202](https://github.com/jdx/mr-boxington/pull/1202))
+- *(rustdoc)* stop cold mbx doc runs failing on the search index ([#1196](https://github.com/jdx/mr-boxington/pull/1196))
+- *(rustdoc)* key documentation only on what rustdoc reads ([#1192](https://github.com/jdx/mr-boxington/pull/1192))
+- *(cache)* keep shared S3 blobs from expiring early and miss quietly when one is gone ([#1190](https://github.com/jdx/mr-boxington/pull/1190))
+- *(cache)* key build-script environment values by digest ([#1193](https://github.com/jdx/mr-boxington/pull/1193))
+- stop restores in one checkout from recompiling another ([#1191](https://github.com/jdx/mr-boxington/pull/1191))
+
+### Other
+
+- stop a build-server note test failing on slow Windows runners ([#1230](https://github.com/jdx/mr-boxington/pull/1230))
+- *(rustdoc)* stop mbx doc rebuilding the search index once per crate ([#1199](https://github.com/jdx/mr-boxington/pull/1199))
+
+### Security
+
+- *(cache)* keep unshown environment values out of stored incremental state ([#1197](https://github.com/jdx/mr-boxington/pull/1197))
+- *(cache)* keep rustc environment values out of descriptors and dep-info ([#1195](https://github.com/jdx/mr-boxington/pull/1195))
+
+## [2.2.0](https://github.com/jdx/mr-boxington/compare/v2.1.0...v2.2.0) - 2026-12-16
+
+### Added
+
+- *(build-server)* compile queued dependencies on another machine ([#1181](https://github.com/jdx/mr-boxington/pull/1181))
+- *(gc)* bring the next sweep forward when the cache grows quickly ([#1183](https://github.com/jdx/mr-boxington/pull/1183))
+- *(explain)* explain misses that skipped the lookup, and compare with builds from CI ([#1174](https://github.com/jdx/mr-boxington/pull/1174))
+
+### Fixed
+
+- *(scheduler)* reserve nextest runs for the thread count in nextest.toml ([#1185](https://github.com/jdx/mr-boxington/pull/1185))
+- *(remote)* stop asking an s3:// remote that keeps timing out or failing ([#1173](https://github.com/jdx/mr-boxington/pull/1173))
+- *(cache)* show reuse of the checkout's own incremental state in the CI summary ([#1175](https://github.com/jdx/mr-boxington/pull/1175))
+- *(cc)* stop mbx updates from rebuilding crates that compile C ([#1170](https://github.com/jdx/mr-boxington/pull/1170))
+
+### Other
+
+- *(scheduler)* keep cores busy when several builds queue hundreds of compiles ([#1184](https://github.com/jdx/mr-boxington/pull/1184))
+- *(macos)* rewrite debug maps without re-signing the whole program ([#1179](https://github.com/jdx/mr-boxington/pull/1179))
+- *(cc)* stop reading every header twice after a cached C compile ([#1176](https://github.com/jdx/mr-boxington/pull/1176))
+
+## [2.1.0](https://github.com/jdx/mr-boxington/compare/v2.0.1...v2.1.0) - 2026-12-14
+
+### Added
+
+- *(incremental)* make the first edit after a local build as fast as later edits ([#1116](https://github.com/jdx/mr-boxington/pull/1116))
+
+### Fixed
+
+- *(settings)* refuse an invalid linker selector instead of writing it ([#1167](https://github.com/jdx/mr-boxington/pull/1167))
+- *(cargo)* keep the cache when a cargo run program has its own --config ([#1168](https://github.com/jdx/mr-boxington/pull/1168))
+- *(scheduler)* let a pinned build run beside a reservation that fits elsewhere ([#1159](https://github.com/jdx/mr-boxington/pull/1159))
+- *(cache)* keep source lines in macOS backtraces for cached links ([#1162](https://github.com/jdx/mr-boxington/pull/1162))
+- *(scheduler)* stop warning about compiler queueing shorter than 60 seconds ([#1158](https://github.com/jdx/mr-boxington/pull/1158))
+- *(remote)* stop a readable token file being reported unreadable as a build ends ([#1156](https://github.com/jdx/mr-boxington/pull/1156))
+- *(cargo)* keep the cache when --config sets a compiler wrapper ([#1163](https://github.com/jdx/mr-boxington/pull/1163))
+- *(cache)* let slow blob uploads finish instead of timing out ([#1160](https://github.com/jdx/mr-boxington/pull/1160))
+- *(cache)* reuse dependents when a proc macro's bytes differ between builds ([#1157](https://github.com/jdx/mr-boxington/pull/1157))
+- *(doctor)* stop warning about missing ar/ranlib on Windows MSVC ([#1155](https://github.com/jdx/mr-boxington/pull/1155))
+- *(cc)* reuse C objects that name only registry paths across checkouts ([#1151](https://github.com/jdx/mr-boxington/pull/1151))
+- *(gc)* keep a CI job's unexported results when the disk runs low ([#1121](https://github.com/jdx/mr-boxington/pull/1121))
+- *(gc)* stop a checkout whose Cargo.lock never opens from blocking collection ([#1130](https://github.com/jdx/mr-boxington/pull/1130))
+- *(pretty)* stop blank lines and raw JSON in Windows interactive builds ([#1133](https://github.com/jdx/mr-boxington/pull/1133))
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+- *(scheduler)* show progress and queue positions during build waits ([#1125](https://github.com/jdx/mr-boxington/pull/1125))
+- *(gc)* stop evicting the whole cache on disks smaller than 5 GiB ([#1120](https://github.com/jdx/mr-boxington/pull/1120))
+- *(scheduler)* let tests waiting on a lock give back all their cores ([#1113](https://github.com/jdx/mr-boxington/pull/1113))
+
+## [2.0.1](https://github.com/jdx/mr-boxington/compare/v2.0.0...v2.0.1) - 2026-12-06
+
+### Fixed
+
+- *(incremental)* restore shared incremental state under the newest nightly rustc ([#1108](https://github.com/jdx/mr-boxington/pull/1108))
+- *(tui)* stop mbx tui rewriting session lock files on Windows ([#1106](https://github.com/jdx/mr-boxington/pull/1106))
+- *(cc)* cache C compilations started from a git hook on macOS, where CPATH is set ([#1101](https://github.com/jdx/mr-boxington/pull/1101))
+- *(build-script)* run build scripts after rust-cache restores the target directory ([#1099](https://github.com/jdx/mr-boxington/pull/1099))
+- *(target)* stop copied build scripts pointing at an mbx binary that is not there ([#1093](https://github.com/jdx/mr-boxington/pull/1093))
+- *(rustc)* rebuild crates when the Apple deployment target changes ([#1089](https://github.com/jdx/mr-boxington/pull/1089))
+
+### Other
+
+- *(build-script)* start Windows build scripts through a small launcher ([#1095](https://github.com/jdx/mr-boxington/pull/1095))
+- *(windows)* ask the Visual Studio installer for the MSVC tools once per build ([#1102](https://github.com/jdx/mr-boxington/pull/1102))
+- *(target)* reuse Cargo's compiler probe answers in a new checkout ([#1100](https://github.com/jdx/mr-boxington/pull/1100))
+- *(incremental)* skip packing carried state in CI jobs with a read-only remote ([#1098](https://github.com/jdx/mr-boxington/pull/1098))
+
+## [2.0.0](https://github.com/jdx/mr-boxington/compare/v1.32.0...v2.0.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+- *(targets)* remove build units of replaced dependency versions sooner ([#1079](https://github.com/jdx/mr-boxington/pull/1079))
+- *(stats)* split cache hits by local and remote and record compiler CPU time ([#1068](https://github.com/jdx/mr-boxington/pull/1068))
+- *(cache)* prefetch only the predictions of the profile being built ([#1062](https://github.com/jdx/mr-boxington/pull/1062))
+
+### Fixed
+
+- *(shim)* stop falling back to ra-jit when blaze is not installed ([#1088](https://github.com/jdx/mr-boxington/pull/1088))
+- *(cache)* rerun build scripts whose external link directory is gone ([#1087](https://github.com/jdx/mr-boxington/pull/1087))
+- *(cache)* leave CARGO_INCREMENTAL alone when deferring to another RUSTC_WRAPPER ([#1085](https://github.com/jdx/mr-boxington/pull/1085))
+- *(cc)* run clang in cl mode through a clang-cl alias of the shim ([#1080](https://github.com/jdx/mr-boxington/pull/1080))
+- *(build-script)* rerun commit-embedding scripts when git cannot open the repository ([#1074](https://github.com/jdx/mr-boxington/pull/1074))
+- *(build-script)* rerun scripts that embed the commit hash when HEAD changes ([#1071](https://github.com/jdx/mr-boxington/pull/1071))
+- *(cache)* restore binaries as writable files instead of read-only links to the cache ([#1070](https://github.com/jdx/mr-boxington/pull/1070))
+- *(cache)* stop asking a remote cache that is unreachable ([#1065](https://github.com/jdx/mr-boxington/pull/1065))
+- *(build-script)* reuse results that embed only CARGO_HOME in other checkouts ([#1059](https://github.com/jdx/mr-boxington/pull/1059))
+
+### Other
+
+- *(cache)* reuse compilations with native directory aliases ([#1077](https://github.com/jdx/mr-boxington/pull/1077))
+
+## [1.32.0](https://github.com/jdx/mr-boxington/compare/v1.31.0...v1.32.0) - 2026-12-01
+
+### Added
+
+- *(scheduler)* give back test cores a running test is not using ([#1036](https://github.com/jdx/mr-boxington/pull/1036))
+- *(target)* remove test binaries a newer build replaced ([#1035](https://github.com/jdx/mr-boxington/pull/1035))
+
+### Fixed
+
+- *(scheduler)* stop pausing compiles for other cgroups' memory-limit stalls ([#1060](https://github.com/jdx/mr-boxington/pull/1060))
+- *(remote)* skip uploads and warn when the cache server predates an action schema ([#1050](https://github.com/jdx/mr-boxington/pull/1050))
+- *(build-script)* run build scripts after CI restores target/ at another path ([#1046](https://github.com/jdx/mr-boxington/pull/1046))
+- *(remote)* report S3 throttling in doctor and honor Retry-After ([#1045](https://github.com/jdx/mr-boxington/pull/1045))
+- *(linker)* cache macOS links built against a Nix store SDK ([#1042](https://github.com/jdx/mr-boxington/pull/1042))
+- *(incremental)* compile tests and binaries whose link bypasses the cache incrementally ([#1041](https://github.com/jdx/mr-boxington/pull/1041))
+- *(scheduler)* stop nextest runs inside mbx reserve from waiting on their own lease ([#1040](https://github.com/jdx/mr-boxington/pull/1040))
+- *(cache)* cache Rust builds that use Nix store paths ([#1028](https://github.com/jdx/mr-boxington/pull/1028))
+- *(config)* honor XDG_CONFIG_HOME on macOS ([#1027](https://github.com/jdx/mr-boxington/pull/1027))
+- *(cli)* stop cargo run passing --message-format to the program ([#1024](https://github.com/jdx/mr-boxington/pull/1024))
+- *(linker)* use workspace policy for wasm-pack builds that set CARGO_BUILD_TARGET ([#1022](https://github.com/jdx/mr-boxington/pull/1022))
+- *(session)* fall back to FIFO transport when TMPDIR is too long for a socket ([#1023](https://github.com/jdx/mr-boxington/pull/1023))
+- *(deps)* update rust crate jiff to v1 ([#1018](https://github.com/jdx/mr-boxington/pull/1018))
+- *(scheduler)* size a shared pool from the machine, not each container ([#965](https://github.com/jdx/mr-boxington/pull/965))
+- *(cargo)* stop recursive explicit mbx wrappers ([#977](https://github.com/jdx/mr-boxington/pull/977))
+- *(gc)* count writes inside a target directory as use, and leave an empty directory when collecting one ([#981](https://github.com/jdx/mr-boxington/pull/981))
+
 ## [1.31.0](https://github.com/jdx/mr-boxington/compare/v1.30.0...v1.31.0) - 2026-11-24
 
 ### Added

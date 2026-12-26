@@ -32,6 +32,7 @@ use eyre::{Result, bail, eyre};
 use log::warn;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -42,26 +43,36 @@ mod client;
 mod imds;
 mod local;
 mod path_mapping;
+pub mod prefix_coding;
+mod reachability;
 mod remote_http;
+mod remote_oci;
 mod remote_s3;
 mod shared_file;
 mod sigv4;
+mod stall;
+mod upload_timer;
 mod uploads;
 
 pub use action_slot::ActionSlot;
 pub use agent::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRemoteCache,
-    AgentRequest, AgentResponse, AgentStats, CacheAgent, CompileMetadata, CompilerStats,
-    FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
-    FileSnapshot, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState, RecordedFileDigest,
-    RestoreStats, ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file,
-    digest_file_validated, is_task_identity, merge_task_action_predictions, task_manifest_actions,
+    AgentRequest, AgentResponse, AgentStats, COMPILATION_RECORDED, COMPILATION_UNCONSULTED,
+    CacheAgent, CompilationRecord, CompileMetadata, CompilerStats, FileDigestCache,
+    FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity, FileSnapshot,
+    HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
+    RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
+    ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
+    decode_task_manifest_bin, digest_file, digest_file_validated, encode_task_manifest_bin,
+    generation_task_identity, is_task_identity, merge_task_action_predictions, read_task_manifest,
+    task_manifest_actions, task_manifest_exists, write_task_manifest,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};
 pub use local::{
     ACTION_CONFLICT_MESSAGE, ActionStoreOutcome, CapturedOutput, LocalActionCache, LocalCas,
-    USE_REFRESH, read_untouched, record_file_use,
+    STORE_SPACE_REFUSED_MESSAGE, SpaceReserve, StoreSpaceRefused, USE_REFRESH, read_untouched,
+    record_file_use,
 };
 pub use mbx_cache_protocol::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
@@ -80,15 +91,77 @@ pub use path_mapping::{
     PathAliases, PathMapping, PathNormalizationError, normalize_mapped_path,
     normalize_resolved_mapped_path, normalize_resolved_mapped_path_with, resolve_path_mappings,
 };
+pub use reachability::{is_remote_unreachable, was_skipped_as_unreachable};
 use remote_http::HttpRemoteCache;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use remote_http::fuzz_decode_blob_pack;
 pub(crate) use remote_http::{BlobPackLimits, blob_pack_chunk};
+use remote_oci::OciRemoteCache;
+pub use remote_oci::{OciRemoteCacheConfig, parse_oci_url, reject_oci_parent_segments};
 use remote_s3::S3RemoteCache;
-pub use remote_s3::{S3ConditionalWrites, S3RemoteCacheConfig};
+pub use remote_s3::{
+    DEFAULT_S3_COMPRESSION_LEVEL, MAX_S3_COMPRESSION_LEVEL, MIN_S3_COMPRESSION_LEVEL,
+    S3Compression, S3ConditionalWrites, S3RemoteCacheConfig, validate_s3_compression_level,
+};
 pub use shared_file::{clone_or_copy, open_shared_lock, shared_tempfile_builder};
 pub use sigv4::S3Credentials;
+
+/// The directory, at the root of a result's output tree, holding the record
+/// of the incremental state the compile finished with.
+///
+/// It holds one file, [`INCREMENTAL_STATE_RECORD`]: where and by what the
+/// state was recorded, and the digest of the packed state. The packed state
+/// is an ordinary stored object that no tree names, so a result's tree is
+/// complete whether or not its packed state is present, and a store or
+/// remote that lacks it still serves the result.
+///
+/// The directory is not an output. Prefetch and a hit fetch it like any other
+/// part of the tree, but restoring a result never writes it into the target
+/// directory. The leading dot keeps it from colliding with anything a
+/// compiler names, and an output tree lists compiler outputs as files, never
+/// as directories.
+pub const INCREMENTAL_STATE_DIRECTORY: &str = ".mbx-incremental-state";
+
+/// The one file in [`INCREMENTAL_STATE_DIRECTORY`].
+pub const INCREMENTAL_STATE_RECORD: &str = "state.json";
+
+/// Whether a child of the directory at `parent` is left out of what a
+/// restore writes: [`INCREMENTAL_STATE_DIRECTORY`] at the root of an output
+/// tree.
+pub fn is_incremental_state_entry(parent_is_output_root: bool, child: &CacheDirectoryNode) -> bool {
+    parent_is_output_root && child.name == INCREMENTAL_STATE_DIRECTORY
+}
+
+/// The packed incremental state named by the state record in an output tree
+/// rooted at `root`, read through `read`.
+///
+/// This decides which object, besides a result's tree, belongs with the
+/// result: stores walking what a result reaches add it when they hold it and
+/// skip it otherwise. Anything missing or unreadable along the way, and a
+/// record naming no packed state, gives `None`.
+pub fn incremental_state_object(
+    root: &CacheDirectory,
+    mut read: impl FnMut(&CacheDigest) -> Option<Vec<u8>>,
+) -> Option<CacheDigest> {
+    #[derive(Deserialize)]
+    struct Record {
+        #[serde(default)]
+        packed_state: Option<CacheDigest>,
+    }
+    let child = root
+        .directories
+        .iter()
+        .find(|child| child.name == INCREMENTAL_STATE_DIRECTORY)?;
+    let directory: CacheDirectory = serde_json::from_slice(&read(&child.digest)?).ok()?;
+    let record = directory
+        .files
+        .iter()
+        .find(|file| file.name == INCREMENTAL_STATE_RECORD)?;
+    serde_json::from_slice::<Record>(&read(&record.digest)?)
+        .ok()?
+        .packed_state
+}
 /// Cap the JSON bodies a remote cache can hand back. Blob downloads are bounded
 /// by the size their digest promises, but action results and manifests carry no
 /// such claim, so without an explicit ceiling a hostile or broken server can
@@ -178,7 +251,9 @@ pub struct RemoteCacheConfig {
     pub oidc_audience: Option<String>,
     /// Maximum time allowed to establish a connection.
     pub connect_timeout: Duration,
-    /// Maximum time without response progress for ordinary requests.
+    /// Maximum time without progress: without response data for ordinary
+    /// requests, and without the server taking more of the body or answering
+    /// for blob uploads.
     pub read_timeout: Duration,
     /// Deadline for one blob download, spanning every retry attempt and the
     /// backoff between them rather than bounding a single attempt.
@@ -254,6 +329,12 @@ pub enum ManifestPutOutcome {
     Stored,
     /// The supplied entity-tag precondition did not match.
     PreconditionFailed,
+    /// The store does not implement the precondition, or this session has
+    /// already found that out, and nothing was written.
+    ///
+    /// Re-read the manifest, merge, and write it with
+    /// [`RemoteCacheClient::put_action_manifest_unconditionally`].
+    ConditionsUnsupported,
 }
 
 /// A client for a remote mbx cache.
@@ -277,6 +358,7 @@ pub struct RemoteCacheClient {
 enum Backend {
     Http(HttpRemoteCache),
     S3(S3RemoteCache),
+    Oci(OciRemoteCache),
 }
 
 impl RemoteCacheClient {
@@ -296,10 +378,11 @@ impl RemoteCacheClient {
     /// them for the rest of the session rather than failing the build.
     ///
     /// `Duration::ZERO` keeps reading however long the remote takes to fail.
-    /// Has no effect on an S3 backend, which has no such deadline to repeat.
     pub fn with_read_stall_budget(mut self, budget: Duration) -> Self {
-        if let Backend::Http(client) = &mut self.backend {
-            client.set_read_stall_budget(budget);
+        match &mut self.backend {
+            Backend::Http(client) => client.set_read_stall_budget(budget),
+            Backend::S3(store) => store.set_read_stall_budget(budget),
+            Backend::Oci(store) => store.set_read_stall_budget(budget),
         }
         self
     }
@@ -313,10 +396,11 @@ impl RemoteCacheClient {
     /// Uploads are best effort, so abandoning them never fails the build.
     ///
     /// `Duration::ZERO` keeps uploading however long the remote takes to fail.
-    /// Has no effect on an S3 backend.
     pub fn with_write_stall_budget(mut self, budget: Duration) -> Self {
-        if let Backend::Http(client) = &mut self.backend {
-            client.set_write_stall_budget(budget);
+        match &mut self.backend {
+            Backend::Http(client) => client.set_write_stall_budget(budget),
+            Backend::S3(store) => store.set_write_stall_budget(budget),
+            Backend::Oci(store) => store.set_write_stall_budget(budget),
         }
         self
     }
@@ -326,17 +410,45 @@ impl RemoteCacheClient {
     pub fn writes_abandoned(&self) -> bool {
         match &self.backend {
             Backend::Http(client) => client.writes_abandoned(),
-            Backend::S3(_) => false,
+            Backend::S3(store) => store.writes_abandoned(),
+            Backend::Oci(store) => store.writes_abandoned(),
+        }
+    }
+
+    /// Whether requests are being skipped because the remote cannot be reached.
+    ///
+    /// A few connections in a row that could not be opened, with no response
+    /// between them, make the remote unreachable. Until it answers a background
+    /// probe, every operation on this client fails at once with an error
+    /// [`is_remote_unreachable`] recognises, instead of each being sent and
+    /// retried against a server that is not there. This is reported once, when
+    /// it happens and when it ends.
+    pub fn is_unreachable(&self) -> bool {
+        match &self.backend {
+            Backend::Http(client) => client.is_unreachable(),
+            Backend::S3(store) => store.is_unreachable(),
+            Backend::Oci(store) => store.is_unreachable(),
         }
     }
 
     /// Construct a client backed directly by an S3-compatible object store.
     ///
     /// The store answers the same lookups a cache server does, without the
-    /// extensions built on top of the protocol. See [`S3RemoteCacheConfig`].
+    /// extensions built on top of the protocol. Without credentials in `config`
+    /// the client only reads. See [`S3RemoteCacheConfig`].
     pub fn new_s3(config: S3RemoteCacheConfig) -> Result<Self> {
         Ok(Self {
             backend: Backend::S3(S3RemoteCache::new(config)?),
+        })
+    }
+
+    /// Construct a client backed by an OCI registry.
+    ///
+    /// The registry answers the same lookups a cache server does, without the
+    /// extensions built on top of the protocol. See [`OciRemoteCacheConfig`].
+    pub fn new_oci(config: OciRemoteCacheConfig) -> Result<Self> {
+        Ok(Self {
+            backend: Backend::Oci(OciRemoteCache::new(config)?),
         })
     }
 
@@ -368,6 +480,34 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.check_connection().await,
             Backend::S3(store) => store.check_connection().await,
+            Backend::Oci(store) => store.check_connection().await,
+        }
+    }
+
+    /// The newest action descriptor schema the service accepts, per action kind.
+    ///
+    /// Taken from the service's capability advertisement. An empty map means
+    /// the service advertises no schemas, as an object store never does, which
+    /// says nothing about what it accepts.
+    pub async fn action_schemas(&self) -> Result<BTreeMap<String, u8>> {
+        match &self.backend {
+            Backend::Http(client) => client.action_schemas().await,
+            Backend::S3(_) | Backend::Oci(_) => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Whether to publish a `kind` action described with schema `schema`.
+    ///
+    /// `false` when the service advertises an older schema for `kind`, which it
+    /// would reject. The first refusal for a kind in a session is logged.
+    ///
+    /// An error is the upload not being sent, because asking the service is
+    /// what showed it to be unreachable.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> Result<bool> {
+        match &self.backend {
+            Backend::Http(client) => client.accepts_action_schema(kind, schema).await,
+            // An object store stores whatever it is given.
+            Backend::S3(_) | Backend::Oci(_) => Ok(true),
         }
     }
 
@@ -384,6 +524,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_blob_pack(digests, staging_dir).await,
             Backend::S3(store) => store.get_blob_pack(digests, staging_dir).await,
+            Backend::Oci(store) => store.get_blob_pack(digests, staging_dir).await,
         }
     }
 
@@ -404,6 +545,11 @@ impl RemoteCacheClient {
                     .get_blob_pack_with_limit(digests, staging_dir, max_bytes)
                     .await
             }
+            Backend::Oci(store) => {
+                store
+                    .get_blob_pack_with_limit(digests, staging_dir, max_bytes)
+                    .await
+            }
         }
     }
 
@@ -411,7 +557,7 @@ impl RemoteCacheClient {
     pub(crate) async fn blob_pack_limits(&self) -> Result<Option<BlobPackLimits>> {
         match &self.backend {
             Backend::Http(client) => client.blob_pack_limits().await,
-            Backend::S3(_) => Ok(None),
+            Backend::S3(_) | Backend::Oci(_) => Ok(None),
         }
     }
 
@@ -423,6 +569,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_action_result(action).await,
             Backend::S3(store) => store.get_action_result(action).await,
+            Backend::Oci(store) => store.get_action_result(action).await,
         }
     }
 
@@ -433,6 +580,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.action_batch_limit().await,
             Backend::S3(store) => store.action_batch_limit().await,
+            Backend::Oci(store) => store.action_batch_limit().await,
         }
     }
 
@@ -449,6 +597,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_action_results(actions).await,
             Backend::S3(store) => store.get_action_results(actions).await,
+            Backend::Oci(store) => store.get_action_results(actions).await,
         }
     }
 
@@ -457,6 +606,23 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_action_result(result).await,
             Backend::S3(store) => store.put_action_result(result).await,
+            Backend::Oci(store) => store.put_action_result(result).await,
+        }
+    }
+
+    /// Publish a result over one of `broken`, which can no longer be restored.
+    ///
+    /// A bucket keeps the first record written for an action unless told to
+    /// overwrite it. A server is sent the result as usual and decides.
+    pub(crate) async fn replace_action_result(
+        &self,
+        result: &RemoteActionResult,
+        broken: &[RemoteActionResult],
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::Http(client) => client.put_action_result(result).await,
+            Backend::S3(store) => store.replace_action_result(result, broken).await,
+            Backend::Oci(store) => store.replace_action_result(result, broken).await,
         }
     }
 
@@ -470,7 +636,7 @@ impl RemoteCacheClient {
     ) -> Result<Option<ActionPromiseState>> {
         match &self.backend {
             Backend::Http(client) => client.join_action_promise(invocation, adapter).await,
-            Backend::S3(_) => Ok(None),
+            Backend::S3(_) | Backend::Oci(_) => Ok(None),
         }
     }
 
@@ -484,7 +650,7 @@ impl RemoteCacheClient {
     ) -> Result<bool> {
         match &self.backend {
             Backend::Http(client) => client.complete_action_promise(invocation, completion).await,
-            Backend::S3(_) => Ok(false),
+            Backend::S3(_) | Backend::Oci(_) => Ok(false),
         }
     }
 
@@ -496,6 +662,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_action_manifest(key).await,
             Backend::S3(store) => store.get_action_manifest(key).await,
+            Backend::Oci(store) => store.get_action_manifest(key).await,
         }
     }
 
@@ -509,6 +676,52 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_action_manifest(key, bytes, expected_etag).await,
             Backend::S3(store) => store.put_action_manifest(key, bytes, expected_etag).await,
+            Backend::Oci(store) => store.put_action_manifest(key, bytes, expected_etag).await,
+        }
+    }
+
+    /// Whether a manifest update is guarded by the entity tag it was read with.
+    ///
+    /// When it is not, another writer can replace the manifest between a read
+    /// and the write that follows it, so a caller should read as close to its
+    /// write as it can.
+    pub fn manifest_writes_are_conditional(&self) -> bool {
+        match &self.backend {
+            Backend::Http(_) => true,
+            Backend::S3(store) => store.manifest_writes_are_conditional(),
+            Backend::Oci(store) => store.manifest_writes_are_conditional(),
+        }
+    }
+
+    /// Store a task action manifest without a precondition.
+    ///
+    /// Only for a store whose manifest writes are not conditional, or one that
+    /// answered [`ManifestPutOutcome::ConditionsUnsupported`]. `manifest`
+    /// produces the bytes for each attempt, including retries, so it should
+    /// re-read and merge the current manifest each time it is called.
+    pub async fn put_action_manifest_unconditionally<F, Fut>(
+        &self,
+        key: &CacheDigest,
+        manifest: F,
+    ) -> Result<()>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
+        match &self.backend {
+            Backend::Http(_) => {
+                bail!("the HTTP remote cache does not take unconditional manifest writes")
+            }
+            Backend::S3(store) => {
+                store
+                    .put_action_manifest_unconditionally(key, manifest)
+                    .await
+            }
+            Backend::Oci(store) => {
+                store
+                    .put_action_manifest_unconditionally(key, manifest)
+                    .await
+            }
         }
     }
 
@@ -521,6 +734,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_blob(digest, media_type).await,
             Backend::S3(store) => store.get_blob(digest, media_type).await,
+            Backend::Oci(store) => store.get_blob(digest, media_type).await,
         }
     }
 
@@ -533,6 +747,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_blob_file(digest, staging_dir).await,
             Backend::S3(store) => store.get_blob_file(digest, staging_dir).await,
+            Backend::Oci(store) => store.get_blob_file(digest, staging_dir).await,
         }
     }
 
@@ -543,6 +758,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.blob_pack_upload_limits().await,
             Backend::S3(store) => store.blob_pack_upload_limits().await,
+            Backend::Oci(store) => store.blob_pack_upload_limits().await,
         }
     }
 
@@ -557,6 +773,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_blob_pack(uploads).await,
             Backend::S3(store) => store.put_blob_pack(uploads).await,
+            Backend::Oci(store) => store.put_blob_pack(uploads).await,
         }
     }
 
@@ -565,6 +782,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_blob(upload).await,
             Backend::S3(store) => store.put_blob(upload).await,
+            Backend::Oci(store) => store.put_blob(upload).await,
         }
     }
 }
@@ -579,6 +797,17 @@ async fn read_bounded_json(response: reqwest::Response, what: &str) -> Result<Ve
 }
 
 async fn read_json_within(response: reqwest::Response, what: &str, limit: u64) -> Result<Vec<u8>> {
+    read_json_idle(response, what, limit, Duration::MAX).await
+}
+
+/// [`read_json_within`] that also fails once the body sends nothing for `idle`,
+/// for a response from a client without a read timeout.
+async fn read_json_idle(
+    response: reqwest::Response,
+    what: &str,
+    limit: u64,
+    idle: Duration,
+) -> Result<Vec<u8>> {
     if let Some(length) = response.content_length()
         && length > limit
     {
@@ -586,7 +815,13 @@ async fn read_json_within(response: reqwest::Response, what: &str, limit: u64) -
     }
     let mut response = response;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
+        .await
+        .map_err(|_| {
+            eyre::Report::new(TransientRequest::Other("the response stopped arriving"))
+                .wrap_err(format!("remote cache {what} sent nothing for {idle:?}"))
+        })??
+    {
         if bytes.len() as u64 + chunk.len() as u64 > limit {
             bail!("remote cache {what} exceeded the {limit} byte limit");
         }
@@ -668,17 +903,139 @@ fn is_dns_error(error: &(dyn std::error::Error + 'static)) -> bool {
 /// concurrent conditional write to the same key is in flight, and asks that it
 /// be retried -- attaches this instead of teaching that function about it.
 #[derive(Debug)]
-pub(crate) struct TransientRequest(pub(crate) &'static str);
+pub(crate) enum TransientRequest {
+    Other(&'static str),
+    /// A concurrent conditional write to the same key, which says another
+    /// writer got there first, not that the remote is unhealthy.
+    Conflict,
+    S3 {
+        throttled: bool,
+        retry_after: Option<Duration>,
+    },
+    /// A registry asked to be retried. `throttled` is HTTP 429.
+    Registry {
+        throttled: bool,
+        retry_after: Option<Duration>,
+    },
+}
+
+/// The remote cache does not hold a blob it was asked for.
+///
+/// Expected once a bucket or server has expired a blob that a result still
+/// names, which costs that result and nothing else.
+#[derive(Debug)]
+pub(crate) struct RemoteBlobAbsent;
+
+impl std::fmt::Display for RemoteBlobAbsent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the remote cache does not hold this blob")
+    }
+}
+
+/// Whether a remote request failed because the server rate limited it.
+///
+/// S3 throttling is reported as HTTP 429 or HTTP 503 with the `SlowDown` code.
+pub fn is_remote_throttled(error: &eyre::Report) -> bool {
+    matches!(
+        error.downcast_ref::<TransientRequest>(),
+        Some(
+            TransientRequest::S3 {
+                throttled: true,
+                ..
+            } | TransientRequest::Registry {
+                throttled: true,
+                ..
+            },
+        )
+    ) || error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(
+                TransientRequest::S3 {
+                    throttled: true,
+                    ..
+                } | TransientRequest::Registry {
+                    throttled: true,
+                    ..
+                }
+            )
+        ) || source
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+    })
+}
+
+/// Whether an OCI registry answered 429. Only registries pause every request
+/// on it; S3 keeps its per-request retry accounting.
+/// Whether the error came from an OCI registry, not S3 or the cache server.
+pub(crate) fn is_registry_error(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry { .. })
+        )
+    })
+}
+
+pub(crate) fn is_registry_throttled(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry {
+                throttled: true,
+                ..
+            })
+        )
+    })
+}
 
 impl std::fmt::Display for TransientRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.0)
+        formatter.write_str(match self {
+            Self::Other(message) => message,
+            Self::Conflict => "conditional request conflict",
+            Self::S3 { .. } | Self::Registry { .. } => "the store asked to be retried",
+        })
     }
 }
 
 impl std::error::Error for TransientRequest {}
 
+/// How long the remote asked to be left alone before a failed request is
+/// tried again, from a `Retry-After` header on a throttled or unavailable S3
+/// response.
+pub(crate) fn requested_retry_wait(error: &eyre::Report) -> Option<Duration> {
+    match error.downcast_ref::<TransientRequest>() {
+        Some(
+            TransientRequest::S3 {
+                retry_after: Some(retry_after),
+                ..
+            }
+            | TransientRequest::Registry {
+                retry_after: Some(retry_after),
+                ..
+            },
+        ) => Some(*retry_after),
+        _ => None,
+    }
+}
+
+/// Whether a remote write failed because a concurrent conditional write to the
+/// same key won the race. It is retried like any transient failure, but says
+/// nothing about the remote's health.
+pub(crate) fn is_write_conflict(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|source| matches!(source.downcast_ref(), Some(TransientRequest::Conflict)))
+}
+
 pub(crate) fn is_transient(error: &eyre::Report) -> bool {
+    // The connection failure underneath is transient, but the remote has been
+    // found unreachable, and another attempt would only be refused.
+    if is_remote_unreachable(error) {
+        return false;
+    }
     // An unavailable hostname is a deterministic configuration error. reqwest
     // categorizes it as a connect error, but retrying only delays the diagnosis.
     if is_dns_error(error.as_ref()) {
@@ -701,27 +1058,159 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     })
 }
 
-async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, mut operation: F) -> Result<T>
+/// Most retries one request spends on 429s once its ordinary retries are used.
+const MAX_THROTTLED_RETRIES: u32 = 100;
+/// The longest one throttled retry of a request without a stall budget sleeps,
+/// and the most such a request sleeps in all.
+const MAX_UNBUDGETED_THROTTLE_WAIT: Duration = Duration::from_secs(30);
+const MAX_UNBUDGETED_THROTTLE_TOTAL: Duration = Duration::from_secs(300);
+
+async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_async_within(None, verb, url, retries, operation).await
+}
+
+/// [`retry_async`], charging any wait the remote asks for before a retry
+/// (`Retry-After`) against `budget`.
+///
+/// The wait is charged only when a retry follows, since only then is it slept
+/// out. A store that asks for longer than the budget has left thereby spends
+/// it at once, and the operation is abandoned instead of holding the build
+/// open for the wait. A conflicting conditional write is not charged.
+async fn retry_async_within<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(budget, budget.is_some(), verb, url, retries, operation).await
+}
+
+/// [`retry_async`] for a request that shares a registry's throttle pause but
+/// not its upload budget: a 429 does not use up its ordinary retries.
+async fn retry_async_throttled<F, Fut, T>(
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(None, true, verb, url, retries, operation).await
+}
+
+async fn retry_with<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    extend_throttled: bool,
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    mut operation: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
     let mut delays = retry_delays(retries);
     let mut attempt = 1;
+    let mut failed_attempt = None;
+    let mut throttled_retries = 0u32;
+    let mut throttled_wait = Duration::ZERO;
     loop {
         let started_at = Instant::now();
         match operation().await {
             Ok(value) => return Ok(value),
             Err(error) if is_transient(&error) => {
-                let Some(delay) = delays.next() else {
-                    return Err(error);
+                // A throttling registry is busy, not failing: its pauses are
+                // bounded by the stall budget's throttle allowance, so they do
+                // not use up the retries meant for ordinary failures.
+                let throttled = extend_throttled && is_registry_throttled(&error);
+                throttled_retries += u32::from(throttled);
+                let delay = if throttled {
+                    if throttled_retries > MAX_THROTTLED_RETRIES {
+                        return Err(error);
+                    }
+                    Duration::from_millis(200)
+                } else {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    delay
+                };
+                let requested = requested_retry_wait(&error);
+                if let (Some(budget), Some(wait)) = (budget, requested)
+                    && !is_write_conflict(&error)
+                    && !is_registry_throttled(&error)
+                {
+                    budget.charge(wait);
+                    budget.check()?;
+                }
+                let delay = match requested {
+                    Some(retry_after) => delay.max(retry_after),
+                    None => delay,
+                };
+                // A request with no upload budget to abandon (a read) bounds its
+                // own throttle waits: one wait is capped, and so is their total.
+                let unbounded = budget.is_none_or(stall::StallBudget::is_unlimited);
+                let delay = if extend_throttled && unbounded && is_registry_error(&error) {
+                    let delay = delay.min(MAX_UNBUDGETED_THROTTLE_WAIT);
+                    throttled_wait += delay;
+                    if throttled_wait > MAX_UNBUDGETED_THROTTLE_TOTAL {
+                        return Err(error);
+                    }
+                    delay
+                } else {
+                    delay
                 };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
                     started_at.elapsed()
                 );
-                tokio::time::sleep(delay).await;
+                // Sliced, so a session whose uploads were abandoned meanwhile
+                // does not sleep out a long `Retry-After`.
+                let wake = Instant::now() + delay;
+                loop {
+                    let left = wake.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let slice = left.min(Duration::from_secs(1));
+                    tokio::time::sleep(slice).await;
+                    if throttled {
+                        // Waiting on a registry is not time it cost an attempt.
+                        stall::note_paused(slice);
+                    }
+                    if let Some(budget) = budget {
+                        budget.check()?;
+                    }
+                    // A lookup's deadline ends the sleep too, not only the
+                    // wait on a shared pause.
+                    stall::LOOKUP_DEADLINE
+                        .try_with(stall::LookupDeadline::check)
+                        .unwrap_or(Ok(()))?;
+                }
                 attempt += 1;
+                failed_attempt = Some(error);
+            }
+            // The remote became unreachable while this operation waited to
+            // retry, so the retry was refused unsent. The operation itself was
+            // sent and failed, and has to reach its caller as that rather than
+            // as one that was skipped.
+            Err(error) if was_skipped_as_unreachable(&error) => {
+                return Err(match failed_attempt {
+                    Some(earlier) => reachability::RemoteUnreachable::after_failed_attempt(earlier),
+                    None => error,
+                });
             }
             Err(error) => return Err(error),
         }

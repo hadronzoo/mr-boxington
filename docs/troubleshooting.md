@@ -65,7 +65,9 @@ the past. In the action store, mbx records object use itself, so the check
 confirms that it can set that file's access time; if it cannot, object
 eviction loses its recent-use ordering. Managed target views still depend on
 the filesystem: there the check reads the file, and both `relatime` and
-`strictatime` pass. With `noatime`, unused-unit collection is skipped.
+`strictatime` pass. With `noatime`, the rules that go by when a unit was last
+used are skipped; units whose compiler is gone and stale incremental state are
+still removed.
 On Linux, enable access times with
 `relatime` or `strictatime`; on ZFS, both `atime=on` and `relatime=on` are needed
 for relative access-time updates. On other platforms, check the filesystem's
@@ -139,6 +141,12 @@ in full, or the alias itself introduces `--config`, mbx delegates the original
 invocation to Cargo without a cache session. This preserves Cargo's wrapper
 and alias behavior rather than guessing at configuration precedence.
 
+A workspace wrapper set with `--config`, such as
+`--config 'build.rustc-workspace-wrapper="clippy-driver"'`, is resolved like
+one in a configuration file and stays managed. A `--config` value that sets
+`build.rustc-wrapper` to a program, or that uses `include`, delegates to Cargo
+without a cache session.
+
 Wrapper resolution follows configuration `include` files. A build stays managed
 when the included files can be read and leave `build.rustc-wrapper` and
 `build.rustc-workspace-wrapper` unset; otherwise mbx delegates to Cargo without
@@ -156,10 +164,13 @@ keep passing through. mbx never reconstructs alias arguments from
 
 ```sh
 mbx explain --last                 # explain the last recorded build
+mbx explain --last --against DIR   # compare it with builds copied from CI
 mbx explain build --workspace      # run a build with diagnostics
 ```
 
-The first command does not run Cargo. The second preserves Cargo's exit status.
+The first two commands do not run Cargo; see
+[Compare with another build](/cache-results#compare-builds). The last preserves
+Cargo's exit status.
 If Cargo considers every output fresh, there may be no compiler invocations to
 explain. See [Measure cache reuse](/cache-results#measure-cache-reuse) for a
 controlled comparison with fresh targets.
@@ -183,8 +194,9 @@ This keeps Cargo's existing outputs. To investigate an artifact that may have
 been restored earlier, use a separate target directory as shown in
 [Debug a binary restored from another checkout](/cookbook/local-development#debug-a-binary-restored-from-another-checkout).
 
-On a Unix filesystem that cannot clone, such as ext4, mbx restores outputs as
-read-only hard links by default. mbx unlinks them before it runs a compiler,
+On a Unix filesystem that cannot clone, such as ext4, mbx restores libraries,
+proc macros, build scripts, and test harnesses as read-only hard links by
+default. mbx unlinks them before it runs a compiler,
 but Cargo run without mbx does not, so a unit Cargo decides to rebuild can
 fail with `output file ... is not writeable`. Remove the reported file, or run
 `mbx clean` to discard a managed target. Setting
@@ -232,7 +244,11 @@ store. `MBX_BYPASS_LOG` and `mbx explain` show what was left out.
 
 For audits across worktrees, populate and verify using the same virtual source
 root. For example, run this from each checkout's workspace root, first with
-`MBX_VERIFY=0` to populate, then with `MBX_VERIFY=1` in the other checkout:
+`MBX_VERIFY=0 MBX_SHARED_INCREMENTAL=0` to populate, then with `MBX_VERIFY=1`
+in the other checkout. `MBX_SHARED_INCREMENTAL=0` makes the populating build
+store workspace crates compiled without
+[incremental state](/incremental#state-from-the-first-build), which is what
+verification compares with:
 
 ```sh
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$PWD=/workspace" \

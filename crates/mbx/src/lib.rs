@@ -47,6 +47,8 @@ pub(crate) mod stats;
 pub mod store;
 #[doc(hidden)]
 pub mod target;
+mod target_outdated;
+mod target_plain;
 mod target_processes;
 mod target_seed;
 mod target_units;
@@ -57,25 +59,45 @@ pub mod util;
 
 mod analyze;
 mod ar;
+mod assembly;
 mod build_script;
+mod build_server;
+// A program of its own, which the build script compiles for Windows. This
+// crate shares the format of what it appends to each installed launcher, and
+// runs its tests.
+#[cfg(any(test, mbx_build_script_launcher))]
+#[allow(dead_code)]
+#[path = "../launcher/main.rs"]
+mod build_script_launcher;
 mod cargo_layout;
 mod cc;
+mod compiler_warm;
+mod compilers;
+mod debug_map;
+mod detached;
 mod digest_ledger;
 mod disk_usage;
+mod elastic;
 #[cfg(test)]
 mod filetime_compat;
+mod host_cpu;
 mod incremental;
+#[cfg(windows)]
+mod job_usage;
 mod linker;
 mod managed_linker;
 mod materialize;
 mod object_cleanup;
 mod out_dir;
 mod pressure;
+mod proc_macro_identity;
 mod remove_by;
 mod retired;
 mod rustc;
 mod rustdoc;
 mod scheduler;
+mod shared_disk;
+mod sqlx;
 mod storage;
 #[doc(hidden)]
 pub mod supervision;

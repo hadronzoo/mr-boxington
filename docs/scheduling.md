@@ -48,30 +48,53 @@ comfortably run. mbx coordinates them through a shared pool under the cache
 directory. Scheduling is on by default; `MBX_SCHEDULER=0` disables it.
 
 The pool has two independent budgets: CPU cores and memory bytes. The CPU
-budget is `scheduler.cpus` (default: logical CPUs) minus
-`scheduler.reserve_cpus` (default: 0), with at least one core remaining.
+budget is `scheduler.cpus` (default: the machine's online logical CPUs, or a
+lower CPU quota or cpuset on a parent cgroup) minus `scheduler.reserve_cpus`
+(default: 0), with at least one core remaining.
 The memory budget is `scheduler.memory`, which defaults to 85% of physical
-memory. In a Linux container, the cgroup's memory limit constrains that default.
+memory. If a parent cgroup has a lower memory limit, the default is 85% of that
+limit instead, because sibling cgroups under that parent share it. Each
+container also has its own CPU and memory ceilings, described below.
 Reserving CPUs does not reduce the memory budget.
 
-A request must fit both budgets. CPU charges follow the compiler's thread
-count, or a test's learned core use. Memory charges use predicted bytes from
-past measurements. A compile predicted to use 24 GiB on one core therefore
+A request must fit both budgets. CPU charges follow the cores a compiler or
+test binary was measured keeping busy: CPU time over wall time, rounded to the
+nearest core. An unmeasured compile is charged one core. rustc compiles a
+crate's codegen units on as many threads as its build's jobserver allows, and
+every concurrent build has a jobserver of its own, so a large crate can keep
+several cores busy. A compile mode measured that way is charged for them the
+next time it compiles; the charge rises to a higher reading at once and falls
+by one core per lower one, so a cold compile's width survives the light
+incremental ones between them. Only the compiler's own run is measured, not a
+build server's attempt before it or the wait for a permit. Compiles shorter
+than two seconds, failed ones, ones a [build server](/build-servers) ran, and
+ones nested inside another compiler's permit are not measured.
+Without a memory budget, CPU learning is off: other compiles stay at one core,
+while native links keep their two-core floor. Memory charges use predicted
+bytes from past measurements. A compile predicted to use 24 GiB on one core therefore
 leaves other cores available for work that fits the remaining memory.
 Each budget allows an oversize request when no running request consumes that
 resource: an oversize memory request still needs CPU room, and an oversize
 CPU request still needs memory room.
 
-For unmeasured work, the memory guess retains the old permit size: memory
-budget divided by the CPU budget, rounded down. Ordinary single-threaded
+For unmeasured work, the memory guess is one share: the memory ceiling of the
+build's own domain divided by its CPU ceiling, rounded down. In a container,
+these are the container's own ceilings, and the host budgets only limit what
+all containers run together. `scheduler.reserve_cpus` comes off both the
+shared pool and each build's own CPUs. Ordinary single-threaded
 compiles start at one such share, native links at two, and unmeasured nextest
 tests at two. Higher thread counts retain at least their old memory guess.
 Measurements refine later admissions and use raw predicted bytes, without
-rounding to CPU shares. mbx measures compiler memory on Unix only, so on
-Windows, compilations keep the starting guesses. Set
-`scheduler.memory = "none"` for CPU-only scheduling.
+rounding to CPU shares. Set `scheduler.memory = "none"` for CPU-only scheduling.
 Cargo's `-j` or `CARGO_BUILD_JOBS` adds a CPU ceiling for one build; it does
 not impose another memory ceiling.
+
+On Windows, mbx adds each compiler and test binary it runs to a job object and
+reads the peak and the CPU time from that, which covers the linker and anything
+else they start. The peak is committed memory rather than the resident memory
+Unix reports, so it is usually a little higher for the same work. Windows has no
+out-of-memory killer, so a compiler that fails to allocate is recorded at what
+it reached, without the doubling a killed one gets on Unix.
 
 For compiles, mbx keeps separate histories for each set of emitted outputs,
 crate types, explicit targets, test compilation, optimization, LTO, codegen
@@ -125,8 +148,17 @@ guess when the crate has none). The cap takes precedence over the floor. With
 no sampled siblings it uses the legacy crate-wide maximum, then the default
 one-share memory guess. A link without window samples first uses
 its legacy per-key maximum, then its profile's recent link maximum if available (the global link window for links
-without a profile), then the two-share link floor. Test-binary and nextest
-histories keep their existing behavior.
+without a profile), then the two-share link floor. A program never measured (a
+binary, or a test or benchmark with its own harness, but not a libtest harness
+or a build script) is not charged below that floor on the strength of other
+links, though they can raise its charge above it. While one copy of such a
+program links, other builds wait to link the same program with the same profile,
+however long that takes. When it ends they are charged what it used, or a fresh
+guess from the history if nothing was measured. A compile that failed may never
+have reached the linker, so it does not count as measuring the program. A
+library that shares the program's name has its own history. Neither the floor
+nor the wait applies with memory scheduling off.
+Test-binary and nextest histories keep their existing behavior.
 
 Estimates can fall as old peaks roll out of the window. An OOM kill appends
 its doubled measured peak, even for wrapped work, so the charge rises to at
@@ -235,6 +267,25 @@ other builds or containers start, which can rarely delay the waiting request
 after a pass. Cancelling a waiter or killing its process releases its queue
 position.
 
+Several builds at once can queue hundreds of requests, most of them for work
+that takes tens of milliseconds, such as the C files a build script compiles.
+A queued request does not ask again on a fixed timer. The few at the front of
+the queue notice a released permit within a few milliseconds. A request further
+back sleeps until the queue has moved to within eight places of it. It asks
+again sooner when a request just ahead of it is admitted out of turn, and when
+a permit is released while it fits and the oldest request ahead of it does
+not; in a long queue each release prompts only about eight such requests.
+Failing those it asks again on a timer that grows with the queue: 25 ms with
+six requests queued, a quarter of a second with 64, a second with 250, and
+eight seconds at most. Each wait is stretched by up to half, so that requests
+do not all ask at once, which makes the longest twelve seconds. That is how
+long it can take a request far back to notice that the requests ahead of it
+now wait on their own build or container limit. A compilation that a
+[build server](/build-servers) could take asks again every two seconds at
+least, however long the queue, because it is offered to the servers only when
+it asks. A killed request far back in the queue can stay in the activity
+snapshot until the queue reaches it.
+
 Cache hits do not need compiler permits. If a process dies, the kernel
 releases its permits. For the weighting and recovery details, see
 [Machine-wide scheduling](/how-it-works#machine-wide-scheduling).
@@ -247,7 +298,16 @@ mbx reads depend on the platform:
 - Linux: available-memory headroom and pressure stall information (PSI), the
   kernel's measure of time lost waiting for memory
 - macOS: available-memory headroom only
-- Windows: neither, so pressure control does not pause admissions there
+- Windows: available physical memory and available commit
+
+On Windows, the figure is the smaller of two system-wide ones. Available
+physical memory counts the standby, free and zero lists, so file cache the
+system can reuse does not read as shortage. Available commit is the commit
+limit less the commit charge; when it reaches zero, allocations fail even with
+RAM to spare. Both are compared with the same shares of physical RAM as on
+other platforms. A system-managed page file can grow and raise the commit
+limit, so admissions held for low commit may resume once it has. A memory limit
+on a job object is not read.
 
 On Linux, available memory is the smaller of the host's `MemAvailable` and
 the headroom of the process's memory cgroups. Headroom counts page cache, the
@@ -264,7 +324,18 @@ containers. Compilations in other containers sharing the cache do not keep
 it waiting. When the host's memory is low or the host stalls, every
 compilation in the pool counts. So at least one compilation can run in a
 container that is short of its own memory, and at least one in the pool when
-the host is short. After five healthy
+the host is short.
+
+Host stalls count only while the kernel is reclaiming memory for the whole
+machine, as shown by kswapd scans and direct-reclaim stalls in `/proc/vmstat`.
+A cgroup that reclaims against its own `memory.high` or `memory.max`, such as
+an unrelated service on a shared machine, stalls in the host's PSI too, but
+another compilation would not add to that. Such stalls still count when they
+are in one of the cgroups mbx runs in, and so does low headroom. Under
+cgroup v1, or in the root cgroup, mbx has no stall figures of its own, so host
+stalls always count there.
+
+After five healthy
 seconds, mbx admits at most one compilation every half second for five seconds,
 then lifts that limit. Pressure control does not suspend running processes. To
 freeze them, see
@@ -276,10 +347,11 @@ container's admissions. Suspended work is the exception: while compiler
 supervision in any container has frozen a compilation, every container sharing
 the cache waits for it to resume.
 
-When containers share a cache directory, configure `scheduler.cpus` and
-`scheduler.memory` in their shared configuration using the host's budget.
-Otherwise each container defaults the shared pool to its own limits. For
-example, a host budget of 64 CPUs and 256 GiB is:
+Containers sharing a cache directory default to the machine's CPU and physical
+memory budgets for their common pool. A CPU quota, cpuset, or memory limit set
+on each container's own cgroup does not lower that pool; one on a parent cgroup above
+the containers does. Explicit `scheduler.cpus` and
+`scheduler.memory` settings override that host budget. For example:
 
 ```toml
 [scheduler]
@@ -288,9 +360,11 @@ memory = "256GiB"
 ```
 
 mbx also enforces a separate ceiling for each container. The ceiling is the
-container's available CPUs and, when the configured memory budget exceeds the
-container's memory limit, 85% of that limit. A memory budget that fits within
-local memory applies as configured. All builds in that container share the
+container's available CPUs, less `scheduler.reserve_cpus`, and a memory
+ceiling. With the default memory budget, the memory ceiling is 85% of the
+container's memory limit. A configured budget larger than the limit is also
+held to 85% of it; a configured budget that fits within the limit applies as
+configured. All builds in that container share the
 ceiling; other containers draw from their own ceilings and the common host pool.
 Pressure control remains local to each container. During an upgrade, older
 compiler leases without a container identity count against every container
@@ -312,6 +386,12 @@ Use `scheduler.priority = "low"` (`MBX_SCHEDULER_PRIORITY=low`) for an editor's
 background check or CI on a shared machine. While normal-priority work is
 waiting, low-priority builds leave a quarter of each budget available for it,
 without withholding the whole CPU or memory budget.
+The shared pool leaves headroom for any normal-priority waiter. A container
+also leaves local CPU and memory headroom for normal-priority waiters in that
+same container; work queued elsewhere does not reduce its local ceiling.
+An already-reserved nextest slice does not yield a second time. Nextest run
+reservations and their slices stay within the container's own CPU and memory
+ceilings, including when test history predicts greater resource use.
 
 ## Reserve capacity for external work
 
@@ -348,6 +428,14 @@ scheduling is disabled. Use `--priority low` for background work that
 should yield at admission time to waiting normal-priority builds; an admitted
 reservation, like an admitted compiler, is never preempted.
 
+A build *beside* a reservation in the same container or cgroup shares that
+container's CPU ceiling with it. When the build is pinned to some CPUs, as
+under `taskset`, a reservation counts against it only for the cores that do not
+fit on the others, because a reservation names a number of cores and not which
+ones. A compilation that reservations in its cgroup have kept out of that
+ceiling for 10 seconds prints a warning. To cover a build with a reservation instead, run it as
+the reservation's command.
+
 ## Schedule test binaries
 
 By default, permits cover compilers only. When several test commands reach
@@ -376,13 +464,31 @@ For Cargo test, each test binary waits for permits before it starts:
 - Memory is charged separately using the binary's measured peak. Before a
   measurement exists, its memory guess preserves the old thread-based charge.
 
-For Cargo test, only complete suite runs are measured; a run narrowed by a
-test name, `--skip`, or `--ignored` is not. A run under a second is too short
-to average, so the binary is recorded as one core. A recorded core count only goes up,
-because a suite measured on a busy machine gets fewer cores than it would use.
-mbx measures CPU and memory on Unix only. On Windows, a Cargo test binary asks
-for its stated thread count or half the pool; an unmeasured nextest test asks
-for one core and, when memory scheduling is on, two default memory shares.
+For Cargo test, cores are measured only from complete suite runs, not from a run
+narrowed by a test name, `--skip`, or `--ignored`. A run under a second is too
+short to average, so the binary is recorded as one core. A recorded core count
+only goes up, because a suite measured on a busy machine gets fewer cores than
+it would use.
+
+On Linux, a running test gives back cores it is not using. Every second, mbx
+measures the CPU time of the test binary and every process it starts. It
+charges the test's permit for the most cores the test kept busy in any second
+of the last five, and the cores it gives up go to other builds and tests. A
+test that keeps no core busy, such as one waiting on a lock another test
+holds, is charged none. When the test needs more again, its charge rises at
+once, up to what it was admitted for. The charge is bookkeeping, not a limit, so a test is
+never slowed down. When it takes cores back that another build was admitted
+into, the machine is briefly busier than the pool allows. If mbx stops
+updating a lower charge, for example because it can no longer write it, the
+test counts for all it was admitted for again within ten seconds. On other platforms,
+a test keeps the cores it was admitted for until it exits.
+
+A Cargo test binary that waits ten seconds for permits says so on stderr and
+names what holds the pool:
+
+```text
+mbx: this test binary has waited 10s for scheduler capacity; held by app [test] (8 cores), 2 reservations (4 cores)
+```
 
 History is kept per Git repository, package, and test binary. Worktrees of one
 repository share it; separate clones and unrelated projects do not. Outside
@@ -403,23 +509,54 @@ together.
 `cargo nextest run` waits for capacity once, before its first test. nextest
 lists every test binary before it runs any test and does not time the listing,
 so mbx holds the run's cores there: the number of tests nextest runs at once
-(`--test-threads`, `-j`, or `NEXTEST_TEST_THREADS`; otherwise one per CPU)
 times the cores a test in the run's first binary has used, never more than the
 pool. The tests then draw from that reservation, not from the machine, so a
 busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
-is busy, mbx says on stderr that the run is waiting. When the reservation is
-smaller than the run's demand, because the pool is smaller than
+is busy, mbx says on stderr that the run is waiting and names what holds the
+pool.
+
+mbx reads that number where nextest does: `--test-threads` or `-j`, then
+`NEXTEST_TEST_THREADS`, then `test-threads` in the selected profile of
+`.config/nextest.toml` (or `--config-file`) and any `--tool-config-file`,
+following `inherits`. With none of those it is one per CPU, and with
+`--no-capture` it is one. For example, this holds cores for four tests, not
+for the whole machine:
+
+```toml
+# .config/nextest.toml
+[profile.default]
+test-threads = 4
+```
+
+On Linux, the reservation follows what the run's tests hold and wait
+for. Once fewer tests are left than nextest runs at once, the cores the
+finished ones held go back to the machine after five seconds. Tests that keep
+no core busy, for example while they wait on a shared artifact another test
+builds, give their cores back too, about ten seconds after they go idle: five
+for each test's charge to fall, and five more for the run's. A build outside
+the run that holds a lock that artifact's build needs can then get the cores
+to finish. No cores are given back before the first test starts. When the
+reservation is smaller than the run's demand, because the pool is smaller than
 `--test-threads` times a test's cores, tests wait for one another's cores and
 that wait does count. Lower `--test-threads` to match. The reservation is
-released when the run ends, so another run can start only after it. Tests are
-still measured, and their history sizes later runs.
+released when the run ends, but its cores can go back sooner, so with
+`scheduler.memory = "none"` another run can start while this one is still
+running. With memory scheduling on, the reservation keeps its memory until the
+run ends. Tests are still measured, and their history sizes later runs.
+
+Inside `mbx reserve`, or anywhere `MBX_SCHED_DISABLE` is set, `cargo nextest
+run` takes no reservation of its own: the enclosing lease already pays for its
+tests, which start without waiting. nextest still picks its own width, so pass
+`--test-threads "$MBX_RESERVED_CPUS"` to keep it within the lease. Those runs
+do not record test history.
 
 A test run any other way, such as a run that nextest starts without listing
 first, still waits for its own permits. nextest starts that test's clock when
 it starts mbx's runner and offers no way to pause it, so the wait counts as
 test time. The test can be reported as SLOW, and with `terminate-after` it can
 be killed before it starts. After one second of waiting, mbx writes a note to
-the test's stderr, which nextest shows beside the report. In that case, leave
+the test's stderr naming what holds the pool, which nextest shows beside the
+report. In that case, leave
 room in `terminate-after`, or lower nextest's `--test-threads`.
 
 Builds a test starts, such as trybuild or compile-fail suites, are charged to

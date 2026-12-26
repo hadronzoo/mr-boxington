@@ -148,7 +148,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: rustup target add "$TARGET"
 
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         if: matrix.cross
         with:
           tool: cross
@@ -192,6 +192,9 @@ jobs:
           # workflow_call preserves the caller's branch context, so tell mbx
           # explicitly that this artifact build must bypass its cache.
           MBX_RELEASE: 1
+          # A Windows mbx built without its build-script launcher works but is
+          # slow, and only a warning says so. Fail the release build instead.
+          MBX_REQUIRE_BUILD_SCRIPT_LAUNCHER: 1
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} build --release --locked --package mbx --target ${{ matrix.target }}
@@ -470,7 +473,7 @@ jobs:
           POWERSHELL
           pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
           gh release upload "$TAG" mbx.usage.kdl mbx.bash mbx.zsh mbx.fish mbx.powershell --repo "$REPO" --clobber
-      - uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
         with:
           tag: ${{ inputs.tag }}
           commit: ${{ needs.source.outputs.commit }}
@@ -504,7 +507,7 @@ jobs:
       pull-requests: read
       issues: write
       discussions: write
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
     with:
       tag: ${{ inputs.tag }}
       marker_prefix: mr-boxington-fixed-in

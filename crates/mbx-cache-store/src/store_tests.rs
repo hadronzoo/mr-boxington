@@ -109,6 +109,107 @@ fn record_build_in_group(
 }
 
 #[test]
+fn gc_drops_old_receipts_of_deleted_workspaces_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    let gone = directory.path().join("gone");
+    let fresh = directory.path().join("fresh");
+    std::fs::create_dir_all(&live).unwrap();
+    let identity = "b".repeat(64);
+    let prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"invocation"),
+        action: CacheDigest::blake3(b"action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    for workspace in [&live, &gone, &fresh] {
+        record_build_receipt(
+            &store,
+            &CacheDigest::blake3(b"run").hash,
+            &identity,
+            workspace,
+            None,
+            vec![prediction.clone()],
+        )
+        .unwrap();
+    }
+    // Backdate all but the one that just built, as if from yesterday.
+    let backdate = |workspace: &Path, version: u8| {
+        let path = latest_receipt_path(&store, workspace);
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        receipt["completed_nanos"] = 1_000_000_000u64.into();
+        receipt["version"] = version.into();
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let long_ago = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        crate::filetime_compat::set_file_times(&path, long_ago, long_ago).unwrap();
+    };
+    backdate(&live, 1);
+    backdate(&gone, 1);
+    let unsupported = directory.path().join("unsupported");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &unsupported,
+        None,
+        vec![prediction],
+    )
+    .unwrap();
+    backdate(&unsupported, 99);
+    // An identical rebuild leaves the receipt old but refreshes the record.
+    let rebuilt = directory.path().join("rebuilt");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &rebuilt,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"invocation"),
+            action: CacheDigest::blake3(b"action"),
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    // Only the date inside is old, as after an identical rebuild, which
+    // touches the file instead of rewriting it.
+    let path = latest_receipt_path(&store, &rebuilt);
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    receipt["completed_nanos"] = 1_000_000_000u64.into();
+    std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let stray = store.join("build-receipts/v1/checkouts/notes.json");
+    std::fs::copy(latest_receipt_path(&store, &gone), &stray).unwrap();
+
+    gc(&store, u64::MAX).unwrap();
+    gc(&store, u64::MAX).unwrap();
+
+    assert!(latest_receipt_path(&store, &live).exists());
+    assert!(!latest_receipt_path(&store, &gone).exists());
+    assert!(
+        latest_receipt_path(&store, &fresh).exists(),
+        "a receipt still within the export grace stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &rebuilt).exists(),
+        "a receipt touched by a recent identical build stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &gone)
+            .parent()
+            .unwrap()
+            .exists()
+    );
+    assert!(
+        latest_receipt_path(&store, &unsupported).exists(),
+        "a record of another version is left alone"
+    );
+}
+
+#[test]
 fn an_identical_receipt_is_left_standing() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
@@ -144,7 +245,9 @@ fn an_identical_receipt_is_left_standing() {
     )
     .unwrap();
     let kept = std::fs::metadata(&path).unwrap();
-    assert_eq!(kept.modified().unwrap(), written.modified().unwrap());
+    // The file is touched so pruning can tell when the checkout last built.
+    assert!(kept.modified().unwrap() >= written.modified().unwrap());
+    assert_eq!(kept.len(), written.len());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -414,6 +517,7 @@ fn project_usage_excludes_expired_claims() {
             .as_secs()
             - CHECKOUT_RETENTION.as_secs()
             - 1,
+        volume: None,
     };
     write_atomic(
         &checkout_record_path(directory.path(), &identity, &workspace),
@@ -788,7 +892,7 @@ fn exports_and_imports_a_directory_bundle() {
 }
 
 #[test]
-fn a_directory_export_replaces_whatever_the_destination_held() {
+fn a_directory_export_replaces_only_an_empty_directory_or_a_bundle() {
     let source = tempfile::tempdir().unwrap();
     let workspace = source.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -805,20 +909,129 @@ fn a_directory_export_replaces_whatever_the_destination_held() {
         std::slice::from_ref(&action),
     );
     let bundle = source.path().join("bundle");
-    std::fs::create_dir_all(bundle.join("stale")).unwrap();
-    std::fs::write(bundle.join("stale").join("leftover"), b"old run").unwrap();
+    let export = || {
+        export_checkout_as(
+            source.path(),
+            &workspace,
+            &bundle,
+            ExportAdditions::default(),
+            ExportForm::Directory,
+        )
+    };
 
-    export_checkout_as(
-        source.path(),
-        &workspace,
-        &bundle,
-        ExportAdditions::default(),
-        ExportForm::Directory,
-    )
-    .unwrap();
-
-    assert!(!bundle.join("stale").exists());
+    std::fs::create_dir(&bundle).unwrap();
+    export().unwrap();
     assert!(bundle.join(EXPORT_MANIFEST).is_file());
+
+    // An earlier bundle goes, with the objects only it held. So does one that
+    // lost its manifest, or a job could never save over a broken restore.
+    let stale = LocalCas::new(&bundle)
+        .path_for(&CacheDigest::blake3(b"old run"))
+        .unwrap();
+    let add_stale = || {
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"old run").unwrap();
+    };
+    for manifest in [true, false] {
+        add_stale();
+        if !manifest {
+            std::fs::remove_file(bundle.join(EXPORT_MANIFEST)).unwrap();
+        }
+        export().unwrap();
+        assert!(!stale.exists());
+        assert!(bundle.join(EXPORT_MANIFEST).is_file());
+    }
+
+    // One unrelated file is enough to leave all of it alone, wherever it is.
+    add_stale();
+    for name in [
+        "notes.txt",
+        "cas/notes.txt",
+        "cas/v1/notes.txt",
+        "cas/v1/blake3/notes.txt",
+        "cas/v1/blake3/00/notes.txt",
+        "cas/v2/notes",
+        "cas/v1/blake3/zz/notes",
+        "cas/v1/blake3/00/11/notes",
+        "action-results/notes.json",
+        "action-results/v1/blake3/00/notes.json",
+        "photos/2026/cat.jpg",
+    ] {
+        let unrelated = bundle.join(name);
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, b"not a bundle").unwrap();
+        let error = export().unwrap_err();
+        assert!(error.to_string().contains("not part of"), "{error:?}");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"not a bundle");
+        assert!(stale.exists());
+        // Take away whatever it added, which may be a directory.
+        std::fs::remove_file(&unrelated).unwrap();
+        for parent in unrelated.ancestors().skip(1) {
+            if std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+        }
+    }
+    export().unwrap();
+
+    // The right name on the wrong kind of entry is no bundle either.
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    for name in ["cas", "action-results"] {
+        std::fs::write(bundle.join(name), b"not a bundle").unwrap();
+        assert!(export().is_err());
+        assert_eq!(std::fs::read(bundle.join(name)).unwrap(), b"not a bundle");
+        std::fs::remove_file(bundle.join(name)).unwrap();
+    }
+    std::fs::create_dir(bundle.join(EXPORT_MANIFEST)).unwrap();
+    assert!(export().is_err());
+
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::write(&bundle, b"a file").unwrap();
+    let error = export().unwrap_err();
+    assert!(error.to_string().contains("not a directory"), "{error:?}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), b"a file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_export_refuses_a_link_even_with_a_trailing_slash() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let link = directory.path().join("link");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    for spelling in ["link", "link/", "link/."] {
+        let destination = directory.path().join(spelling);
+        let error =
+            write_directory_export(directory.path(), &destination, directory.path(), b"{}", &[])
+                .unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error:?}");
+        assert!(link.is_symlink() && target.is_dir(), "{spelling}");
+    }
+}
+
+/// The destination is checked before the bundle is copied, which can take a
+/// while, so publishing has to notice what was written there since.
+#[test]
+fn publishing_an_export_keeps_what_arrived_while_it_was_copied() {
+    let directory = tempfile::tempdir().unwrap();
+    let staged = directory.path().join("staged");
+    let destination = directory.path().join("bundle");
+    for bundle in [&staged, &destination] {
+        std::fs::create_dir(bundle).unwrap();
+        std::fs::write(bundle.join(EXPORT_MANIFEST), b"{}").unwrap();
+    }
+    let notes = destination.join("notes.txt");
+    std::fs::write(&notes, b"not a bundle").unwrap();
+
+    let error = publish_directory(&staged, &destination, directory.path()).unwrap_err();
+
+    assert!(error.to_string().contains("holds notes.txt"), "{error:?}");
+    assert_eq!(std::fs::read(&notes).unwrap(), b"not a bundle");
+    // The folder it was moved to is not left behind.
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
 }
 
 #[cfg(unix)]
@@ -1100,6 +1313,124 @@ fn gc_prunes_abandoned_import_staging() {
 }
 
 #[test]
+fn gc_prunes_abandoned_remote_downloads_and_previews_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let root = store.join(REMOTE_STAGING_DIR);
+    let blob = root.join(".tmp-blob");
+    let pack = root.join(".tmp-pack");
+    let empty_pack = root.join(".tmp-empty");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::create_dir(&empty_pack).unwrap();
+    std::fs::write(&blob, b"blob").unwrap();
+    std::fs::write(pack.join("0"), b"first").unwrap();
+    std::fs::write(pack.join("1"), b"second").unwrap();
+    let stale = filetime::FileTime::from_system_time(
+        SystemTime::now() - REMOTE_STAGING_RETENTION - Duration::from_secs(60),
+    );
+    for path in [&blob, &pack, &pack.join("0"), &pack.join("1"), &empty_pack] {
+        crate::filetime_compat::set_file_times(path, stale, stale).unwrap();
+    }
+
+    let preview = gc_dry_run(store, u64::MAX).unwrap();
+    assert_eq!(
+        preview,
+        GcOutcome {
+            removed_bytes: 15,
+            ..GcOutcome::default()
+        }
+    );
+    assert!(blob.is_file() && pack.join("0").is_file() && pack.join("1").is_file());
+    assert!(empty_pack.is_dir());
+
+    assert_eq!(gc(store, u64::MAX).unwrap(), preview);
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+    assert_eq!(gc(store, u64::MAX).unwrap().removed_bytes, 0);
+}
+
+#[test]
+fn gc_preserves_fresh_and_unrecognized_remote_downloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let root = store.join(REMOTE_STAGING_DIR);
+    let stale = filetime::FileTime::from_system_time(
+        SystemTime::now() - REMOTE_STAGING_RETENTION - Duration::from_secs(60),
+    );
+    let future =
+        filetime::FileTime::from_system_time(SystemTime::now() + Duration::from_secs(3600));
+    let fresh_pack = root.join(".tmp-fresh-pack");
+    let fresh_member = root.join(".tmp-fresh-member");
+    let unknown_member = root.join(".tmp-unknown-member");
+    let nested = root.join(".tmp-nested");
+    std::fs::create_dir_all(nested.join("0")).unwrap();
+    for pack in [&fresh_pack, &fresh_member, &unknown_member] {
+        std::fs::create_dir(pack).unwrap();
+        std::fs::write(pack.join("0"), b"member").unwrap();
+    }
+    std::fs::write(unknown_member.join("unrecognized"), b"data").unwrap();
+    for name in [".tmp-fresh", ".tmp-future", "unrecognized"] {
+        std::fs::write(root.join(name), b"data").unwrap();
+    }
+    for path in [
+        fresh_pack.join("0"),
+        fresh_member,
+        unknown_member.clone(),
+        unknown_member.join("0"),
+        unknown_member.join("unrecognized"),
+        nested.clone(),
+        nested.join("0"),
+        root.join("unrecognized"),
+    ] {
+        crate::filetime_compat::set_file_times(path, stale, stale).unwrap();
+    }
+    crate::filetime_compat::set_file_times(root.join(".tmp-future"), future, future).unwrap();
+
+    assert_eq!(gc(store, u64::MAX).unwrap().removed_bytes, 0);
+    for name in [
+        ".tmp-fresh",
+        ".tmp-future",
+        "unrecognized",
+        ".tmp-fresh-pack/0",
+        ".tmp-fresh-member/0",
+        ".tmp-unknown-member/0",
+        ".tmp-unknown-member/unrecognized",
+        ".tmp-nested/0",
+    ] {
+        assert!(root.join(name).exists(), "{name} must survive GC");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_skips_symlinks_in_remote_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let outside = tempfile::tempdir().unwrap();
+    let blob = outside.path().join(".tmp-blob");
+    let root = store.join(REMOTE_STAGING_DIR);
+    std::fs::write(&blob, b"outside").unwrap();
+    let stale = filetime::FileTime::from_system_time(
+        SystemTime::now() - REMOTE_STAGING_RETENTION - Duration::from_secs(60),
+    );
+    crate::filetime_compat::set_file_times(&blob, stale, stale).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+    assert_eq!(gc(store, u64::MAX).unwrap().removed_bytes, 0);
+    assert!(blob.is_file());
+
+    std::fs::remove_file(&root).unwrap();
+    let pack = root.join(".tmp-pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let link = root.join(".tmp-link");
+    for path in [&link, &pack.join("0")] {
+        std::os::unix::fs::symlink(&blob, path).unwrap();
+        filetime::set_symlink_file_times(path, stale, stale).unwrap();
+    }
+    crate::filetime_compat::set_file_times(&pack, stale, stale).unwrap();
+    assert_eq!(gc(store, u64::MAX).unwrap().removed_bytes, 0);
+    assert!(blob.is_file() && link.is_symlink() && pack.join("0").is_symlink());
+}
+
+#[test]
 fn export_refuses_a_corrupted_object_of_the_right_length() {
     let source = tempfile::tempdir().unwrap();
     let workspace = source.path().join("workspace");
@@ -1346,6 +1677,7 @@ fn grouped_export_keeps_each_commands_predictions_and_newest_conflicts() {
         completed_nanos,
         group: Some("job".into()),
         restored: None,
+        volume: None,
         predictions,
     };
     let archive = source.path().join("job.tar");
@@ -1362,10 +1694,9 @@ fn grouped_export_keeps_each_commands_predictions_and_newest_conflicts() {
     )
     .unwrap();
     import_archive(destination.path(), &archive).unwrap();
-    let manifest: TaskActionManifest = serde_json::from_slice(
-        &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-    )
-    .unwrap();
+    let manifest = read_task_manifest(destination.path(), &identity)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         manifest.predictions,
         vec![clippy.clone(), test.clone(), new_shared.clone()]
@@ -1398,14 +1729,13 @@ fn import_prunes_the_oldest_entry_from_a_full_manifest() {
         .map(|index| prediction(index.to_le_bytes()))
         .collect::<Vec<_>>();
     let oldest = existing[0].clone();
-    write_atomic(
-        &task_manifest_path(destination.path(), &identity),
-        &serde_json::to_vec(&TaskActionManifest {
+    write_task_manifest(
+        destination.path(),
+        &TaskActionManifest {
             version: 1,
             task: identity.clone(),
             predictions: existing,
-        })
-        .unwrap(),
+        },
     )
     .unwrap();
     let imported = prediction(b"imported invocation");
@@ -1420,10 +1750,9 @@ fn import_prunes_the_oldest_entry_from_a_full_manifest() {
     )
     .unwrap();
 
-    let manifest: TaskActionManifest = serde_json::from_slice(
-        &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-    )
-    .unwrap();
+    let manifest = read_task_manifest(destination.path(), &identity)
+        .unwrap()
+        .unwrap();
     assert_eq!(manifest.predictions.len(), TASK_MANIFEST_LIMIT);
     assert_eq!(manifest.predictions.last(), Some(&imported));
     assert!(!manifest.predictions.contains(&oldest));
@@ -1440,14 +1769,13 @@ fn import_preserves_lru_order_and_existing_values() {
     let mut imported_overlap = existing_overlap.clone();
     imported_overlap.action = CacheDigest::blake3(b"bundle overlap action");
     let imported_newest = prediction(b"imported newest");
-    write_atomic(
-        &task_manifest_path(destination.path(), &identity),
-        &serde_json::to_vec(&TaskActionManifest {
+    write_task_manifest(
+        destination.path(),
+        &TaskActionManifest {
             version: 1,
             task: identity.clone(),
             predictions: vec![oldest.clone(), untouched.clone(), existing_overlap.clone()],
-        })
-        .unwrap(),
+        },
     )
     .unwrap();
 
@@ -1465,10 +1793,9 @@ fn import_preserves_lru_order_and_existing_values() {
     )
     .unwrap();
 
-    let manifest: TaskActionManifest = serde_json::from_slice(
-        &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-    )
-    .unwrap();
+    let manifest = read_task_manifest(destination.path(), &identity)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         manifest.predictions,
         vec![
@@ -1530,6 +1857,7 @@ fn equal_timestamp_exports_ignore_receipt_enumeration_order() {
         completed_nanos: 1,
         group: Some("job".into()),
         restored: None,
+        volume: None,
         predictions: vec![ActionPrediction {
             invocation: CacheDigest::blake3(b"shared invocation"),
             action: store_result(source.path(), name, &[]),
@@ -1550,10 +1878,9 @@ fn equal_timestamp_exports_ignore_receipt_enumeration_order() {
         )
         .unwrap();
         import_archive(destination.path(), &archive).unwrap();
-        let manifest: TaskActionManifest = serde_json::from_slice(
-            &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-        )
-        .unwrap();
+        let manifest = read_task_manifest(destination.path(), &identity)
+            .unwrap()
+            .unwrap();
         assert_eq!(manifest.predictions.len(), 1);
         predictions.push(manifest.predictions);
     }
@@ -1684,6 +2011,577 @@ fn failed_group_export_keeps_its_receipts_pending() {
         grouped_receipt_actions(source.path()).unwrap(),
         BTreeSet::from([action]),
         "a failed export must leave its receipts available for retry"
+    );
+}
+
+/// One grouped build of a result with one output, beside an object nothing
+/// recorded. Returns the action, its output and the spare.
+fn pending_export(store: &Path, group: &str) -> (CacheDigest, CacheDigest, CacheDigest) {
+    let workspace = store.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let output = store_object(store, b"an artifact the job has yet to export");
+    let action = store_result(store, "pending action", std::slice::from_ref(&output));
+    record_build_in_group(
+        store,
+        &"4".repeat(64),
+        &workspace,
+        std::slice::from_ref(&action),
+        Some(group),
+    );
+    let spare = store_object(store, b"an object no receipt names");
+    (action, output, spare)
+}
+
+#[test]
+fn a_free_space_sweep_keeps_what_a_group_has_not_exported() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let group = "github-run-42/short-disk";
+    let (action, output, spare) = pending_export(source.path(), group);
+    let closure = rooted_action_objects(source.path(), std::iter::once(action.clone()));
+    let closure_bytes = closure
+        .iter()
+        .map(|path| std::fs::metadata(path).unwrap().len())
+        .sum::<u64>();
+
+    // A disk short by more than the store holds asks for all of it.
+    let swept = gc_for_free_space(source.path(), 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        LocalCas::new(source.path()).find(&spare).unwrap().is_none(),
+        "everything no pending export needs still goes"
+    );
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert_eq!(swept.collected.removed_action_results, 0);
+    assert_eq!(swept.kept_export_objects, closure.len() as u64);
+    assert_eq!(swept.kept_export_bytes, closure_bytes);
+    assert!(
+        swept.collected.remaining_bytes >= closure_bytes,
+        "what stays is still counted as held by the store"
+    );
+    assert!(
+        LocalCas::new(source.path())
+            .find(&output)
+            .unwrap()
+            .is_some()
+    );
+
+    let archive = source.path().join("job.tar");
+    let exported = export_group(source.path(), group, &archive).unwrap();
+    assert_eq!(exported.actions, 1);
+    assert_eq!(
+        import_archive(destination.path(), &archive)
+            .unwrap()
+            .actions,
+        1
+    );
+
+    // The export retired the receipt, so nothing holds the closure now.
+    let swept = gc_for_free_space(source.path(), 0, SessionRetention::default()).unwrap();
+    assert_eq!(swept.kept_export_objects, 0);
+    assert!(
+        LocalActionCache::new(source.path())
+            .find(&action)
+            .unwrap()
+            .is_none(),
+        "an exported result is ordinary cache content again"
+    );
+}
+
+#[test]
+fn a_free_space_sweep_keeps_captured_output_used_by_group_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let group = "github-run-42/captured-output";
+    let (action, _, spare) = pending_export(store, group);
+    let stdout = store_object(store, b"the captured standard output");
+    let stderr = store_object(store, b"the captured standard error");
+    let metadata = store_object(
+        store,
+        &serde_json::to_vec(&serde_json::json!({ "stdout": stdout, "stderr": stderr })).unwrap(),
+    );
+    let actions = LocalActionCache::new(store);
+    let mut result = actions.find(&action).unwrap().unwrap();
+    result.metadata = Some(metadata);
+    // Replace the fixture's original result with one that a non-Rust
+    // adapter could have stored.
+    std::fs::remove_file(actions.path_for(&action).unwrap()).unwrap();
+    actions.store(&result).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert_eq!(swept.collected.removed_objects, 1);
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&stdout).unwrap().is_some());
+    assert!(cas.find(&stderr).unwrap().is_some());
+    let archive = store.join("job.tar");
+    let exported = export_group(store, group, &archive).unwrap();
+    assert_eq!(exported.actions, 1);
+}
+
+#[test]
+fn a_free_space_sweep_evicts_nothing_when_a_recorded_result_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, output, spare) = pending_export(store, "github-run-42/locked-record");
+    // A record that is there but cannot be read, as one another process has
+    // locked is on Windows. A directory in its place fails the read the same
+    // way on every platform, whoever runs the tests.
+    let record = LocalActionCache::new(store).path_for(&action).unwrap();
+    let saved = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let objects = stats(store).unwrap().objects;
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(swept.export_result_unreadable);
+    assert!(!swept.export_run_active);
+    assert!(!swept.export_lock_probe_failed);
+    assert_eq!(swept.kept_export_objects, objects);
+    assert_eq!(swept.collected.removed_objects, 0);
+    let cas = LocalCas::new(store);
+    assert!(
+        cas.find(&output).unwrap().is_some(),
+        "the unread record's objects cannot be told from the rest, so all stay"
+    );
+    assert!(cas.find(&spare).unwrap().is_some());
+
+    // Once the record reads again, only its closure is held.
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::write(&record, saved).unwrap();
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_result_unreadable);
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&output).unwrap().is_some());
+}
+
+#[test]
+fn a_recorded_result_that_is_gone_holds_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, output, spare) = pending_export(store, "github-run-42/missing-record");
+    std::fs::remove_file(LocalActionCache::new(store).path_for(&action).unwrap()).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        !swept.export_result_unreadable,
+        "a missing record is not a failed read"
+    );
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&output).unwrap().is_none());
+    assert!(cas.find(&spare).unwrap().is_none());
+}
+
+#[test]
+fn a_free_space_sweep_takes_results_left_unexported_too_long() {
+    for (case, offset_secs) in [
+        ("recorded long ago", 60_i64),
+        ("dated far in the future", -60),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path();
+        let (action, output, _) = pending_export(store, "github-run-42/cancelled");
+        let grace = PENDING_EXPORT_GRACE + Duration::from_secs(offset_secs.unsigned_abs());
+        let now = if offset_secs > 0 {
+            SystemTime::now() + grace
+        } else {
+            SystemTime::now() - grace
+        };
+
+        let swept = collect(
+            store,
+            0,
+            false,
+            HashSet::new(),
+            SessionRetention::default(),
+            PendingExports::KeepRecent { now },
+        )
+        .unwrap();
+
+        assert_eq!(swept.kept_export_objects, 0, "{case}");
+        assert!(
+            LocalCas::new(store).find(&output).unwrap().is_none(),
+            "{case}: a job that never exported must not hold the disk for good"
+        );
+        assert!(
+            LocalActionCache::new(store)
+                .find(&action)
+                .unwrap()
+                .is_none(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_free_space_sweep_keeps_a_group_just_inside_the_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (_, output, _) = pending_export(store, "github-run-42/long-job");
+    let now = SystemTime::now() + PENDING_EXPORT_GRACE - Duration::from_secs(60);
+
+    let swept = collect(
+        store,
+        0,
+        false,
+        HashSet::new(),
+        SessionRetention::default(),
+        PendingExports::KeepRecent { now },
+    )
+    .unwrap();
+
+    assert!(swept.kept_export_objects > 0);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+}
+
+#[test]
+fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    pending_export(store, "github-run-42/roomy");
+
+    let swept = gc_for_free_space(store, u64::MAX, SessionRetention::default()).unwrap();
+
+    assert_eq!(
+        swept,
+        FreeSpaceOutcome {
+            collected: GcOutcome {
+                remaining_bytes: stats(store).unwrap().total_bytes(),
+                ..GcOutcome::default()
+            },
+            ..FreeSpaceOutcome::default()
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_store_can_prepare_the_export_lock_before_an_ungrouped_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let path = store.join(EXPORT_RUNS_LOCK);
+    assert!(!path.exists());
+
+    prepare_export_run_lock(&store).unwrap();
+    assert!(path.is_file());
+    let spare = store_object(&store, b"an object from an ungrouped build");
+    let sweep = gc_for_free_space(&store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!sweep.export_lock_probe_failed);
+    assert_eq!(sweep.collected.removed_objects, 1);
+    assert!(
+        path.is_file(),
+        "a sweep must leave the preallocated lock behind"
+    );
+    assert!(LocalCas::new(&store).find(&spare).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn first_free_space_sweep_needs_no_file_for_its_export_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let spare = store_object(store, b"an object from before export leases");
+    let receipts = store.join("build-receipts");
+    assert!(!receipts.exists(), "the store predates export leases");
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        !receipts.exists(),
+        "a full store cannot allocate a new lock"
+    );
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert!(LocalCas::new(store).find(&spare).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let sweep = ExportRuns::probe_with_directory(store, |_| Ok(ExportDirectory::Unsupported));
+    assert!(matches!(sweep, ExportRuns::Idle { .. }));
+
+    let path = store.join(EXPORT_RUNS_LOCK);
+    let file = open_export_runs_file(&path, false).unwrap();
+    assert!(matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(sweep);
+
+    // Once created, both paths use the same regular lease. They do not
+    // depend on a working directory flock.
+    let grouped = lease_export_run_with(
+        store,
+        |path| open_export_runs_file(path, true),
+        |_| Ok(None),
+    )
+    .unwrap();
+    // Probe as that filesystem would, not through this machine's working
+    // directory locks, so these go through the regular lease alone as well.
+    let probe = || ExportRuns::probe_with_directory(store, |_| Ok(ExportDirectory::Unsupported));
+    assert!(matches!(probe(), ExportRuns::Active));
+    drop(grouped);
+    assert!(matches!(probe(), ExportRuns::Idle { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_readable_existing_export_lock_does_not_require_write_access() {
+    use std::fs::TryLockError;
+    use std::io::{Error, ErrorKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(EXPORT_RUNS_LOCK);
+    let original = open_export_runs_file(&path, true).unwrap();
+    let reopen =
+        || reopen_export_runs_read_only(&path, || Err(Error::from(ErrorKind::PermissionDenied)));
+
+    // Release the build's lock through its lease, which unlocks it. Closing the
+    // file alone leaves it held by a child another test is forking.
+    let builder = ExportRunLease::single(reopen().unwrap());
+    builder.file.lock_shared().unwrap();
+    let collector = reopen().unwrap();
+    assert!(matches!(
+        collector.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(builder);
+    collector.try_lock().unwrap();
+    assert!(matches!(
+        original.try_lock_shared(),
+        Err(TryLockError::WouldBlock)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_full_store_keeps_the_directory_lease_even_if_a_regular_lock_appears() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let output = store_object(
+        store,
+        b"output from the build that could not create its lock file",
+    );
+    let lease = lease_export_run_with(
+        store,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+        lock_shared_export_directory,
+    )
+    .unwrap();
+
+    assert!(!store.join(EXPORT_RUNS_LOCK).exists());
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+
+    // Once space is available, another build could create the regular file
+    // and release its own lease while the first build is still running.
+    drop(lease_export_run(store).unwrap());
+    assert!(store.join(EXPORT_RUNS_LOCK).exists());
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+
+    drop(lease);
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.collected.removed_objects, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exhausted_quota_keeps_the_directory_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let lease = lease_export_run_with(
+        store,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::QuotaExceeded)),
+        lock_shared_export_directory,
+    )
+    .unwrap();
+    assert!(!store.join(EXPORT_RUNS_LOCK).exists());
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    drop(lease);
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_access_error_is_not_a_regular_file_fallback() {
+    use std::io::{Error, ErrorKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).unwrap();
+
+    let sweep =
+        ExportRuns::probe_with_directory(store, |_| Err(Error::from(ErrorKind::PermissionDenied)));
+    assert!(matches!(sweep, ExportRuns::ProbeFailed));
+
+    let grouped = lease_export_run_with(
+        store,
+        |_| panic!("must not open the regular lock without checking the directory"),
+        |_| Err(Error::from(ErrorKind::PermissionDenied)),
+    );
+    assert!(grouped.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sweep_observes_regular_only_builds_and_holds_both_locks_when_idle() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let file = open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).unwrap();
+    file.lock_shared().unwrap();
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    file.unlock().unwrap();
+
+    let sweep = ExportRuns::probe(store);
+    assert!(matches!(sweep, ExportRuns::Idle { .. }));
+    assert!(matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let directory = std::fs::File::open(store).unwrap();
+    assert!(matches!(
+        directory.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(sweep);
+    file.try_lock_shared().unwrap();
+    directory.try_lock_shared().unwrap();
+}
+
+#[test]
+fn failed_export_probe_keeps_objects_but_does_not_claim_a_running_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let object = store_object(store, b"the lease state is unknown");
+    // A directory at the regular lock's path is not openable for a lock.
+    std::fs::create_dir_all(store.join(EXPORT_RUNS_LOCK)).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_run_active);
+    assert!(swept.export_lock_probe_failed);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&object).unwrap().is_some());
+}
+
+#[test]
+fn a_free_space_sweep_leaves_the_store_alone_while_a_grouped_build_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    // What a build has produced so far: no receipt names it until the
+    // command finishes.
+    let output = store_object(store, b"compiled a moment ago");
+    let action = store_result(store, "in-flight action", std::slice::from_ref(&output));
+    let objects = stats(store).unwrap().objects;
+    let lease = lease_export_run(store).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, objects);
+    assert_eq!(swept.collected.removed_objects, 0);
+    assert_eq!(swept.collected.removed_action_results, 0);
+    assert!(
+        LocalActionCache::new(store)
+            .find(&action)
+            .unwrap()
+            .is_some()
+    );
+
+    // The build ended without a receipt, as a failed one does.
+    drop(lease);
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 0);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_none());
+}
+
+#[test]
+fn a_grouped_build_starts_only_after_a_free_space_sweep_stops_evicting() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().to_path_buf();
+    let sweeping = ExportRuns::probe(&store);
+    assert!(matches!(sweeping, ExportRuns::Idle { .. }));
+    let (started, build) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn({
+        let store = store.clone();
+        move || {
+            let lease = lease_export_run(&store).unwrap();
+            started.send(()).unwrap();
+            lease
+        }
+    });
+
+    assert!(
+        build.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a build must not restore results a sweep has already listed for eviction"
+    );
+    drop(sweeping);
+    build.recv_timeout(Duration::from_secs(30)).unwrap();
+    let lease = builder.join().unwrap();
+    assert!(matches!(ExportRuns::probe(&store), ExportRuns::Active));
+    drop(lease);
+    assert!(matches!(ExportRuns::probe(&store), ExportRuns::Idle { .. }));
+}
+
+#[test]
+fn grouped_builds_share_the_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = lease_export_run(directory.path()).unwrap();
+    let second = lease_export_run(directory.path()).unwrap();
+
+    drop(first);
+
+    assert!(
+        matches!(ExportRuns::probe(directory.path()), ExportRuns::Active),
+        "one build finishing must not expose another still running"
+    );
+    drop(second);
+}
+
+#[test]
+fn a_budget_sweep_does_not_wait_on_grouped_builds() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let output = store_object(store, b"compiled a moment ago");
+    let _lease = lease_export_run(store).unwrap();
+
+    gc(store, 0).unwrap();
+
+    assert!(LocalCas::new(store).find(&output).unwrap().is_none());
+}
+
+#[test]
+fn a_budget_sweep_can_still_evict_what_a_group_has_not_exported() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, output, _) = pending_export(store, "github-run-42/over-budget");
+
+    // `gc.max_size` is a limit the user set for the store itself, so a store
+    // that cannot meet it any other way gives these up, last.
+    gc(store, 0).unwrap();
+
+    assert!(LocalCas::new(store).find(&output).unwrap().is_none());
+    assert!(
+        LocalActionCache::new(store)
+            .find(&action)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -1919,6 +2817,363 @@ fn evicts_objects_no_live_checkout_needs_before_older_rooted_ones() {
 }
 
 #[test]
+fn evicts_rooted_objects_the_latest_build_did_not_use_before_ones_it_did() {
+    // Two checkouts of one lockfile share a manifest identity. The earlier
+    // one built with other flags and is gone; the latest one is live, and
+    // its compilations re-stored an object the earlier one had written. That
+    // object keeps the earlier write's access time, so access time alone
+    // ranks it below an object only the earlier build used.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let earlier = directory.path().join("earlier");
+    let latest = directory.path().join("latest");
+    std::fs::create_dir_all(&earlier).unwrap();
+    std::fs::create_dir_all(&latest).unwrap();
+    let identity = "a".repeat(64);
+
+    let only_earlier = store_object(&store, b"0123456789");
+    let shared = store_object(&store, b"abcdefghij");
+    let earlier_action = store_result(
+        &store,
+        "earlier action",
+        &[only_earlier.clone(), shared.clone()],
+    );
+    let latest_action = store_result(&store, "latest action", std::slice::from_ref(&shared));
+    record_build(
+        &store,
+        &identity,
+        &earlier,
+        std::slice::from_ref(&earlier_action),
+    );
+    // The manifest keeps every invocation either build predicted, so both
+    // actions stay rooted while the latest checkout lives.
+    record_build(
+        &store,
+        &identity,
+        &latest,
+        &[earlier_action, latest_action.clone()],
+    );
+    record_build_receipt(
+        &store,
+        &"c".repeat(64),
+        &identity,
+        &latest,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"latest invocation"),
+            action: latest_action,
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    // Both written the same day, so no build's use refreshed either.
+    age(&store, &shared, Duration::from_secs(2 * 60 * 60));
+    age(&store, &only_earlier, Duration::from_secs(60 * 60));
+    std::fs::remove_dir_all(&earlier).unwrap();
+
+    gc(&store, stats(&store).unwrap().total_bytes() - 10).unwrap();
+
+    let cas = LocalCas::new(&store);
+    assert!(
+        cas.find(&shared).unwrap().is_some(),
+        "the latest build of a live checkout used this object"
+    );
+    assert!(
+        cas.find(&only_earlier).unwrap().is_none(),
+        "only a build that no longer exists used this object"
+    );
+}
+
+/// Record a checkout whose manifest predicts one compilation per package, each
+/// with one output, and return the outputs in the same order.
+fn record_packages<const N: usize>(
+    store: &Path,
+    identity: &str,
+    workspace_root: &Path,
+    adapter: &str,
+    packages: [(&str, &[String]); N],
+) -> [CacheDigest; N] {
+    record_payloads(
+        store,
+        identity,
+        workspace_root,
+        packages.map(|(label, inputs)| {
+            let payload = serde_json::json!({ "version": 1, "inputs": inputs });
+            (label, adapter, payload)
+        }),
+    )
+}
+
+/// [`record_packages`] with each prediction's adapter and payload spelled out.
+fn record_payloads<const N: usize>(
+    store: &Path,
+    identity: &str,
+    workspace_root: &Path,
+    predictions: [(&str, &str, serde_json::Value); N],
+) -> [CacheDigest; N] {
+    let built = predictions.map(|(label, adapter, payload)| {
+        let output = store_object(store, format!("{label} output").as_bytes());
+        let action = store_result(store, label, std::slice::from_ref(&output));
+        let prediction = ActionPrediction {
+            invocation: CacheDigest::blake3(label.as_bytes()),
+            action,
+            adapter: adapter.into(),
+            payload: payload.to_string(),
+        };
+        (output, prediction)
+    });
+    record_checkout(store, identity, workspace_root, workspace_root).unwrap();
+    let manifest = serde_json::json!({
+        "version": 1,
+        "task": identity,
+        "predictions": built.iter().map(|(_, prediction)| prediction).collect::<Vec<_>>(),
+    });
+    let path = store
+        .join(TASK_MANIFESTS_DIR)
+        .join(format!("{identity}.json"));
+    write_atomic(&path, &serde_json::to_vec(&manifest).unwrap()).unwrap();
+    built.map(|(output, _)| output)
+}
+
+/// A C compilation's payload: its inputs and the name of its source file.
+fn c_payload(source_name: &str, inputs: &[String]) -> serde_json::Value {
+    serde_json::json!({ "version": 1, "inputs": inputs, "source_name": source_name })
+}
+
+fn registry_inputs(package: &str) -> Vec<String> {
+    ["src/lib.rs", "src/other.rs"]
+        .map(|file| format!("${{cargo_registry}}/src/index.crates.io-0000/{package}/{file}"))
+        .to_vec()
+}
+
+fn write_lockfile(workspace_root: &Path, versions: &[(&str, &str)]) {
+    let mut lockfile =
+        String::from("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    for (name, version) in versions {
+        lockfile.push_str(&format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        ));
+    }
+    std::fs::create_dir_all(workspace_root).unwrap();
+    std::fs::write(workspace_root.join("Cargo.lock"), lockfile).unwrap();
+}
+
+/// Mark every output as older than the unrooted spare each test adds, so only
+/// rooting can keep one.
+fn assert_survivors(store: &Path, outputs: &[(&CacheDigest, bool)]) {
+    let cas = LocalCas::new(store);
+    for (output, _) in outputs {
+        age(store, output, Duration::from_secs(2 * 60 * 60));
+    }
+    let spare = store_object(store, b"unrooted spare");
+    age(store, &spare, Duration::from_secs(60 * 60));
+    // Evict everything nothing roots, and nothing more.
+    let unrooted: u64 = outputs
+        .iter()
+        .filter(|(_, survives)| !survives)
+        .map(|(output, _)| output.size)
+        .sum();
+    gc(
+        store,
+        stats(store).unwrap().total_bytes() - unrooted - spare.size,
+    )
+    .unwrap();
+    for (index, (output, survives)) in outputs.iter().enumerate() {
+        assert_eq!(
+            cas.find(output).unwrap().is_some(),
+            *survives,
+            "output {index}"
+        );
+    }
+}
+
+#[test]
+fn replaced_registry_versions_stop_being_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("checkout");
+    write_lockfile(&checkout, &[("dep", "2.0.0"), ("other", "1.0.0+meta")]);
+    let compacted = mbx_cache_core::prefix_coding::compact_paths(&registry_inputs("dep-1.0.0"));
+    let c_inputs = [
+        registry_inputs("native-sys-0.1.0")[0].clone(),
+        format!(
+            "@include-manifest:{}",
+            registry_inputs("native-sys-0.1.0")[1]
+        ),
+        "${target}/debug/build/native-sys/out/config.h".to_string(),
+        "/usr/include/stdio.h".to_string(),
+    ];
+    let record = |label, inputs: &[String]| {
+        let payload = serde_json::json!({ "version": 1, "inputs": inputs });
+        (label, "rustc", payload)
+    };
+    let [old, current, metadata, c_old, local] = record_payloads(
+        &store,
+        &"a".repeat(64),
+        &checkout,
+        [
+            record("old", &compacted),
+            record("current", &registry_inputs("dep-2.0.0")),
+            record("metadata", &registry_inputs("other-1.0.0+meta")),
+            ("c", "cc-path-binding-v3", c_payload("lib.rs", &c_inputs)),
+            record("local", &["${workspace}/src/lib.rs".to_string()]),
+        ],
+    );
+
+    assert_survivors(
+        &store,
+        &[
+            (&old, false),
+            (&current, true),
+            (&metadata, true),
+            (&c_old, false),
+            (&local, true),
+        ],
+    );
+}
+
+#[test]
+fn compilations_that_only_touch_a_replaced_version_stay_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("checkout");
+    write_lockfile(&checkout, &[("dep", "2.0.0")]);
+    let replaced = registry_inputs("dep-1.0.0")[0].clone();
+    let with = |own: &str| [own.to_string(), replaced.clone()];
+    let rust = |inputs: &[String]| serde_json::json!({ "version": 1, "inputs": inputs });
+    let outputs = record_payloads(
+        &store,
+        &"a".repeat(64),
+        &checkout,
+        [
+            // A build script that reruns on a file in its own package.
+            ("run", "build-script", rust(std::slice::from_ref(&replaced))),
+            // A crate that links against a library a replaced package ships.
+            (
+                "native",
+                "rustc",
+                rust(&[
+                    "${cargo_home}/git/checkouts/app/src/lib.rs".to_string(),
+                    format!("@native-directory:{replaced}"),
+                ]),
+            ),
+            ("include", "rustc", rust(&with("${workspace}/src/lib.rs"))),
+            (
+                "workspace c",
+                "cc-path-binding-v3",
+                c_payload("shim.c", &with("${workspace}/shim.c")),
+            ),
+            (
+                "generated c",
+                "cc-path-binding-v3",
+                c_payload("wrap.c", &with("${target}/debug/build/app/out/wrap.c")),
+            ),
+            (
+                "unnamed c",
+                "cc-path-binding-v3",
+                c_payload("", std::slice::from_ref(&replaced)),
+            ),
+        ],
+    );
+
+    assert_survivors(&store, &outputs.each_ref().map(|output| (output, true)));
+}
+
+#[test]
+fn a_version_any_live_checkout_locks_stays_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let updated = directory.path().join("updated");
+    let behind = directory.path().join("behind");
+    write_lockfile(&updated, &[("dep", "2.0.0")]);
+    write_lockfile(&behind, &[("dep", "1.0.0")]);
+    let [old] = record_packages(
+        &store,
+        &"a".repeat(64),
+        &updated,
+        "rustc",
+        [("old", &registry_inputs("dep-1.0.0"))],
+    );
+    record_checkout(&store, &"b".repeat(64), &behind, &behind).unwrap();
+
+    assert_survivors(&store, &[(&old, true)]);
+}
+
+#[test]
+fn a_checkout_without_a_readable_lockfile_keeps_its_whole_manifest() {
+    for lockfile in [None, Some("not a lockfile [")] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store");
+        let checkout = directory.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        if let Some(text) = lockfile {
+            std::fs::write(checkout.join("Cargo.lock"), text).unwrap();
+        }
+        let [output] = record_packages(
+            &store,
+            &"a".repeat(64),
+            &checkout,
+            "rustc",
+            [("dep", &registry_inputs("dep-1.0.0"))],
+        );
+
+        assert_survivors(&store, &[(&output, true)]);
+    }
+}
+
+/// Make `path` a file whose open never returns: a FIFO nobody writes to. It
+/// stands in for a lockfile in a folder macOS guards with a prompt that
+/// nobody is there to answer, or on a mount that has stopped responding.
+#[cfg(unix)]
+fn write_lockfile_that_never_opens(workspace_root: &Path) {
+    std::fs::create_dir_all(workspace_root).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(workspace_root.join("Cargo.lock"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lockfile_that_never_opens_does_not_stop_collection() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let stuck = directory.path().join("guarded").join("checkout");
+    let readable = directory.path().join("readable");
+    write_lockfile_that_never_opens(&stuck);
+    write_lockfile(&readable, &[("dep", "2.0.0")]);
+    let [kept] = record_packages(
+        &store,
+        &"a".repeat(64),
+        &stuck,
+        "rustc",
+        [("stuck", &registry_inputs("dep-1.0.0"))],
+    );
+    let [replaced] = record_packages(
+        &store,
+        &"b".repeat(64),
+        &readable,
+        "rustc",
+        [("replaced", &registry_inputs("dep-1.0.0"))],
+    );
+
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        CHECKOUT_READ_LIMIT.set(Some(Duration::from_secs(1)));
+        // Nothing is known about what the stuck checkout still wants, so its
+        // manifest stays whole; the readable one is judged as usual.
+        assert_survivors(&store, &[(&kept, true), (&replaced, false)]);
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("collection finishes without the lockfile");
+}
+
+#[test]
 fn keeps_rooting_when_a_sibling_worktree_survives() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path().join("store");
@@ -2045,6 +3300,25 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     let old = Duration::from_secs(3 * 24 * 60 * 60);
     let kept = write_manifest_aged(&store, &claimed, 10, old);
     let dropped = write_manifest_aged(&store, &unclaimed, 100, old);
+    // Compiler records: one per manifest, one a stopped build left without a
+    // manifest, and one a running build is still writing.
+    let records = [
+        (&claimed, old),
+        (&unclaimed, old),
+        (&"4".repeat(64), old),
+        (&"5".repeat(64), Duration::from_secs(60)),
+    ]
+    .map(|(identity, age)| {
+        let path = mbx_cache_core::compiler_record_path(&store, identity).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        crate::filetime_compat::set_file_mtime(
+            &path,
+            filetime::FileTime::from_system_time(SystemTime::now() - age),
+        )
+        .unwrap();
+        path
+    });
     // Left behind by a manifest that is already gone.
     let orphan_lock = task_manifest_lock_path(&store, &"3".repeat(64));
     std::fs::write(&orphan_lock, b"").unwrap();
@@ -2068,6 +3342,11 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     assert!(!dropped.exists());
     assert!(!task_manifest_lock_path(&store, &unclaimed).exists());
     assert!(!orphan_lock.exists());
+    // A compiler record goes with its manifest, or once idle without one.
+    assert!(records[0].exists());
+    assert!(!records[1].exists());
+    assert!(!records[2].exists());
+    assert!(records[3].exists());
 }
 
 #[test]
@@ -2101,6 +3380,48 @@ fn keeps_an_unclaimed_manifest_another_process_has_locked() {
 
     assert_eq!(outcome.removed_task_manifests, 0);
     assert!(path.exists());
+}
+
+#[test]
+fn keeps_a_compiler_record_whose_task_another_process_has_locked() {
+    // A build writes its record under the manifest's lock, so a sweep that
+    // found an old record waits on the build rather than removing the record
+    // the build is replacing.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "6".repeat(64);
+    let path = mbx_cache_core::compiler_record_path(store, &identity).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    let lock_path = task_manifest_lock_path(store, &identity);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let mut held = fslock::LockFile::open(&lock_path).unwrap();
+    held.lock().unwrap();
+
+    gc(store, u64::MAX).unwrap();
+    assert!(path.exists());
+
+    held.unlock().unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!path.exists());
+    // Kept, since a build may be waiting on it, until it too is idle.
+    assert!(lock_path.exists());
+    crate::filetime_compat::set_file_mtime(
+        &lock_path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!lock_path.exists());
 }
 
 #[test]
@@ -2168,6 +3489,7 @@ fn forgets_a_claim_no_build_has_renewed() {
             .as_secs()
             - CHECKOUT_RETENTION.as_secs()
             - 1,
+        volume: None,
     };
     write_atomic(
         &checkout_record_path(&store, &identity, &checkout),
@@ -2242,6 +3564,188 @@ fn keeps_a_missing_checkout_beneath_a_different_filesystem() {
         directory.path(),
         Path::new("/proc/mbx-checkout-that-does-not-exist")
     ));
+}
+
+/// Tests run on whatever filesystem holds the temporary directory, and some,
+/// such as tmpfs, have no identifier to record.
+fn named_volume(path: &Path) -> Option<String> {
+    let id = volume::volume_id(path);
+    if id.is_none() {
+        eprintln!("skipped: {} is on a volume without an ID", path.display());
+    }
+    id
+}
+
+#[test]
+fn believes_a_missing_checkout_only_on_the_volume_it_was_recorded_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let removed = directory.path().join("gone/deeper/still");
+
+    // The parent that is left is on some other volume, as `/Volumes` is once
+    // a drive is unplugged. That the store is on it too proves nothing.
+    assert!(recorded_checkout_is_live(&store, &removed, Some("another")));
+    assert!(!recorded_checkout_is_live(&store, &removed, None));
+
+    let Some(volume) = named_volume(directory.path()) else {
+        return;
+    };
+    assert!(!recorded_checkout_is_live(&store, &removed, Some(&volume)));
+    // Where the store is has no say once the record names a volume.
+    assert!(!recorded_checkout_is_live(
+        Path::new("/proc/no-store-here"),
+        &removed,
+        Some(&volume)
+    ));
+    assert!(recorded_checkout_is_live(
+        &store,
+        directory.path(),
+        Some("another")
+    ));
+}
+
+/// Runs only with the temporary directory on Btrfs and its tools installed.
+#[cfg(target_os = "linux")]
+#[test]
+fn finds_a_checkout_deleted_along_with_its_btrfs_subvolume() {
+    let directory = tempfile::tempdir().unwrap();
+    let subvolume = directory.path().join("subvolume");
+    let created = std::process::Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(&subvolume)
+        .output();
+    if !created.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: cannot create a Btrfs subvolume");
+        return;
+    }
+    let store = directory.path().join("store");
+    let checkout = subvolume.join("project");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let volume = checkout_volume(&store, &checkout);
+    assert!(volume.is_some());
+
+    std::fs::remove_dir_all(&subvolume).unwrap();
+    assert!(!recorded_checkout_is_live(
+        &store,
+        &checkout,
+        volume.as_deref()
+    ));
+}
+
+#[test]
+fn records_no_volume_for_a_checkout_beside_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("project");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let identity = "5".repeat(64);
+    // The store does not exist yet, as before a first build.
+    assert_eq!(checkout_volume(&store, &checkout), None);
+    record_checkout(&store, &identity, &checkout, &checkout.join("target")).unwrap();
+
+    // An older mbx sharing the store refuses a record with a field it does not
+    // know, so the usual setup must not write one.
+    let record = std::fs::read(checkout_record_path(&store, &identity, &checkout)).unwrap();
+    let record = serde_json::from_slice::<serde_json::Value>(&record).unwrap();
+    assert!(record.get("volume").is_none(), "{record}");
+}
+
+#[test]
+fn sweeps_a_checkout_by_the_volume_its_record_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let identity = "6".repeat(64);
+    let record = |name: &str, volume: Option<String>| {
+        let workspace_root = directory.path().join(name);
+        let path = checkout_record_path(&store, &identity, &workspace_root);
+        let record = CheckoutRecord {
+            version: CHECKOUT_RECORD_VERSION,
+            target_dir: workspace_root.join("target"),
+            workspace_root,
+            updated_secs: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            volume,
+        };
+        write_atomic(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+        path
+    };
+    let unmounted = record("unmounted", Some("another".into()));
+    assert_eq!(
+        checkout_volumes(&store),
+        BTreeMap::from([(
+            directory.path().join("unmounted"),
+            Some("another".to_owned())
+        )])
+    );
+    let deleted = named_volume(directory.path()).map(|volume| record("deleted", Some(volume)));
+
+    let found = stats(&store).unwrap();
+    assert_eq!(found.live_checkouts, 1);
+    assert_eq!(found.stale_checkouts, u64::from(deleted.is_some()));
+    gc(&store, u64::MAX).unwrap();
+    assert!(unmounted.exists());
+    assert!(deleted.is_none_or(|path| !path.exists()));
+}
+
+#[test]
+fn takes_the_volume_of_a_checkout_from_its_newest_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let workspace_root = directory.path().join("project");
+    let record = |identity: &str, updated_secs: u64, volume: Option<&str>| {
+        let record = CheckoutRecord {
+            version: CHECKOUT_RECORD_VERSION,
+            target_dir: workspace_root.join("target"),
+            workspace_root: workspace_root.clone(),
+            updated_secs,
+            volume: volume.map(str::to_owned),
+        };
+        let path = checkout_record_path(&store, &identity.repeat(64), &workspace_root);
+        write_atomic(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+    };
+    let volume = || checkout_volumes(&store).remove(&workspace_root);
+    record("1", 10, Some("old"));
+    record("2", 20, Some("new"));
+    record("3", 5, Some("oldest"));
+    assert_eq!(volume(), Some(Some("new".to_owned())));
+    // Moved onto the volume of the store, which a record leaves unsaid.
+    record("0", 30, None);
+    assert_eq!(volume(), Some(None));
+}
+
+/// The store goes on tmpfs, so that a checkout in the temporary directory is on
+/// another volume.
+#[cfg(target_os = "linux")]
+#[test]
+fn leaves_the_volume_out_of_group_receipts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let Ok(store) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    };
+    let volume = checkout_volume(store.path(), checkout.path());
+    if volume.is_none() {
+        eprintln!("skipped: no second volume with an ID");
+        return;
+    }
+    let (run, identity) = ("a".repeat(64), "b".repeat(64));
+    record_build_receipt(
+        store.path(),
+        &run,
+        &identity,
+        checkout.path(),
+        Some("job"),
+        Vec::new(),
+    )
+    .unwrap();
+    let latest = read_build_receipt(&latest_receipt_path(store.path(), checkout.path())).unwrap();
+    assert_eq!(latest.volume, volume);
+    let group = std::fs::read(group_receipt_path(store.path(), "job", &run)).unwrap();
+    let group = serde_json::from_slice::<serde_json::Value>(&group).unwrap();
+    assert!(group.get("volume").is_none(), "{group}");
 }
 
 #[test]

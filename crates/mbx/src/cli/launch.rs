@@ -31,6 +31,12 @@ static CALLER: std::sync::OnceLock<Environment> = std::sync::OnceLock::new();
 pub fn remember_caller() {
     CALLER.get_or_init(|| {
         let mut environment = restored_environment().unwrap_or_else(|_| current_environment());
+        // Guard state belongs to Cargo execution, not applications launched
+        // after building. Plain launches and live CLI recovery explicitly
+        // preserve the active guard independently of this caller snapshot.
+        for name in super::shim::CARGO_GUARD_ENV {
+            environment.remove(OsStr::new(name));
+        }
         environment.remove(OsStr::new("MBX_CARGO_SHIM_MODE"));
         environment.remove(OsStr::new("MBX_CARGO_SHIM_PATH"));
         environment
@@ -51,21 +57,13 @@ pub(super) fn plain_launch(
         command.env_clear().envs(caller);
         // The caller's snapshot predates this shim entry. Dropping the loop
         // guard's counters would restart them in every re-entry.
-        for name in [
-            super::shim::CARGO_SHIM_DEPTH_ENV,
-            super::shim::CARGO_SHIM_CHAIN_ENV,
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+        preserve_cargo_guard(&mut command);
     }
     // A `+toolchain` argument asks rustup for another toolchain, and the
     // caller's RUSTC or RUSTUP_TOOLCHAIN already settles which compiler runs;
     // any of them wins over Cargo's own.
-    let toolchain_argument = arguments
+    let toolchain_argument = mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| argument.as_str() != "--")
         .any(|argument| argument.starts_with('+'));
     let caller_chose = ["RUSTC", "CARGO_BUILD_RUSTC", "RUSTUP_TOOLCHAIN"]
         .iter()
@@ -106,11 +104,26 @@ pub fn recover_cli() -> Result<Option<ExitCode>> {
         .args(std::env::args_os().skip(1))
         .env_clear()
         .envs(restored_environment()?);
+    if live {
+        // This is still a re-entry into the live Cargo launch. Restore its
+        // build environment, but keep the active guard; only an application
+        // or stale-session recovery starts from the caller's guard state.
+        preserve_cargo_guard(&mut command);
+    }
     if super::is_cargo_shim() {
         command.env("MBX_CARGO_SHIM_MODE", "1");
     }
     let status = command.status()?;
     Ok(Some(super::cargo::exit_code(status)))
+}
+
+fn preserve_cargo_guard(command: &mut Command) {
+    for name in super::shim::CARGO_GUARD_ENV {
+        match std::env::var_os(name) {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
 }
 
 /// Bind the handoff to the selected executable: when it is real Cargo, an
@@ -136,17 +149,15 @@ fn forwarding_launch() -> bool {
 /// these launches with the caller's environment until it offers a stable
 /// resolved-config API. In particular, never replace an unknown runner.
 pub(super) fn needs_plain_launch(arguments: &[String]) -> bool {
-    let args: Vec<_> = arguments
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .collect();
     matches!(cargo_subcommand(arguments), Some("run" | "r"))
-        && args.iter().any(|arg| {
-            arg.starts_with('+')
-                || arg.as_str() == "--config"
-                || arg.starts_with("--config=")
-                || arg.as_str() == "-C"
-        })
+        && mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .any(|arg| {
+                arg.starts_with('+')
+                    || arg.as_str() == "--config"
+                    || arg.starts_with("--config=")
+                    || arg.as_str() == "-C"
+            })
 }
 
 /// Locate the command without interpreting option values or program arguments
@@ -186,10 +197,44 @@ pub(super) fn load_cargo_config() -> Result<cargo_config2::Config> {
     Ok(without_empty_wrappers(cargo_config2::Config::load()?))
 }
 
+/// Load the configuration Cargo reads for this invocation: from the directory
+/// it runs in, or from where `cargo install` starts discovery.
+pub(super) fn load_invocation_config(
+    cwd: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> Result<cargo_config2::Config> {
+    let environment = effective_environment(environment);
+    let cargo_home = cargo_home(cwd, &environment);
+    let root = config_root(cwd, arguments, cargo_home.as_deref());
+    let options = cargo_config2::ResolveOptions::default()
+        .env(environment)
+        .cargo_home(cargo_home);
+    Ok(without_empty_wrappers(
+        cargo_config2::Config::load_with_options(&root, options)?,
+    ))
+}
+
+/// Load unresolved Cargo configuration for `cwd` (preserving raw `[alias]`
+/// string vs. array forms) using the invocation's environment and Cargo home.
+pub(super) fn load_de_config_for(
+    cwd: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<cargo_config2::de::Config> {
+    let environment = effective_environment(environment);
+    let cargo_home = cargo_home(cwd, &environment);
+    Ok(cargo_config2::de::Config::load_with_options(
+        cwd, cargo_home,
+    )?)
+}
+
 #[derive(Default)]
 pub(super) struct ConfiguredWrappers {
     pub rustc: Option<String>,
     pub workspace: Option<String>,
+    /// The workspace wrapper came from `--config`, which Cargo applies to
+    /// this invocation alone, so it must not be exported to what it launches.
+    pub workspace_from_cli: bool,
 }
 
 /// Resolve only the two wrappers that the build session must preserve.
@@ -197,7 +242,8 @@ pub(super) struct ConfiguredWrappers {
 /// `None` means Cargo has a wrapper override this resolver cannot safely
 /// model; the caller should launch Cargo with its original arguments and
 /// environment. Cargo's `--config` overrides are intentionally inspected only
-/// for these keys. Other command-line configuration remains in the cached
+/// for these keys, and take precedence over configuration files and
+/// `CARGO_BUILD_*`. Other command-line configuration remains in the cached
 /// path.
 pub(super) fn configured_wrappers(
     cwd: &Path,
@@ -213,7 +259,11 @@ pub(super) fn configured_wrappers(
     let rustc_needed = !rustc_masked;
     let workspace_needed = !workspace_masked;
 
-    if cli_config_changes_wrappers(arguments, cwd, rustc_needed, workspace_needed) {
+    let cli = cli_wrapper_overrides(arguments, cwd, rustc_needed, workspace_needed)?;
+    // A session defers to a primary wrapper, so it would cache nothing, and
+    // it would hand this invocation's wrapper on to the builds that tests and
+    // build scripts start. An empty value only cancels a configured one.
+    if matches!(cli.rustc, Some(Some(_))) {
         return None;
     }
 
@@ -238,19 +288,22 @@ pub(super) fn configured_wrappers(
         .cargo_home(cargo_home);
     let config = cargo_config2::Config::load_with_options(&root, options).ok()?;
     let config = without_empty_wrappers(config);
-    let rustc = match config.build.rustc_wrapper {
-        Some(path) if rustc_needed => Some(wrapper_path_to_string(path)?),
-        None => None,
-        Some(_) => None,
-    };
-    let workspace = match config.build.rustc_workspace_wrapper {
-        Some(path) if workspace_needed => Some(wrapper_path_to_string(path)?),
-        None => None,
-        Some(_) => None,
+    let workspace_from_cli = cli.names_workspace_wrapper();
+    let resolve = |needed: bool, cli: Option<Option<PathBuf>>, file: Option<PathBuf>| match cli
+        .unwrap_or(file)
+        .filter(|_| needed)
+    {
+        Some(path) => wrapper_path_to_string(path).map(Some),
+        None => Some(None),
     };
     Some(ConfiguredWrappers {
-        rustc: if rustc_needed { rustc } else { None },
-        workspace: if workspace_needed { workspace } else { None },
+        rustc: resolve(rustc_needed, cli.rustc, config.build.rustc_wrapper)?,
+        workspace: resolve(
+            workspace_needed,
+            cli.workspace,
+            config.build.rustc_workspace_wrapper,
+        )?,
+        workspace_from_cli,
     })
 }
 
@@ -284,6 +337,12 @@ fn effective_environment(overlay: &BTreeMap<String, String>) -> Environment {
     environment
 }
 
+/// Cargo's home for an invocation in `cwd`, as Cargo reads it from the
+/// process environment overlaid with `overlay`.
+pub(super) fn cargo_home_for(cwd: &Path, overlay: &BTreeMap<String, String>) -> Option<PathBuf> {
+    cargo_home(cwd, &effective_environment(overlay))
+}
+
 fn cargo_home(cwd: &Path, environment: &Environment) -> Option<PathBuf> {
     if let Some(home) = environment
         .get(OsStr::new("CARGO_HOME"))
@@ -312,6 +371,17 @@ fn cargo_home(cwd: &Path, environment: &Environment) -> Option<PathBuf> {
 /// Where Cargo starts configuration discovery. `cargo install` skips the
 /// caller's directory: it starts at the package `--path` names, or at
 /// `CARGO_HOME` without one.
+/// [`config_root`] for an invocation in `cwd`, with Cargo home read the way
+/// the wrapper resolver reads it.
+pub(super) fn config_root_for(
+    cwd: &Path,
+    arguments: &[String],
+    overlay: &BTreeMap<String, String>,
+) -> PathBuf {
+    let home = cargo_home_for(cwd, overlay);
+    config_root(cwd, arguments, home.as_deref())
+}
+
 fn config_root(cwd: &Path, arguments: &[String], cargo_home: Option<&Path>) -> PathBuf {
     let Some((index, "install")) = cargo_subcommand_at(arguments) else {
         return cwd.to_path_buf();
@@ -385,63 +455,95 @@ fn config_file_is_supported(path: &Path, depth: usize) -> bool {
     })
 }
 
-fn cli_config_changes_wrappers(
+/// The wrappers `--config` sets. The outer `None` leaves configuration files
+/// in charge; `Some(None)` is an empty value, which cancels their wrapper.
+#[derive(Default)]
+struct CliWrappers {
+    rustc: Option<Option<PathBuf>>,
+    workspace: Option<Option<PathBuf>>,
+}
+
+impl CliWrappers {
+    /// Whether Cargo takes a workspace wrapper from `--config` itself. An
+    /// empty value only cancels one, leaving the variable free for mbx.
+    fn names_workspace_wrapper(&self) -> bool {
+        matches!(self.workspace, Some(Some(_)))
+    }
+}
+
+/// Read both wrappers from `--config`, the last occurrence winning as it does
+/// for Cargo. `None` means a needed wrapper may be set in a way this cannot
+/// read: through an `include`, or by a value Cargo would reject.
+fn cli_wrapper_overrides(
     arguments: &[String],
     cwd: &Path,
     rustc_needed: bool,
     workspace_needed: bool,
-) -> bool {
-    let mut arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_str() != "--");
+) -> Option<CliWrappers> {
+    let mut wrappers = CliWrappers::default();
+    if !rustc_needed && !workspace_needed {
+        return Some(wrappers);
+    }
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let value = if argument == "--config" {
-            let Some(value) = arguments.next() else {
-                return rustc_needed || workspace_needed;
-            };
-            value.as_str()
+            arguments.next()?.as_str()
         } else if let Some(value) = argument.strip_prefix("--config=") {
             value
         } else {
             continue;
         };
 
-        let affected = if let Some((key, value)) = value.split_once('=') {
-            let source = format!("{key} = {value}");
-            match toml::from_str::<toml::Value>(&source) {
-                // An included file can set either wrapper, as for a configuration file.
-                Ok(config) if config.get("include").is_some() => {
-                    return rustc_needed || workspace_needed;
+        // Cargo resolves a relative program against the invocation directory,
+        // or for a configuration file against the parent of its directory.
+        let (config, base) = if let Some((key, value)) = value.split_once('=') {
+            match toml::from_str::<toml::Value>(&format!("{key} = {value}")) {
+                Ok(config) => (config, cwd.to_path_buf()),
+                Err(_)
+                    if (rustc_needed && key_is_wrapper(key, "rustc-wrapper"))
+                        || (workspace_needed && key_is_wrapper(key, "rustc-workspace-wrapper")) =>
+                {
+                    return None;
                 }
-                Ok(config) => config_wrapper_keys(&config),
-                Err(_) => (
-                    rustc_needed && key_is_wrapper(key, "rustc-wrapper"),
-                    workspace_needed && key_is_wrapper(key, "rustc-workspace-wrapper"),
-                ),
+                Err(_) => continue,
             }
         } else {
-            let path = PathBuf::from(value);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            };
-            let Ok(source) = std::fs::read_to_string(path) else {
-                return rustc_needed || workspace_needed;
-            };
-            let Ok(config) = toml::from_str::<toml::Value>(&source) else {
-                return rustc_needed || workspace_needed;
-            };
-            if config.get("include").is_some() && (rustc_needed || workspace_needed) {
-                return true;
-            }
-            config_wrapper_keys(&config)
+            let path = cwd.join(value);
+            let config = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            (config, path.parent()?.parent()?.to_path_buf())
         };
-        if (rustc_needed && affected.0) || (workspace_needed && affected.1) {
-            return true;
+        // An included file can set either wrapper, as for a configuration file.
+        if config.get("include").is_some() {
+            return None;
+        }
+        let Some(build) = config.get("build").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (key, needed, wrapper) in [
+            ("rustc-wrapper", rustc_needed, &mut wrappers.rustc),
+            (
+                "rustc-workspace-wrapper",
+                workspace_needed,
+                &mut wrappers.workspace,
+            ),
+        ] {
+            if let Some(value) = build.get(key).filter(|_| needed) {
+                *wrapper = Some(cli_program(value.as_str()?, &base));
+            }
         }
     }
-    false
+    Some(wrappers)
+}
+
+/// A bare name is looked up on `PATH`; anything with a separator is a path.
+fn cli_program(program: &str, base: &Path) -> Option<PathBuf> {
+    if program.is_empty() {
+        None
+    } else if program.chars().any(std::path::is_separator) {
+        Some(base.join(program))
+    } else {
+        Some(program.into())
+    }
 }
 
 fn key_is_wrapper(key: &str, wrapper: &str) -> bool {
@@ -483,7 +585,7 @@ pub(super) fn requested_targets(
     arguments: &[String],
 ) -> Result<Vec<cargo_config2::TargetTriple>> {
     let mut targets = Vec::new();
-    let mut args = arguments.iter().take_while(|arg| arg.as_str() != "--");
+    let mut args = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(arg) = args.next() {
         if arg == "--target" {
             if let Some(target) = args.next() {
@@ -538,11 +640,12 @@ pub(super) fn record_overlay(environment: &mut BTreeMap<String, String>) -> Resu
             restore.insert(name.clone(), caller.get(&name).cloned());
         }
     }
-    for name in environment
-        .keys()
-        .map(OsString::from)
-        .chain(["PATH", "CARGO"].into_iter().map(OsString::from))
-    {
+    for name in environment.keys().map(OsString::from).chain(
+        ["PATH", "CARGO"]
+            .into_iter()
+            .chain(super::shim::CARGO_GUARD_ENV)
+            .map(OsString::from),
+    ) {
         restore.insert(name.clone(), caller.get(&name).cloned());
     }
     restore.insert(RESTORE.into(), None);
@@ -598,11 +701,7 @@ pub(super) struct Launch {
 
 impl Launch {
     pub(super) fn prepare(arguments: &[String], directory: &Path) -> Result<Option<Self>> {
-        let args: Vec<_> = arguments
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .collect();
-        if args
+        if mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
             .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
         {
@@ -919,6 +1018,53 @@ mod tests {
     }
 
     #[test]
+    fn cli_wrappers_resolve_as_cargo_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("workspace");
+        std::fs::create_dir_all(temp.path().join("shared/conf")).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = temp.path().join("shared/conf/wrapper.toml");
+        std::fs::write(&file, "[build]\nrustc-workspace-wrapper = 'bin/driver'\n").unwrap();
+        let overrides = |values: &[&str]| {
+            let arguments: Vec<String> = values
+                .iter()
+                .flat_map(|value| ["--config".into(), (*value).into()])
+                .collect();
+            cli_wrapper_overrides(&arguments, &cwd, true, true)
+        };
+        let workspace = |values: &[&str]| overrides(values).unwrap().workspace;
+
+        assert_eq!(workspace(&["net.offline=true"]), None);
+        assert_eq!(
+            workspace(&["build.rustc-workspace-wrapper='clippy-driver'"]),
+            Some(Some("clippy-driver".into()))
+        );
+        assert_eq!(
+            workspace(&["build.rustc-workspace-wrapper='bin/driver'"]),
+            Some(Some(cwd.join("bin/driver")))
+        );
+        assert_eq!(
+            workspace(&[file.to_str().unwrap()]),
+            Some(Some(temp.path().join("shared").join("bin/driver")))
+        );
+        assert_eq!(
+            workspace(&[
+                "build.rustc-workspace-wrapper='first'",
+                "build.rustc-workspace-wrapper=''",
+            ]),
+            Some(None)
+        );
+        for (value, named) in [("''", false), ("'clippy-driver'", true)] {
+            let value = format!("build.rustc-workspace-wrapper={value}");
+            let wrappers = overrides(&[value.as_str()]).unwrap();
+            assert_eq!(wrappers.names_workspace_wrapper(), named, "{value}");
+        }
+        assert!(overrides(&["build.rustc-workspace-wrapper=unquoted"]).is_none());
+        assert!(overrides(&["build.rustc-workspace-wrapper=1"]).is_none());
+        assert!(overrides(&["include=['extra.toml']"]).is_none());
+    }
+
+    #[test]
     fn run_values_do_not_disable_caching_for_other_commands() {
         for args in [
             vec!["+nightly", "test", "run"],
@@ -940,6 +1086,21 @@ mod tests {
             "a.toml".into(),
             "run".into()
         ]));
+    }
+
+    #[test]
+    fn a_run_programs_options_do_not_ask_for_a_plain_launch() {
+        let plain = |line: &str| {
+            needs_plain_launch(&line.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        };
+        // Cargo gives the program everything from its first argument on.
+        assert!(!plain("run --bin tool generate --config app.toml"));
+        assert!(!plain("run generate -C elsewhere +nightly"));
+        // Ahead of it, the same options are Cargo's.
+        assert!(plain("run --config app.toml generate"));
+        assert!(plain("run --bin tool --config=app.toml generate"));
+        // An alias can redefine `r`, and then they are Cargo's after it too.
+        assert!(plain("r generate --config app.toml"));
     }
 
     #[test]

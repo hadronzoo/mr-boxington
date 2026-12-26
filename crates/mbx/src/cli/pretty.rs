@@ -11,7 +11,8 @@ mod view;
 
 use eyre::{Context, Result};
 use mbx_cache_core::AgentStats;
-use model::{Model, strip_ansi};
+use model::Model;
+pub(super) use model::strip_ansi;
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use ratatui::crossterm::{
     SynchronizedUpdate, cursor,
@@ -51,9 +52,8 @@ fn eligible(arguments: &[String]) -> bool {
     matches!(
         cargo_verb(arguments),
         Some("build" | "b" | "check" | "c" | "clippy" | "run" | "r" | "test" | "t")
-    ) && !arguments
+    ) && !mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|a| a.as_str() != "--")
         .any(|arg| {
             matches!(
                 arg.as_str(),
@@ -73,12 +73,13 @@ fn eligible(arguments: &[String]) -> bool {
         })
 }
 
+/// Ask Cargo for JSON output. The flag goes right after the subcommand:
+/// `cargo run` hands everything from its first positional argument on to the
+/// program, so anything appended later would reach the program instead.
 fn cargo_arguments(arguments: &[String]) -> Vec<String> {
     let mut result = arguments.to_vec();
-    let index = result
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(result.len());
+    let index =
+        super::launch::cargo_subcommand_at(&result).map_or(result.len(), |(index, _)| index + 1);
     result.insert(
         index,
         "--message-format=json,json-diagnostic-rendered-ansi".into(),
@@ -538,7 +539,13 @@ impl Decoder {
                     && ((!model.build_finished && (model.cargo(line) || model.status(line)))
                         || (matches!(mode, Mode::Test) && model.test_line(line)));
                 self.swallow_lf = handled && chunk.ends_with(b"\r");
-                if !handled {
+                // Forwarding an erased progress line would leave a blank row:
+                // the frame ends a line that stops at a bare CR.
+                let erase = !model.build_finished
+                    && !self.partial
+                    && chunk.ends_with(b"\r")
+                    && is_control_only(&self.pending);
+                if !handled && !erase {
                     screen.write(&self.pending)?;
                 }
                 self.pending.clear();
@@ -567,8 +574,13 @@ impl Decoder {
     fn flush_partial(&mut self, screen: &mut Screen, native_output: bool) -> io::Result<()> {
         // Compiler JSON may be emitted in many writes; retain a bounded record.
         // Ordinary partial output (prompts, custom harnesses) is forwarded now.
+        // During the build, control sequences wait for the line they belong to,
+        // and may precede the start of a record.
         if !self.pending.is_empty()
-            && (native_output || self.partial || !self.pending.starts_with(b"{"))
+            && (native_output
+                || self.partial
+                || !(is_control_only(&self.pending)
+                    || strip_ansi(&String::from_utf8_lossy(&self.pending)).starts_with('{')))
         {
             screen.write(&self.pending)?;
             self.pending.clear();
@@ -584,6 +596,15 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+/// Whether output holds terminal control sequences and nothing to read, as when
+/// ConPTY sets up its console or erases Cargo's progress line.
+fn is_control_only(bytes: &[u8]) -> bool {
+    bytes.contains(&0x1b)
+        && strip_ansi(&String::from_utf8_lossy(bytes))
+            .trim()
+            .is_empty()
 }
 
 /// The progress block on screen and the child output waiting to be shown with it.

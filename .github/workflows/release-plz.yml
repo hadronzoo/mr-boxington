@@ -71,7 +71,7 @@ jobs:
 
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
         env:
@@ -183,8 +183,9 @@ jobs:
 
       # MISE_LOCKED prevents a future `latest` from silently replacing the
       # reviewed Communiqué build. Bump it deliberately with `mise lock`.
-      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
+          minimum_release_age: 0s
           install_args: communique
           cache: false
         env:
@@ -202,7 +203,16 @@ jobs:
             echo "::warning title=Communiqué skipped::ANTHROPIC_API_KEY is not configured; keeping the release-plz notes"
             exit 0
           fi
-          communique generate "$TAG" --github-release
+          # communique writes the review report before it updates the release,
+          # so add the report to the summary even when that update fails.
+          append_coverage() {
+            if [[ -f "$RUNNER_TEMP/communique-coverage.md" ]]; then
+              cat "$RUNNER_TEMP/communique-coverage.md" >> "$GITHUB_STEP_SUMMARY" ||
+                echo "::warning::could not add the communique coverage report to the job summary"
+            fi
+          }
+          trap append_coverage EXIT
+          communique generate "$TAG" --github-release --review-report "$RUNNER_TEMP/communique-coverage.md"
 
   publish-release:
     name: Publish release
@@ -248,7 +258,9 @@ jobs:
           cache: rust
 
       - name: Install documentation tools
-        uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 0s
 
       # Builds `mbx` at the version currently on `main`. The release branch
       # differs only in version numbers and changelogs, so the render below
@@ -259,7 +271,7 @@ jobs:
 
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
         env:

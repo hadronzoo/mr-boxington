@@ -12,7 +12,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
-pub(crate) const ATTACHMENT: &str = "cargo-workspace-state-v1";
+/// Bundles under the first version's name do not say whether they hold code for
+/// one processor or crates checked against a live database, so they restore no
+/// scheduler state.
+pub(crate) const ATTACHMENT: &str = "cargo-workspace-state-v2";
 const VERSION: u8 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,6 +30,11 @@ struct Bundle {
 struct WorkspaceState {
     workspace_root: PathBuf,
     signature: CacheDigest,
+    /// The processor this target was built on, when Cargo recorded flags that
+    /// compile for it. Cargo takes the restored outputs for fresh and never
+    /// asks for a key that would tell the machines apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_cpu: Option<String>,
     inline_archive: CacheDigest,
     inline_files: Vec<FileMetadata>,
     references: Vec<FileReference>,
@@ -84,12 +92,40 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
         if !target.target_dir.is_dir() || !target.workspace_root.is_dir() {
             continue;
         }
-        workspaces.push(capture_workspace(
+        let recorded = scan_fingerprints(&target.target_dir)?;
+        let host_cpu = if recorded.native {
+            match crate::host_cpu::of_workspace(&target.workspace_root) {
+                Ok(host_cpu) => Some(host_cpu),
+                Err(error) => {
+                    log::warn!(
+                        "leaving {} out of the bundle: it was compiled for this machine's processor, which is unknown: {error:#}",
+                        target.target_dir.display()
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut captured = BTreeSet::new();
+        let workspace = capture_workspace(
             &cas,
             target,
+            host_cpu,
+            &recorded.left_out,
             &executable_digest,
-            &mut objects,
-        )?);
+            &mut captured,
+        )?;
+        // The first scan does not speak for what a build wrote after it.
+        if scan_fingerprints(&target.target_dir)? != recorded {
+            log::warn!(
+                "leaving {} out of the bundle: a build changed it during the export",
+                target.target_dir.display()
+            );
+            continue;
+        }
+        objects.append(&mut captured);
+        workspaces.push(workspace);
     }
     if workspaces.is_empty() {
         return Ok(ExportAdditions::default());
@@ -110,6 +146,8 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
 fn capture_workspace(
     cas: &LocalCas,
     target: &WorkspaceTarget,
+    host_cpu: Option<String>,
+    left_out: &BTreeSet<PathBuf>,
     executable_digest: &CacheDigest,
     objects: &mut BTreeSet<CacheDigest>,
 ) -> Result<WorkspaceState> {
@@ -119,6 +157,9 @@ fn capture_workspace(
     let mut inline_files = Vec::new();
     let mut symlinks = Vec::new();
     for path in tree_entries(&target.target_dir)? {
+        if path.ancestors().any(|parent| left_out.contains(parent)) {
+            continue;
+        }
         let relative = path.strip_prefix(&target.target_dir)?.to_path_buf();
         validate_relative_path(&relative)?;
         let metadata = std::fs::symlink_metadata(&path)?;
@@ -172,6 +213,7 @@ fn capture_workspace(
     Ok(WorkspaceState {
         workspace_root: target.workspace_root.clone(),
         signature: workspace_signature(&target.workspace_root)?,
+        host_cpu,
         inline_archive,
         inline_files,
         references,
@@ -237,6 +279,12 @@ pub(crate) fn restore_with(
         return Ok(None);
     };
     validate_state(state)?;
+    if let Some(host_cpu) = &state.host_cpu
+        && !crate::host_cpu::of_workspace(workspace_root).is_ok_and(|here| here == *host_cpu)
+    {
+        log::debug!("leaving out workspace state that was compiled for another processor");
+        return Ok(None);
+    }
     let destination =
         crate::target::place(config, workspace_root, target_dir, target_requested, lease)
             .unwrap_or_else(|| target_dir.to_path_buf());
@@ -386,12 +434,82 @@ fn restore_reference(root: &Path, reference: &FileReference, source: &Path) -> R
     )
 }
 
+/// Create the bundle's links, refusing any that leads out of `root`.
+///
+/// [`validate_link`] reads one link's text. Links can also combine: through
+/// `u -> .`, the target `u/u/../..` leaves the directory although its own text
+/// does not. The restored tree is asked instead of the list of links, because
+/// it knows which names the file system treats as the same.
 fn restore_symlinks(root: &Path, links: &[Symlink]) -> Result<()> {
     for link in links {
-        let destination = root.join(&link.path);
-        create_symlink(&link.target, &destination, link.directory)?;
+        let mut parent = root.to_path_buf();
+        for component in link.path.parent().into_iter().flat_map(Path::components) {
+            parent.push(component);
+            if std::fs::symlink_metadata(&parent)?.is_symlink() {
+                bail!(
+                    "workspace state places {} below a link",
+                    link.path.display()
+                );
+            }
+        }
+        create_symlink(&link.target, &root.join(&link.path), link.directory)?;
+    }
+    for link in links {
+        if !resolves_inside(root, link)? {
+            bail!(
+                "workspace state contains unsafe link {}",
+                link.path.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether following `link` stays below `root` at every step, whatever the
+/// parts that do not exist yet turn out to be. A loop, or a chain too long for
+/// any system to follow, leads nowhere and so not outside either.
+fn resolves_inside(root: &Path, link: &Symlink) -> Result<bool> {
+    /// The most links any supported system follows in one path, which is
+    /// Windows. Linux stops at 40 and macOS at 32.
+    const MAX_LINKS: usize = 63;
+
+    let parts = |path: &Path| {
+        path.components()
+            .rev()
+            .map(|component| component.as_os_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // `reached` never holds a link, so removing its last part is what `..` does.
+    let mut reached = link.path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut pending = parts(&link.target);
+    // `link` itself is the first.
+    let mut followed = 1;
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                if !reached.pop() {
+                    return Ok(false);
+                }
+            }
+            Some(Component::Normal(name)) => {
+                let next = reached.join(name);
+                let path = root.join(&next);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_symlink() => {
+                        followed += 1;
+                        if followed > MAX_LINKS {
+                            return Ok(true);
+                        }
+                        pending.extend(parts(&std::fs::read_link(&path)?));
+                    }
+                    _ => reached = next,
+                }
+            }
+            Some(Component::Prefix(_) | Component::RootDir) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 fn validate_state(state: &WorkspaceState) -> Result<()> {
@@ -429,6 +547,86 @@ fn tree_entries(root: &Path) -> Result<Vec<PathBuf>> {
     }
     found.sort();
     Ok(found)
+}
+
+/// What Cargo's fingerprints say about a target directory that Cargo itself
+/// does not check again once the directory is restored.
+#[derive(Default, PartialEq, Eq)]
+struct Recorded {
+    /// Flags that compile for the building machine's own processor are among
+    /// its rustflags, or in a variable a build script reads.
+    native: bool,
+    /// The fingerprint directories of crates that depend on `sqlx`. Their
+    /// macros may have asked a database that has changed since, so they are
+    /// left out: Cargo then compiles those crates again, through the cache.
+    /// So are those whose fingerprint cannot be parsed.
+    left_out: BTreeSet<PathBuf>,
+    /// Every fingerprint read, to tell whether a build has changed one since.
+    contents: BTreeMap<PathBuf, CacheDigest>,
+}
+
+fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
+    let mut recorded = Recorded::default();
+    for path in tree_entries(target_dir)? {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && let Some(unit) = fingerprint_directory(&path)
+            && path.is_file()
+        {
+            let text = std::fs::read_to_string(&path)
+                .wrap_err_with(|| format!("could not read {}", path.display()))?;
+            recorded
+                .contents
+                .insert(path.clone(), CacheDigest::blake3(text.as_bytes()));
+            // Escapes in a recorded value would hide where its words end.
+            let mut strings = Vec::new();
+            let readable = serde_json::from_str(&text)
+                .map(|json| collect_strings(json, &mut strings))
+                .is_ok();
+            recorded.native |= !readable
+                || strings
+                    .iter()
+                    .any(|value| crate::host_cpu::selects_native(value));
+            // A dependency is recorded by the name the crate knows it under.
+            if !readable || strings.iter().any(|name| name == "sqlx") {
+                recorded.left_out.insert(unit.to_path_buf());
+            }
+        }
+    }
+    Ok(recorded)
+}
+
+/// The directory of the fingerprint `path` belongs to, unless a build script
+/// wrote the file.
+fn fingerprint_directory(path: &Path) -> Option<&Path> {
+    let unit = path.parent()?;
+    let mut above = unit.ancestors().map(|directory| directory.file_name());
+    let mut next = || above.next().flatten()?.to_str();
+    let known = match (next(), next(), next(), next()) {
+        (_, Some(".fingerprint"), ..) => true,
+        // Cargo's layout with a directory per unit: `build/<package>/<hash>`.
+        (Some("fingerprint"), Some(hash), Some(_), Some("build")) => hash != "out",
+        _ => false,
+    };
+    known.then_some(unit)
+}
+
+fn collect_strings(json: serde_json::Value, strings: &mut Vec<String>) {
+    match json {
+        serde_json::Value::String(value) => strings.push(value),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_strings(value, strings);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.into_values() {
+                collect_strings(value, strings);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn workspace_signature(root: &Path) -> Result<CacheDigest> {
@@ -547,4 +745,134 @@ fn create_symlink(target: &Path, destination: &Path, directory: bool) -> Result<
         std::os::windows::fs::symlink_file(target, destination)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn restore_links(links: &[(&str, &str)]) -> (tempfile::TempDir, Result<()>) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("staging/target");
+        std::fs::create_dir_all(root.join("debug/deps")).unwrap();
+        std::fs::write(root.join("debug/deps/lib.so.1"), b"library").unwrap();
+        let links = links
+            .iter()
+            .map(|(path, target)| Symlink {
+                path: path.into(),
+                target: target.into(),
+                directory: false,
+            })
+            .collect::<Vec<_>>();
+        for link in &links {
+            validate_relative_path(&link.path).unwrap();
+            validate_link(&link.path, &link.target).unwrap();
+        }
+        let restored = restore_symlinks(&root, &links);
+        (directory, restored)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_only_leave_the_target_together_are_refused() {
+        for links in [
+            // Each of these passes the check of its own text.
+            &[("u", "."), ("p", "u/u/../..")][..],
+            &[("p", "u/u/../.."), ("u", ".")],
+            &[("u", "."), ("p", "u/u/../.."), ("p/escaped", "anything")],
+            &[("debug/up", ".."), ("p", "debug/up/../missing")],
+            &[("here", "debug"), ("here/link", "deps")],
+        ] {
+            let (directory, restored) = restore_links(links);
+            assert!(restored.is_err(), "{links:?}");
+            for outside in ["escaped", "staging/escaped"] {
+                assert!(
+                    std::fs::symlink_metadata(directory.path().join(outside)).is_err(),
+                    "{links:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_stay_in_the_target_are_restored() {
+        let (directory, restored) = restore_links(&[
+            ("debug/deps/lib.so", "lib.so.1"),
+            ("debug/lib.so", "deps/../deps/lib.so"),
+            ("debug/not-built-yet", "../release/app"),
+            ("latest", "debug"),
+            ("through", "latest/deps/lib.so"),
+            ("loop", "loop"),
+            ("debug/there", "back"),
+            ("debug/back", "there"),
+        ]);
+        restored.unwrap();
+        let root = directory.path().join("staging/target");
+        for link in ["debug/deps/lib.so", "debug/lib.so", "through"] {
+            assert_eq!(
+                std::fs::read(root.join(link)).unwrap(),
+                b"library",
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprints_say_what_cargo_would_not_check_again() {
+        let target = tempfile::tempdir().unwrap();
+        let unit = |name: &str, json: &str| {
+            let unit = target.path().join("debug/.fingerprint").join(name);
+            std::fs::create_dir_all(&unit).unwrap();
+            std::fs::write(unit.join("lib.json"), json).unwrap();
+            unit
+        };
+        unit(
+            "plain",
+            r#"{"rustflags":["-O"],"deps":[[1,"sqlx_core",false]]}"#,
+        );
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert!(!recorded.native);
+        assert!(recorded.left_out.is_empty());
+        // Another build is told apart even where it is sorted the same.
+        unit("plain", r#"{"rustflags":["-O2"],"deps":[]}"#);
+        let rebuilt = scan_fingerprints(target.path()).unwrap();
+        assert!(!rebuilt.native && rebuilt.left_out.is_empty());
+        assert!(rebuilt != recorded);
+
+        // The value ends in a line break, which JSON writes as an escape.
+        let script =
+            r#"{"local":[{"RerunIfEnvChanged":{"var":"CFLAGS","val":"-march=native\n"}}]}"#;
+        unit("script", script);
+        let user = unit("user", r#"{"rustflags":[],"deps":[[1,"sqlx",false,2]]}"#);
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert!(recorded.native);
+        assert_eq!(recorded.left_out, BTreeSet::from([user.clone()]));
+
+        let broken = unit("broken", r#"{"rustflags":["-Ctarget-cpu="#);
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert_eq!(recorded.left_out, BTreeSet::from([user, broken]));
+
+        // Cargo's other layout, beside a file a build script wrote.
+        let target = tempfile::tempdir().unwrap();
+        let build = target.path().join("debug/build");
+        for generated in [
+            "app-1/out/fingerprint",
+            "app-1/out/nested/fingerprint",
+            "app/2/out/fingerprint",
+            "app/2/out/nested/fingerprint",
+        ] {
+            let generated = build.join(generated);
+            std::fs::create_dir_all(&generated).unwrap();
+            std::fs::write(generated.join("table.json"), "{").unwrap();
+        }
+        let unit = build.join("app/2/fingerprint");
+        std::fs::create_dir_all(&unit).unwrap();
+        assert!(scan_fingerprints(target.path()).unwrap() == Recorded::default());
+        std::fs::write(unit.join("lib.json"), "{").unwrap();
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert!(recorded.native);
+        assert_eq!(recorded.left_out, BTreeSet::from([unit]));
+    }
 }

@@ -66,6 +66,37 @@ pub(crate) struct Lifetime {
     requested_removal_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     compilations: Option<Compilations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hit_sources: Option<HitSources>,
+}
+
+/// Hits by where their result came from, from when mbx started telling them
+/// apart.
+#[derive(Serialize)]
+struct HitSources {
+    since_unix_secs: u64,
+    local: HitSource,
+    remote: HitSource,
+}
+
+#[derive(Serialize)]
+struct HitSource {
+    hits: u64,
+    compiler_ns_avoided: u64,
+    compiler_cpu_ns_avoided: u64,
+    /// The hits that `compiler_cpu_ns_avoided` covers.
+    cpu_timed_hits: u64,
+}
+
+impl From<&savings::HitSource> for HitSource {
+    fn from(source: &savings::HitSource) -> Self {
+        Self {
+            hits: source.hits,
+            compiler_ns_avoided: source.avoided_compiler_ns,
+            compiler_cpu_ns_avoided: source.avoided_compiler_cpu_ns,
+            cpu_timed_hits: source.cpu_timed_hits,
+        }
+    }
 }
 
 /// Compilations by what the cache did with them, from when mbx started
@@ -101,17 +132,29 @@ pub(crate) struct Cache {
     /// The part of `managed_targets` with no record, which `mbx gc` removes
     /// only under an age or size limit.
     untracked_targets: u64,
+    /// Files other machines sent this one as a build server; `null` when
+    /// they could not be listed.
+    build_server_inputs: Option<u64>,
+    build_server_input_bytes: Option<u64>,
 }
 
-pub(crate) fn collect(store: &Path, target_root: &Path) -> Result<Report> {
+pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Result<Report> {
     let tally = savings::read_tally(store);
     // Sizing the target directories and reading the store are independent and
     // both bound by the filesystem, so they overlap.
-    let (stats, targets, sharing) = std::thread::scope(|scope| {
+    let (stats, targets, sharing, build_server) = std::thread::scope(|scope| {
         let targets = scope.spawn(|| target::stats(target_root));
         let sharing = scope.spawn(|| store::live_project_cache_bytes(store));
+        let build_server = scope.spawn(|| {
+            crate::build_server::inputs::stats(&crate::build_server::inputs::state_dir(cache_dir))
+        });
         let stats = store::stats(store);
-        (stats, targets.join(), sharing.join())
+        (
+            stats,
+            targets.join(),
+            sharing.join(),
+            build_server.join().ok().flatten(),
+        )
     });
     let stats = stats?;
     let targets = targets.map_err(|_| eyre::eyre!("sizing target directories panicked"))??;
@@ -128,6 +171,8 @@ pub(crate) fn collect(store: &Path, target_root: &Path) -> Result<Report> {
             managed_targets: targets.views,
             managed_target_bytes: targets.bytes,
             untracked_targets: targets.untracked,
+            build_server_inputs: build_server.as_ref().map(|inputs| inputs.remaining_inputs),
+            build_server_input_bytes: build_server.as_ref().map(|inputs| inputs.remaining_bytes),
         },
         sharing: SharingEstimate::from_live_projects(&live_cache_bytes, stats.total_bytes()),
     })
@@ -168,6 +213,11 @@ impl From<&savings::Tally> for Lifetime {
                         verification: outcomes.verification_compiler_ns,
                     },
                 }
+            }),
+            hit_sources: (tally.hit_sources.since_secs > 0).then(|| HitSources {
+                since_unix_secs: tally.hit_sources.since_secs,
+                local: HitSource::from(&tally.hit_sources.local),
+                remote: HitSource::from(&tally.hit_sources.remote),
             }),
         }
     }
@@ -216,6 +266,36 @@ impl Lifetime {
                             counted.unconsulted,
                             counted.bypasses,
                             savings::since(counted.since_unix_secs)
+                        )
+                    },
+                ),
+            ),
+            (
+                "hit sources",
+                self.hit_sources.as_ref().map_or_else(
+                    || "not tracked yet".into(),
+                    |sources| {
+                        format!(
+                            "{} local, {} remote {}",
+                            sources.local.hits,
+                            sources.remote.hits,
+                            savings::since(sources.since_unix_secs)
+                        )
+                    },
+                ),
+            ),
+            (
+                "compiler CPU avoided",
+                self.hit_sources.as_ref().map_or_else(
+                    || "not tracked yet".into(),
+                    |sources| {
+                        let (local, remote) = (&sources.local, &sources.remote);
+                        format!(
+                            "{} local, {} remote ({} of {} hits timed)",
+                            savings::nanos(local.compiler_cpu_ns_avoided),
+                            savings::nanos(remote.compiler_cpu_ns_avoided),
+                            local.cpu_timed_hits.saturating_add(remote.cpu_timed_hits),
+                            local.hits.saturating_add(remote.hits)
                         )
                     },
                 ),
@@ -299,6 +379,18 @@ impl Report {
             self.cache.managed_targets,
             size(self.cache.managed_target_bytes)
         ));
+        match (
+            self.cache.build_server_inputs,
+            self.cache.build_server_input_bytes,
+        ) {
+            // An interrupted transfer has bytes and is not an input yet.
+            (Some(0), Some(0)) => {}
+            (Some(inputs), Some(bytes)) => lines.push(format!(
+                "build-server inputs      {} in {inputs} files",
+                size(bytes)
+            )),
+            _ => lines.push("build-server inputs      could not be listed".to_string()),
+        }
         lines.extend(
             self.sharing
                 .rows()
@@ -427,6 +519,36 @@ mod tests {
     }
 
     #[test]
+    fn hit_sources_accumulate_and_appear_once_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let report = Lifetime::from(&savings::read_tally(root.path()));
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("hit_sources")
+                .is_none()
+        );
+
+        let mut delta = savings::Delta::default();
+        delta.hit_sources.local.hits = 3;
+        delta.hit_sources.remote.hits = 2;
+        delta.hit_sources.remote.avoided_compiler_ns = 40;
+        delta.hit_sources.remote.avoided_compiler_cpu_ns = 90;
+        delta.hit_sources.remote.cpu_timed_hits = 1;
+        savings::record(root.path(), &delta).unwrap();
+        let tally = savings::record(root.path(), &delta).unwrap();
+
+        let json = serde_json::to_value(Lifetime::from(&tally)).unwrap();
+        let sources = &json["hit_sources"];
+        assert!(sources["since_unix_secs"].as_u64().unwrap() > 0);
+        assert_eq!(sources["local"]["hits"], 6);
+        assert_eq!(sources["remote"]["hits"], 4);
+        assert_eq!(sources["remote"]["compiler_ns_avoided"], 80);
+        assert_eq!(sources["remote"]["compiler_cpu_ns_avoided"], 180);
+        assert_eq!(sources["remote"]["cpu_timed_hits"], 2);
+    }
+
+    #[test]
     fn scheduler_section_is_in_text_and_json_without_creating_files() {
         let root = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::for_test(root.path());
@@ -434,7 +556,8 @@ mod tests {
         config.scheduler.cpus = 4;
         config.scheduler.reserve_cpus = 0;
         config.scheduler.memory_bytes = Some(4000);
-        let mut report = collect(&config.store_dir(), &config.target.root).unwrap();
+        let mut report =
+            collect(&config.store_dir(), &config.target.root, &config.cache_dir).unwrap();
         report.scheduler = Some(crate::scheduler::scheduler_report(&config));
         let text = report.text(false);
         assert!(
@@ -455,7 +578,7 @@ mod tests {
     fn an_empty_stats_report_is_read_only_and_versioned() {
         let root = tempfile::tempdir().unwrap();
         let store = root.path().join("store");
-        let report = collect(&store, &root.path().join("targets")).unwrap();
+        let report = collect(&store, &root.path().join("targets"), root.path()).unwrap();
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["version"], 1);
         assert!(json.get("scheduler").is_none());

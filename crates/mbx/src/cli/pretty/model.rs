@@ -367,7 +367,7 @@ impl Model {
     }
 }
 
-pub(super) fn strip_ansi(text: &str) -> String {
+pub(in crate::cli) fn strip_ansi(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -376,6 +376,14 @@ pub(super) fn strip_ansi(text: &str) -> String {
                 Some('[') => {
                     for next in chars.by_ref() {
                         if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // A string such as the window title, up to BEL or `ESC \`.
+                Some(']') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' || (next == '\x1b' && chars.next() == Some('\\')) {
                             break;
                         }
                     }

@@ -72,7 +72,7 @@ fn bypass_kinds_are_stable_and_field_independent() {
             "compiler-identity-unavailable",
         ),
         (
-            CcBypassReason::UnsupportedEnvironment("CPATH".into()),
+            CcBypassReason::UnsupportedEnvironment("COMPILER_PATH".into()),
             "unsupported-environment",
         ),
         (
@@ -167,7 +167,7 @@ fn bypass_kinds_are_stable_and_field_independent() {
 
 #[test]
 fn actionable_bypasses_carry_remediation() {
-    let remediation = CcBypassReason::UnsupportedEnvironment("CPATH".into())
+    let remediation = CcBypassReason::UnsupportedEnvironment("COMPILER_PATH".into())
         .remediation()
         .unwrap();
     assert!(remediation.contains("Unset"));
@@ -655,6 +655,262 @@ fn registry_sources_normalize_under_the_cargo_home_placeholder() {
     );
 }
 
+/// An object that names only a registry source, through `__FILE__`, is the
+/// same object in every checkout that shares the Cargo home.
+#[test]
+fn actions_bound_to_the_roots_an_object_retains_are_shared_by_other_checkouts() {
+    let build =
+        |checkout_name: &str, target_name: &str, home: &str, source: &str, bound: &[&str]| {
+            let (workspace, _) = checkout(checkout_name);
+            let target = workspace.join(target_name);
+            let cargo_home = absolute(&["home", home, ".cargo"]);
+            let package = cargo_home.join("registry/src/index/aws-lc-sys-0.47.0");
+            let include = text(&package.join("include"));
+            let object = text(&target.join("debug/build/aws-lc-sys-1/out/bcm.o"));
+            let arguments = argv(&["-c", "-I", &include, "-o", &object, source]);
+            let invocation = CcInvocation::parse(&arguments).unwrap();
+            let mut context = context(&workspace, &target);
+            context.working_dir = package.clone();
+            context
+                .path_mappings
+                .push(PathMapping::new(&cargo_home, "cargo_home"));
+            context.inputs.push(CcActionInput {
+                path: package.join("crypto/bcm.c"),
+                digest: digest_of("source"),
+            });
+            let bound = bound
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            invocation
+                .action_bound_to(context, CcPathBindingScope::Roots(&bound))
+                .unwrap()
+                .digest
+        };
+    let registry = build("one", "target", "u", "crypto/bcm.c", &["cargo_home"]);
+    // Neither the checkout nor its target directory is named by the object.
+    assert_eq!(
+        registry,
+        build("two", "other-target", "u", "crypto/bcm.c", &["cargo_home"])
+    );
+    // Another Cargo home is another `__FILE__`, and so is another spelling.
+    assert_ne!(
+        registry,
+        build("one", "target", "v", "crypto/bcm.c", &["cargo_home"])
+    );
+    assert_ne!(
+        registry,
+        build("one", "target", "u", "./crypto/bcm.c", &["cargo_home"])
+    );
+    // An object that also names its target directory stays with it.
+    let bound = ["cargo_home", "target"];
+    let with_target = build("one", "target", "u", "crypto/bcm.c", &bound);
+    assert_ne!(with_target, registry);
+    assert_ne!(
+        with_target,
+        build("one", "other-target", "u", "crypto/bcm.c", &bound)
+    );
+    assert_ne!(
+        with_target,
+        build("two", "target", "u", "crypto/bcm.c", &bound)
+    );
+    // A root this compilation has no path for matches nothing that was stored.
+    assert_ne!(
+        registry,
+        build(
+            "one",
+            "target",
+            "u",
+            "crypto/bcm.c",
+            &["cargo_home", "elsewhere"]
+        )
+    );
+}
+
+/// The usual layout: the checkouts and Cargo's home are all in the home
+/// directory. A registry `__FILE__` then names the home directory too, and
+/// binding it must not pull in the checkout paths that also lie under it.
+#[test]
+fn checkouts_in_the_home_directory_share_objects_that_name_the_registry() {
+    let home = absolute(&["home", "u"]);
+    let cargo_home = home.join(".cargo");
+    let package = cargo_home.join("registry/src/index/aws-lc-sys-0.47.0");
+    let build = |checkout_name: &str, bound: &[&str]| {
+        let workspace = home.join(checkout_name);
+        let target = workspace.join("target");
+        let include = text(&package.join("include"));
+        let generated = text(&target.join("debug/build/aws-lc-sys-1/out/include"));
+        let object = text(&target.join("debug/build/aws-lc-sys-1/out/bcm.o"));
+        let arguments = argv(&[
+            "-c",
+            "-I",
+            &include,
+            "-I",
+            &generated,
+            "-o",
+            &object,
+            "crypto/bcm.c",
+        ]);
+        let invocation = CcInvocation::parse(&arguments).unwrap();
+        let mut context = context(&workspace, &target);
+        context.working_dir = package.clone();
+        context
+            .path_mappings
+            .push(PathMapping::new(&cargo_home, "cargo_home"));
+        context.path_mappings.push(PathMapping::new(&home, "home"));
+        context.inputs.push(CcActionInput {
+            path: package.join("crypto/bcm.c"),
+            digest: digest_of("source"),
+        });
+        let bound = bound
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        invocation
+            .action_bound_to(context, CcPathBindingScope::Roots(&bound))
+            .unwrap()
+            .digest
+    };
+    let registry = ["cargo_home", "home"];
+    assert_eq!(build("one", &registry), build("two", &registry));
+    // An object that names its checkout is still that checkout's.
+    let checkout = ["cargo_home", "home", "workspace"];
+    assert_ne!(build("one", &checkout), build("two", &checkout));
+}
+
+/// Two links to one registry source are two `__FILE__` strings. The object
+/// names the directory the links are in, not the registry, and the key has to
+/// keep the spelling for that root too.
+#[cfg(unix)]
+#[test]
+fn a_source_spelled_under_a_bound_root_keeps_its_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(directory.path()).unwrap();
+    let registry = home.join(".cargo/registry");
+    let package = registry.join("src/index/widget-1.0");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("widget.c"), "int widget;").unwrap();
+    let links = home.join("links");
+    std::fs::create_dir(&links).unwrap();
+    for name in ["one.c", "two.c"] {
+        std::os::unix::fs::symlink(package.join("widget.c"), links.join(name)).unwrap();
+    }
+    let build = |source: &Path, scope: CcPathBindingScope<'_>| {
+        let invocation = CcInvocation::parse(&argv(&["-c", "-o", "out.o", &text(source)])).unwrap();
+        let mut context = context(&home.join("checkout"), &home.join("checkout/target"));
+        context.working_dir = package.clone();
+        context
+            .path_mappings
+            .push(PathMapping::new(&registry, "cargo_registry"));
+        context.path_mappings.push(PathMapping::new(&home, "home"));
+        context.inputs.push(CcActionInput {
+            path: package.join("widget.c"),
+            digest: digest_of("int widget;"),
+        });
+        invocation.action_bound_to(context, scope).unwrap().digest
+    };
+    // Both links are the same input, so an object that names no path is one.
+    assert_eq!(
+        build(&links.join("one.c"), CcPathBindingScope::Portable),
+        build(&links.join("two.c"), CcPathBindingScope::Portable)
+    );
+    let bound = ["home".to_owned()];
+    let scope = CcPathBindingScope::Roots(&bound);
+    assert_ne!(
+        build(&links.join("one.c"), scope),
+        build(&links.join("two.c"), scope)
+    );
+    assert_eq!(
+        build(&links.join("one.c"), scope),
+        build(&links.join("one.c"), scope)
+    );
+}
+
+/// A link from outside every root into a checkout is a spelling the output
+/// scan cannot find by any root, so the key keeps it whatever is bound.
+#[cfg(unix)]
+#[test]
+fn a_source_spelled_under_no_root_keeps_its_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let home = root.join("home");
+    let workspace = home.join("checkout");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(workspace.join("src/a.c"), "int a;").unwrap();
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    for name in ["one", "two"] {
+        std::os::unix::fs::symlink(workspace.join("src"), outside.join(name)).unwrap();
+    }
+    let build = |source: &Path, scope: CcPathBindingScope<'_>| {
+        let invocation = CcInvocation::parse(&argv(&["-c", "-o", "out.o", &text(source)])).unwrap();
+        let mut context = context(&workspace, &workspace.join("target"));
+        context.path_mappings.push(PathMapping::new(&home, "home"));
+        context.inputs.push(CcActionInput {
+            path: workspace.join("src/a.c"),
+            digest: digest_of("int a;"),
+        });
+        invocation.action_bound_to(context, scope).unwrap().digest
+    };
+    let (one, two) = (outside.join("one/a.c"), outside.join("two/a.c"));
+    let direct = workspace.join("src/a.c");
+    // All three are the same input.
+    assert_eq!(
+        build(&one, CcPathBindingScope::Portable),
+        build(&direct, CcPathBindingScope::Portable)
+    );
+    let bound = ["home".to_owned()];
+    let scope = CcPathBindingScope::Roots(&bound);
+    assert_ne!(build(&one, scope), build(&two, scope));
+    assert_ne!(build(&one, scope), build(&direct, scope));
+    assert_eq!(build(&one, scope), build(&one, scope));
+}
+
+/// Narrowing the binding must not move the keys of objects already stored.
+#[test]
+fn portable_and_fully_bound_actions_keep_their_descriptors() {
+    let (workspace, target) = checkout("one");
+    let invocation = CcInvocation::parse(&argv(&["-c", "-o", "out.o", "src/a.c"])).unwrap();
+    let build = |scope: CcPathBindingScope<'_>| {
+        let mut context = context(&workspace, &target);
+        context.inputs.push(CcActionInput {
+            path: workspace.join("src/a.c"),
+            digest: digest_of("source"),
+        });
+        let action = invocation.action_bound_to(context, scope).unwrap();
+        String::from_utf8(action.bytes).unwrap()
+    };
+    let portable = build(CcPathBindingScope::Portable);
+    assert!(!portable.contains("path_binding") && !portable.contains("bound_paths"));
+    let every = build(CcPathBindingScope::EveryRoot);
+    assert!(every.contains("path_binding") && !every.contains("bound_paths"));
+    let bound = ["workspace".to_owned()];
+    let some = build(CcPathBindingScope::Roots(&bound));
+    assert!(!some.contains("path_binding") && some.contains("bound_paths"));
+}
+
+#[test]
+fn a_prediction_says_which_roots_its_object_retains() {
+    let mut prediction = header_heavy_prediction();
+    assert_eq!(prediction.path_binding(), CcPathBindingScope::Portable);
+    // What an earlier release recorded for an object that retains a path: no
+    // list, so every root stays bound.
+    prediction.path_specific = true;
+    let earlier = serde_json::to_string(&prediction).unwrap();
+    assert!(!earlier.contains("bound_roots"));
+    let read: CcInputPrediction = serde_json::from_str(&earlier).unwrap();
+    assert_eq!(read.path_binding(), CcPathBindingScope::EveryRoot);
+
+    prediction.bound_roots = Some(vec!["cargo_home".into()]);
+    let written = serde_json::to_string(&prediction).unwrap();
+    let read: CcInputPrediction = serde_json::from_str(&written).unwrap();
+    assert_eq!(read, prediction);
+    assert_eq!(
+        read.path_binding(),
+        CcPathBindingScope::Roots(&["cargo_home".to_owned()])
+    );
+}
+
 /// The system roots are POSIX paths, and the shims are only installed on unix.
 #[cfg(unix)]
 #[test]
@@ -708,7 +964,7 @@ fn a_missing_required_input_is_not_publishable() {
 }
 
 #[test]
-fn include_path_environment_variables_bypass_when_set() {
+fn unmodeled_environment_variables_bypass_when_set() {
     for name in BYPASS_ENVIRONMENT {
         let reason = environment_inputs(
             |candidate| (candidate == *name).then(|| "/opt/include".to_string()),
@@ -718,6 +974,379 @@ fn include_path_environment_variables_bypass_when_set() {
         assert_eq!(reason.kind(), "unsupported-environment");
         assert!(reason.to_string().contains(name), "{reason}");
     }
+}
+
+/// Apple's `/usr/bin/git` and `/usr/bin/python3` give everything they start
+/// `CPATH=/usr/local/include`, so a build started from a git hook used to
+/// compile every C file uncached.
+#[test]
+fn search_path_variables_are_inputs_rather_than_bypasses() {
+    for name in SEARCH_PATH_ENVIRONMENT {
+        assert!(!BYPASS_ENVIRONMENT.contains(name), "{name}");
+        let environment = environment_inputs(
+            |candidate| (candidate == *name).then(|| "include".to_string()),
+            None,
+        )
+        .expect("a search-path variable is keyed");
+        assert_eq!(environment.get(*name), Some(&Some("include".to_string())));
+    }
+    let unset = environment_inputs(|_| None, None).expect("nothing set");
+    for name in SEARCH_PATH_ENVIRONMENT {
+        assert!(
+            !unset.contains_key(*name),
+            "{name} is recorded only when set"
+        );
+    }
+}
+
+/// What separates the directories of a search-path variable on this platform.
+const LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+/// The action of one compile in checkout `name` under these search-path
+/// variables.
+fn action_under(name: &str, variables: &[(&str, String)]) -> Result<CcAction, CcBypassReason> {
+    let (workspace, target) = checkout(name);
+    let arguments = argv(&["-O2", "-c", "-o", "out.o", "src/a.c"]);
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    let mut context = context(&workspace, &target);
+    context.environment = search_path_environment(variables);
+    context.inputs = vec![CcActionInput {
+        path: workspace.join("src/a.c"),
+        digest: digest_of("source"),
+    }];
+    invocation.action(context)
+}
+
+fn search_path_environment(variables: &[(&str, String)]) -> BTreeMap<String, Option<String>> {
+    environment_inputs(
+        |candidate| {
+            variables
+                .iter()
+                .find(|(name, _)| *name == candidate)
+                .map(|(_, value)| value.clone())
+        },
+        None,
+    )
+    .expect("keyed")
+}
+
+fn key_under(name: &str, variables: &[(&str, String)]) -> CacheDigest {
+    action_under(name, variables).expect("action").digest
+}
+
+#[test]
+fn an_unset_search_path_variable_leaves_the_key_as_it_was() {
+    let unset = action_under("one", &[]).expect("action");
+    let descriptor = String::from_utf8(unset.bytes.clone()).expect("JSON");
+    assert!(
+        !descriptor.contains("search_path_environment"),
+        "{descriptor}"
+    );
+    let set = action_under("one", &[("CPATH", "include".into())]).expect("action");
+    assert_ne!(unset.digest, set.digest);
+    let descriptor = String::from_utf8(set.bytes).expect("JSON");
+    assert!(
+        descriptor.contains(
+            r#""search_path_environment":{"CPATH":[{"directory":"${workspace}/include","spelling":"include"}]}"#
+        ),
+        "{descriptor}"
+    );
+    // The variable is keyed as its directories and not as its text.
+    assert!(!descriptor.contains(r#""CPATH":"include""#), "{descriptor}");
+}
+
+#[test]
+fn search_path_directories_are_keyed_by_variable_and_in_order() {
+    let list = |entries: &[&str]| entries.join(LIST_SEPARATOR);
+    let forward = key_under("one", &[("CPATH", list(&["first", "second"]))]);
+    assert_eq!(
+        forward,
+        key_under("one", &[("CPATH", list(&["first", "second"]))])
+    );
+    // The driver takes the first directory that has the header.
+    assert_ne!(
+        forward,
+        key_under("one", &[("CPATH", list(&["second", "first"]))])
+    );
+    assert_ne!(forward, key_under("one", &[("CPATH", "first".into())]));
+    // `CPATH` is searched like `-I` and the others like `-isystem`.
+    assert_ne!(
+        key_under("one", &[("CPATH", "first".into())]),
+        key_under("one", &[("C_INCLUDE_PATH", "first".into())])
+    );
+    assert_ne!(
+        key_under("one", &[("C_INCLUDE_PATH", "first".into())]),
+        key_under("one", &[("CPLUS_INCLUDE_PATH", "first".into())])
+    );
+}
+
+#[test]
+fn search_path_directories_are_shared_between_checkouts() {
+    let absolute_in = |name: &str| text(&checkout(name).0.join("include"));
+    // Two checkouts each naming their own directory share the object, and
+    // the root's own text is not in the key.
+    let action = action_under("one", &[("CPATH", absolute_in("one"))]).expect("action");
+    assert_eq!(
+        action.digest,
+        key_under("two", &[("CPATH", absolute_in("two"))])
+    );
+    let descriptor = String::from_utf8(action.bytes).expect("JSON");
+    // The directory is written with `/` on every platform. Where the text
+    // after the root uses another separator, that text is the spelling.
+    let spelling = match std::path::MAIN_SEPARATOR {
+        '/' => String::new(),
+        separator => format!(
+            r#","spelling":{}"#,
+            serde_json::to_string(&format!("${{workspace}}{separator}include")).expect("JSON")
+        ),
+    };
+    assert!(
+        descriptor.contains(&format!(
+            r#""search_path_environment":{{"CPATH":[{{"directory":"${{workspace}}/include"{spelling}}}]}}"#
+        )),
+        "{descriptor}"
+    );
+    // So do two that spell it relative to the compiler's working directory.
+    assert_eq!(
+        key_under("one", &[("CPATH", "include".into())]),
+        key_under("two", &[("CPATH", "include".into())])
+    );
+    // The same relative text in another directory is another directory.
+    assert_ne!(
+        key_under("one", &[("CPATH", "include".into())]),
+        key_under("one", &[("CPATH", "src/include".into())])
+    );
+}
+
+/// The driver spells a header's `__FILE__`, its line markers and its debug
+/// information with the directory as the variable gave it, so one directory
+/// spelled two ways is two different outputs.
+#[test]
+fn a_search_path_directory_is_keyed_with_its_spelling() {
+    let (workspace, _) = checkout("one");
+    let absolute = text(&workspace.join("include"));
+    let separator = std::path::MAIN_SEPARATOR;
+    let spellings = [
+        "include".to_string(),
+        format!(".{separator}include"),
+        format!("include{separator}"),
+        format!("include{separator}."),
+        absolute.clone(),
+        format!("{absolute}{separator}"),
+        format!("{absolute}{separator}."),
+    ];
+    let keys = spellings
+        .iter()
+        .map(|spelling| key_under("one", &[("CPATH", spelling.clone())]))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(keys.len(), spellings.len(), "{spellings:?}");
+
+    // The rest of an absolute spelling is kept as written after the root.
+    let action =
+        action_under("one", &[("CPATH", format!("{absolute}{separator}."))]).expect("action");
+    let descriptor = String::from_utf8(action.bytes).expect("JSON");
+    let expected = serde_json::to_string(&format!("${{workspace}}{separator}include{separator}."))
+        .expect("JSON");
+    assert!(
+        descriptor.contains(&format!(r#""spelling":{expected}"#)),
+        "{descriptor}"
+    );
+    // And another checkout that writes its own the same way shares it.
+    let other = text(&checkout("two").0.join("include"));
+    assert_eq!(
+        action.digest,
+        key_under("two", &[("CPATH", format!("{other}{separator}."))])
+    );
+}
+
+/// `link/../include` is not `include` when `link` is a symlink, and the
+/// driver lets the filesystem decide, so neither the key nor the name
+/// manifest could say which directory was searched.
+#[test]
+fn a_search_path_directory_reached_through_a_parent_is_a_bypass() {
+    let list = |entries: &[&str]| entries.join(LIST_SEPARATOR);
+    for value in [
+        "alias/../early".to_string(),
+        "..".to_string(),
+        list(&["late", "alias/../early"]),
+        text(&checkout("one").0.join("alias").join("..").join("early")),
+    ] {
+        for name in SEARCH_PATH_ENVIRONMENT {
+            let reason = environment_inputs(
+                |candidate| (candidate == *name).then(|| value.clone()),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(reason.kind(), "unsupported-environment", "{value}");
+            assert!(reason.to_string().contains(name), "{reason}");
+        }
+        assert!(
+            unmodeled_search_path(std::ffi::OsStr::new(&value)),
+            "{value}"
+        );
+
+        // A context built without `environment_inputs` is refused as well.
+        let (workspace, target) = checkout("one");
+        let arguments = argv(&["-c", "-o", "out.o", "src/a.c"]);
+        let invocation = CcInvocation::parse(&arguments).expect("admitted");
+        let mut context = context(&workspace, &target);
+        context
+            .environment
+            .insert("CPATH".into(), Some(value.clone()));
+        assert_eq!(
+            invocation.invocation_digest(&context).unwrap_err().kind(),
+            "unsupported-environment",
+            "{value}"
+        );
+    }
+    // A name that merely contains dots is a name.
+    for value in ["include", "..hidden", "a..b", "include/...", ""] {
+        assert!(
+            !unmodeled_search_path(std::ffi::OsStr::new(value)),
+            "{value}"
+        );
+        assert!(
+            environment_inputs(
+                |candidate| (candidate == "CPATH").then(|| value.to_string()),
+                None
+            )
+            .is_ok(),
+            "{value}"
+        );
+    }
+}
+
+/// The manifests have to list the directory the driver opens, so the path is
+/// joined and left alone, as a `-I` directory is.
+#[test]
+fn environment_search_directories_are_joined_and_not_resolved() {
+    let (workspace, _) = checkout("one");
+    let environment = BTreeMap::from([(
+        "CPATH".to_string(),
+        Some(["alias/../early", "late"].join(LIST_SEPARATOR)),
+    )]);
+    assert_eq!(
+        environment_search_directories(&environment, &workspace),
+        [
+            workspace.join("alias").join("..").join("early"),
+            workspace.join("late")
+        ]
+    );
+}
+
+#[test]
+fn an_empty_search_path_element_is_the_working_directory() {
+    let with = |value: &str| key_under("one", &[("CPATH", value.replace(':', LIST_SEPARATOR))]);
+    assert_eq!(with("include:"), with("include:."));
+    assert_eq!(with(":include"), with(".:include"));
+    assert_eq!(with("first::second"), with("first:.:second"));
+    assert_ne!(with("include:"), with("include"));
+    // An empty value adds no directory, which is still not the unset key:
+    // nothing is gained by proving the two alike.
+    assert_ne!(with(""), key_under("one", &[]));
+
+    let (workspace, _) = checkout("one");
+    let directories = |value: &str| {
+        environment_search_directories(
+            &search_path_environment(&[("CPATH", value.replace(':', LIST_SEPARATOR))]),
+            &workspace,
+        )
+    };
+    assert_eq!(
+        directories("include:"),
+        [workspace.join("include"), workspace.clone()]
+    );
+    assert_eq!(directories(""), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn every_search_path_variable_contributes_its_directories() {
+    let (workspace, _) = checkout("one");
+    let variables = SEARCH_PATH_ENVIRONMENT
+        .iter()
+        .map(|name| (*name, name.to_lowercase()))
+        .collect::<Vec<_>>();
+    let directories =
+        environment_search_directories(&search_path_environment(&variables), &workspace);
+    assert_eq!(
+        directories,
+        SEARCH_PATH_ENVIRONMENT
+            .iter()
+            .map(|name| workspace.join(name.to_lowercase()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        environment_search_directories(&search_path_environment(&[]), &workspace),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// A directory nothing maps cannot be named in a key two machines agree on,
+/// which is what `-I` with the same directory already says.
+#[test]
+fn a_search_path_directory_outside_every_root_is_a_bypass() {
+    let outside = text(&absolute(&["opt", "vendor", "include"]));
+    let reason = action_under("one", &[("CPATH", outside.clone())]).unwrap_err();
+    assert_eq!(reason.kind(), "unmapped-absolute-path");
+    assert!(reason.to_string().contains(&outside), "{reason}");
+
+    let (workspace, target) = checkout("one");
+    let arguments = argv(&["-c", "-o", "out.o", "-I", &outside, "src/a.c"]);
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    assert_eq!(
+        invocation
+            .invocation_digest(&context(&workspace, &target))
+            .unwrap_err()
+            .kind(),
+        "unmapped-absolute-path"
+    );
+}
+
+/// The roots are POSIX paths; see `SYSTEM_ROOTS`.
+#[cfg(unix)]
+#[test]
+fn a_system_search_path_directory_is_keyed_verbatim() {
+    let action = action_under("one", &[("CPATH", "/usr/local/include".into())]).expect("action");
+    let descriptor = String::from_utf8(action.bytes.clone()).expect("JSON");
+    assert!(
+        descriptor.contains(
+            r#""search_path_environment":{"CPATH":[{"directory":"/usr/local/include"}]}"#
+        ),
+        "{descriptor}"
+    );
+    assert_ne!(
+        action.digest,
+        key_under("one", &[("CPATH", "/usr/local/include/".into())])
+    );
+}
+
+/// A prediction names the directories whose listings enter the key, so one
+/// recorded under another search path would list the wrong ones.
+#[test]
+fn the_prediction_identity_follows_the_search_path() {
+    let identity = |name: &str, variables: &[(&str, String)]| {
+        let (workspace, target) = checkout(name);
+        let arguments = argv(&["-O2", "-c", "-o", "out.o", "src/a.c"]);
+        let invocation = CcInvocation::parse(&arguments).expect("admitted");
+        let mut context = context(&workspace, &target);
+        context.environment = search_path_environment(variables);
+        invocation.invocation_digest(&context).expect("identity")
+    };
+    let unset = identity("one", &[]);
+    let set = identity("one", &[("CPATH", "include".into())]);
+    assert_ne!(unset, set);
+    assert_eq!(set, identity("two", &[("CPATH", "include".into())]));
+    assert_ne!(set, identity("one", &[("CPATH", "other".into())]));
+    // Unset, the identity is the one earlier releases recorded under.
+    let (workspace, target) = checkout("one");
+    let arguments = argv(&["-O2", "-c", "-o", "out.o", "src/a.c"]);
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    assert_eq!(
+        unset,
+        invocation
+            .invocation_digest(&context(&workspace, &target))
+            .expect("identity")
+    );
 }
 
 #[test]
@@ -853,6 +1482,80 @@ fn msvc_processor_and_floating_point_flags_are_admitted() {
 }
 
 #[test]
+fn a_definition_that_can_expand_the_compile_time_bypasses() {
+    for definition in [
+        "BUILT=__DATE__",
+        "STAMP=__TIME__",
+        "WHEN=__TIMESTAMP__",
+        "JOIN(a,b)=a##b",
+        "JOIN(a,b)=a%:%:b",
+    ] {
+        let attached = format!("-D{definition}");
+        let gcc = argv(&[&attached, "-c", "-o", "out.o", "a.c"]);
+        assert!(
+            matches!(
+                CcInvocation::parse(&gcc),
+                Err(CcBypassReason::EmbeddedTimestampMacro(_))
+            ),
+            "-D{definition} should bypass"
+        );
+        let split = argv(&["-D", definition, "-c", "-o", "out.o", "a.c"]);
+        assert!(CcInvocation::parse(&split).is_err(), "-D {definition}");
+        let attached = format!("/D{definition}");
+        let msvc = argv(&[&attached, "/Foout.obj", "/c", "a.c"]);
+        assert!(
+            matches!(
+                CcInvocation::parse_msvc(&msvc),
+                Err(CcBypassReason::EmbeddedTimestampMacro(_))
+            ),
+            "/D{definition} should bypass"
+        );
+        let split = argv(&["/D", definition, "/Foout.obj", "/c", "a.c"]);
+        assert!(CcInvocation::parse_msvc(&split).is_err(), "/D {definition}");
+    }
+}
+
+/// mbx appends these flags itself, before the command line is parsed for the
+/// key, so the parser has to admit them or every compilation would bypass.
+#[test]
+fn msvc_deterministic_mode_flags_are_admitted() {
+    let arguments = argv(&[
+        "/Brepro",
+        "/pathmap:C:\\w\\out=${target}",
+        "/experimental:deterministic",
+        "/wd5048",
+        "/Foout.obj",
+        "/c",
+        "a.c",
+    ]);
+    CcInvocation::parse_msvc(&arguments).expect("deterministic mode is admitted");
+}
+
+/// The bypass message names the macro and never carries its value, whichever
+/// separator the compiler accepts between them.
+#[test]
+fn a_refused_definition_reports_its_name_and_not_its_value() {
+    for definition in [
+        "BUILT=secret__DATE__",
+        "BUILT#secret__DATE__",
+        "BUILT(a)=secret##a",
+    ] {
+        let msvc = argv(&["/D", definition, "/Foout.obj", "/c", "a.c"]);
+        let message = CcInvocation::parse_msvc(&msvc).unwrap_err().to_string();
+        assert!(message.contains("BUILT"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+}
+
+#[test]
+fn ordinary_definitions_are_still_admitted() {
+    let gcc = argv(&["-DFEATURE=1", "-UOTHER", "-c", "-o", "out.o", "a.c"]);
+    CcInvocation::parse(&gcc).expect("plain definitions are admitted");
+    let msvc = argv(&["/DFEATURE=1", "/UOTHER", "/Foout.obj", "/c", "a.c"]);
+    CcInvocation::parse_msvc(&msvc).expect("plain definitions are admitted");
+}
+
+#[test]
 fn msvc_unmodeled_outputs_and_dependency_flags_bypass() {
     for flag in [
         "/showIncludes",
@@ -911,7 +1614,7 @@ fn predictions_round_trip_through_normalized_names() {
         },
     ];
     let prediction = invocation.prediction(&context, 42).expect("prediction");
-    assert_eq!(prediction.version, 1);
+    assert_eq!(prediction.version, PREDICTION_VERSION);
     assert_eq!(prediction.compiler_duration_ns, 42);
     assert_eq!(prediction.source_name, "a.c");
     assert!(
@@ -947,11 +1650,128 @@ fn predicted_system_paths_only_denormalize_under_admitted_roots() {
     }
 }
 
+fn header_heavy_prediction() -> CcInputPrediction {
+    let mut inputs: Vec<String> = (0..120)
+        .map(|index| {
+            format!(
+                "${{cargo_home}}/registry/src/index.crates.io-1949cf8c6b5b557f/\
+                 aws-lc-sys-0.47.0/aws-lc/include/openssl/header_{index:03}.h"
+            )
+        })
+        .collect();
+    inputs.push(format!(
+        "{INCLUDE_MANIFEST_PREFIX}${{cargo_home}}/registry/src/aws-lc-sys-0.47.0/include"
+    ));
+    inputs.push("${workspace}/src/aes.c".into());
+    inputs.sort();
+    CcInputPrediction {
+        path_specific: false,
+        bound_roots: None,
+        version: PREDICTION_VERSION,
+        inputs,
+        environment: vec!["CFLAGS".into()],
+        compiler_duration_ns: 42,
+        source_name: "aes.c".into(),
+        search_order_dependent: Some(false),
+        search_order_scanned: Some("abc".into()),
+        search_order_operands: Some(
+            [
+                "asm-generic/errno.h",
+                "asm-generic/ioctl.h",
+                "openssl/base.h",
+            ]
+            .map(String::from)
+            .into(),
+        ),
+    }
+}
+
+/// Header lists made C-compile predictions the bulk of a task manifest; the
+/// compact form has to round-trip and be several times smaller.
+#[test]
+fn a_prediction_front_codes_its_inputs_on_the_wire() {
+    let prediction = header_heavy_prediction();
+    let compact = serde_json::to_string(&prediction).unwrap();
+    let plain = serde_json::to_string(&CcInputPrediction {
+        version: 1,
+        ..prediction.clone()
+    })
+    .unwrap();
+    assert!(
+        compact.len() * 4 < plain.len(),
+        "compact {} bytes, plain {} bytes",
+        compact.len(),
+        plain.len()
+    );
+    assert!(compact.contains("\"12:ioctl.h\""), "{compact}");
+    assert_eq!(
+        serde_json::from_str::<CcInputPrediction>(&compact).unwrap(),
+        prediction
+    );
+}
+
+/// A cache written by an earlier release holds version 1 payloads. They still
+/// predict, and a hit re-records them in the compact form.
+#[test]
+fn a_version_one_prediction_reads_as_the_current_version() {
+    let prediction = header_heavy_prediction();
+    let plain = serde_json::to_string(&CcInputPrediction {
+        version: 1,
+        ..prediction.clone()
+    })
+    .unwrap();
+    assert!(plain.contains("\"version\":1"));
+    let read: CcInputPrediction = serde_json::from_str(&plain).unwrap();
+    assert_eq!(read, prediction);
+    assert_eq!(
+        serde_json::to_string(&read).unwrap(),
+        serde_json::to_string(&prediction).unwrap()
+    );
+}
+
+/// An earlier release reads a version 2 payload with the same field names and
+/// `deny_unknown_fields`, then refuses the version as unsupported, which means
+/// "no prediction": it compiles and records its own. A parse failure instead
+/// would abort its cache path.
+#[test]
+fn an_earlier_release_parses_a_compact_prediction_and_sees_its_version() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ReleasedCcInputPrediction {
+        #[serde(default)]
+        path_specific: bool,
+        version: u8,
+        inputs: Vec<String>,
+        environment: Vec<String>,
+        #[serde(default)]
+        compiler_duration_ns: u64,
+        #[serde(default)]
+        source_name: String,
+        #[serde(default)]
+        search_order_dependent: Option<bool>,
+        #[serde(default)]
+        search_order_scanned: Option<String>,
+        #[serde(default)]
+        search_order_operands: Option<Vec<String>>,
+    }
+    let compact = serde_json::to_string(&header_heavy_prediction()).unwrap();
+    let released: ReleasedCcInputPrediction = serde_json::from_str(&compact).unwrap();
+    assert_ne!(released.version, 1);
+}
+
+#[test]
+fn a_malformed_compact_prediction_is_refused() {
+    let payload = r#"{"version":2,"inputs":["0:/a","9:b"],"environment":[]}"#;
+    assert!(serde_json::from_str::<CcInputPrediction>(payload).is_err());
+}
+
 #[test]
 fn a_prediction_from_a_future_schema_bypasses() {
     let prediction = CcInputPrediction {
         path_specific: false,
-        version: 2,
+        bound_roots: None,
+        version: PREDICTION_VERSION + 1,
         inputs: Vec::new(),
         environment: Vec::new(),
         compiler_duration_ns: 0,
@@ -1185,6 +2005,10 @@ fn isa_and_codegen_switches_are_admitted_key_material() {
         "-fno-semantic-interposition",
         "-ftls-model=initial-exec",
         "-fsanitize-undefined-strip-path-components=-1",
+        // What cc-rs adds when Cargo builds Rust with `-Zsanitizer=address`.
+        "-fsanitize=address",
+        "-fno-ipa-icf-variables",
+        "-fno-sanitize=address",
     ] {
         let invocation = CcInvocation::parse(&argv(&[flag, "-c", "-o", "a.o", "a.c"]))
             .unwrap_or_else(|reason| panic!("{flag} should be admitted: {reason}"));
@@ -1198,6 +2022,20 @@ fn isa_and_codegen_switches_are_admitted_key_material() {
             .unwrap_err()
             .kind(),
         "local-cpu-target"
+    );
+    // A list of functions to leave uninstrumented is a file the key does not
+    // describe.
+    assert_eq!(
+        CcInvocation::parse(&argv(&[
+            "-fsanitize-ignorelist=ignore.txt",
+            "-c",
+            "-o",
+            "a.o",
+            "a.c"
+        ]))
+        .unwrap_err()
+        .kind(),
+        "unknown-flag"
     );
 }
 
@@ -1657,6 +2495,51 @@ fn a_prediction_records_whether_headers_read_the_search_order() {
     };
     assert_eq!(record("int x;\n"), Some(false));
     assert_eq!(record("#include_next <two.h>\n"), Some(true));
+}
+
+#[test]
+fn a_fresh_predictions_search_order_answer_keys_the_action_as_a_scan_would() {
+    // Publishing lends the prediction's answer to the action so the headers
+    // are read once. The key must be the one a second scan would have built,
+    // whatever the headers say and whichever order the directories come in.
+    for (headers, source) in [
+        (&[("a", "one.h"), ("b", "two.h")][..], "int x;\n"),
+        (
+            &[("a", "one.h"), ("b", "two.h")][..],
+            "#include_next <two.h>\n",
+        ),
+        (
+            &[("a", "shared.h"), ("b", "shared.h")][..],
+            "#include <shared.h>\n",
+        ),
+        (
+            &[("a", "shared.h"), ("b", "shared.h")][..],
+            "#include <one.h>\n",
+        ),
+    ] {
+        let root = include_checkout(headers);
+        std::fs::write(root.path().join("src/a.c"), source).unwrap();
+        for order in [["a", "b"], ["b", "a"]] {
+            let mut arguments = vec!["-c", "-o", "out.o"];
+            arguments.extend(order.iter().flat_map(|directory| ["-I", *directory]));
+            arguments.push("src/a.c");
+            let invocation = CcInvocation::parse(&argv(&arguments)).expect("admitted");
+            let mut context = context(root.path(), &root.path().join("target"));
+            context.inputs.push(CcActionInput {
+                path: root.path().join("src/a.c"),
+                digest: digest_of(source),
+            });
+            let scanned = invocation.action(context.clone()).unwrap().digest;
+            let prediction = invocation.prediction(&context, 0).unwrap();
+            assert!(prediction.search_order_dependent.is_some(), "{source}");
+            prediction.lend_search_order_to(&mut context);
+            assert_eq!(
+                invocation.action(context).unwrap().digest,
+                scanned,
+                "{source} with {order:?}"
+            );
+        }
+    }
 }
 
 #[test]

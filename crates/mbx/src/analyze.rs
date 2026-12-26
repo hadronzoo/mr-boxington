@@ -447,8 +447,27 @@ impl Analysis {
         for ((source, reason), (count, duration_ns)) in ranked {
             let label = match (source.as_str(), reason.as_deref()) {
                 ("existing", _) => "started from this checkout's earlier state".to_string(),
+                ("fetched", _) => "started from state an earlier result carried".into(),
                 ("cold", Some("empty-directory")) => {
                     "started empty: this checkout's state directory held no finished session".into()
+                }
+                ("cold", Some("no-earlier-state")) => {
+                    "started empty: no earlier state in this checkout".into()
+                }
+                ("cold", Some("no-finished-session")) => {
+                    "started empty: the last compilation failed or did not finish".into()
+                }
+                ("cold", Some("collected-size")) => {
+                    "started empty: collected to meet the size budget".into()
+                }
+                ("cold", Some("collected-age")) => {
+                    "started empty: collected after gc.incremental_max_age".into()
+                }
+                ("cold", Some("collected-disk")) => {
+                    "started empty: collected because the disk was short of gc.min_free_size".into()
+                }
+                ("cold", Some("discarded")) => {
+                    "started empty: discarded because it could hide a changed file".into()
                 }
                 ("cold", _) => "started empty".into(),
                 (other, _) => other.to_string(),

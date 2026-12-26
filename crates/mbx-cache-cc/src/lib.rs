@@ -63,18 +63,41 @@ pub const KEYED_ENVIRONMENT: &[&str] = &[
 
 /// Environment variables that force a bypass when set.
 ///
-/// Each one either injects search paths the argv model cannot see, redirects
-/// sub-tool resolution beneath the identity probe, or makes the driver write an
-/// output the adapter does not model.
+/// Each one either redirects sub-tool resolution beneath the identity probe or
+/// makes the driver write an output the adapter does not model.
 pub const BYPASS_ENVIRONMENT: &[&str] = &[
-    "CPATH",
     "COMPILER_PATH",
-    "CPLUS_INCLUDE_PATH",
-    "C_INCLUDE_PATH",
     "DEPENDENCIES_OUTPUT",
     "GCC_EXEC_PREFIX",
-    "OBJC_INCLUDE_PATH",
     "SUNPRO_DEPENDENCIES",
+];
+
+/// Environment variables that add header search directories.
+///
+/// GCC and Clang search every directory `CPATH` lists as if `-I` named it,
+/// after the `-I` directories on the command line, and those of the other
+/// three as if `-isystem` named them, each for its own language. A variable
+/// that is set is modeled as the directories it names: they enter the key in
+/// the order given, normalized like a search directory on the command line,
+/// and [`environment_search_directories`] hands them to the caller so they
+/// get the name manifests a command-line directory gets. Every variable
+/// counts for every language, which can only separate two keys the driver
+/// would have treated alike. An unset variable leaves the key as it was.
+///
+/// The driver also writes a directory's spelling into what it produces: the
+/// `__FILE__` of a header found there, line markers, debug information. So
+/// the key carries how each directory was spelled beside which directory it
+/// is, with a mapped root replaced by its placeholder.
+///
+/// A directory reached through `..` is a bypass. The driver lets the
+/// filesystem resolve it, and `link/../include` is not `include` when `link`
+/// is a symlink, so neither the key nor the name manifest could say which
+/// directory was searched.
+pub const SEARCH_PATH_ENVIRONMENT: &[&str] = &[
+    "CPATH",
+    "CPLUS_INCLUDE_PATH",
+    "C_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
 ];
 
 /// Environment variables that force a bypass when set and the compiler is MSVC.
@@ -120,12 +143,17 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "no-exceptions",
     "no-fast-math",
     "no-finite-math-only",
+    // GCC merges identical read-only variables and still registers each with
+    // AddressSanitizer, which rustc's runtime reports as an ODR violation;
+    // cc-rs turns the merge off when it adds `-fsanitize=address`.
+    "no-ipa-icf-variables",
     "no-lto",
     "no-math-errno",
     "no-omit-frame-pointer",
     "no-plt",
     "no-reciprocal-math",
     "no-rtti",
+    "no-sanitize",
     "no-semantic-interposition",
     "no-stack-protector",
     "no-strict-aliasing",
@@ -137,6 +165,13 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "pie",
     "reciprocal-math",
     "rtti",
+    // cc-rs adds `-fsanitize=address` when Cargo builds Rust with
+    // `-Zsanitizer=address`. Sanitizer names are not paths, and the
+    // ignorelists Clang reads by default come from its own resource
+    // directory and are listed in the dependency file. Options that name
+    // files, such as `-fsanitize-ignorelist=`, have names of their own and
+    // stay unmodeled.
+    "sanitize",
     "sanitize-undefined-strip-path-components",
     "short-enums",
     "signed-char",
@@ -322,7 +357,7 @@ impl CcBypassReason {
     pub fn remediation(&self) -> Option<&'static str> {
         match self {
             Self::UnsupportedEnvironment(_) => Some(
-                "Unset the reported environment variable for this build so the compiler invocation describes all of its inputs.",
+                "Unset the reported environment variable for this build so the compiler invocation describes all of its inputs. A header search variable such as CPATH only needs its directories listed without `..`.",
             ),
             Self::LocalCpuTarget(_) => Some(
                 "Replace the reported local-CPU option with an explicit architecture or CPU name.",
@@ -752,6 +787,8 @@ struct CcInputDescriptor {
 struct CcActionDescriptor {
     #[serde(skip_serializing_if = "Option::is_none")]
     path_binding: Option<CcPathBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_paths: Option<CcBoundPaths>,
     version: u8,
     kind: &'static str,
     adapter_version: u8,
@@ -765,7 +802,23 @@ struct CcActionDescriptor {
     compiler: CcCompilerDescriptor,
     arguments: Vec<String>,
     environment: BTreeMap<String, Option<String>>,
+    /// The directories each set [`SEARCH_PATH_ENVIRONMENT`] variable names.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    search_path_environment: BTreeMap<String, Vec<SearchPathEntry>>,
     inputs: Vec<CcInputDescriptor>,
+}
+
+/// One directory a [`SEARCH_PATH_ENVIRONMENT`] variable names.
+#[derive(Debug, Serialize)]
+struct SearchPathEntry {
+    /// Which directory it is, normalized like a `-I` operand.
+    directory: String,
+    /// How the variable spelled it, when that is not `directory` itself: the
+    /// text as given, with a leading mapped root replaced by its placeholder.
+    /// `include`, `./include` and `include/` are one directory and three
+    /// different `__FILE__` strings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spelling: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -779,6 +832,11 @@ struct CcInvocationDescriptor {
     preprocessing: Option<PreprocessingContext>,
     compiler: CcCompilerDescriptor,
     arguments: Vec<String>,
+    /// The directories each set [`SEARCH_PATH_ENVIRONMENT`] variable names.
+    /// A prediction lists the directories whose names were read, so one
+    /// recorded under another search path would name the wrong ones.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    search_path_environment: BTreeMap<String, Vec<SearchPathEntry>>,
     required_inputs: Vec<String>,
 }
 
@@ -792,6 +850,9 @@ struct PreprocessingContext {
 }
 
 /// Literal path spellings retained by an object, unlike portable debug paths.
+///
+/// This is the binding of an object whose retained roots are not known: every
+/// root, the working directory and every argument as spelled.
 #[derive(Debug, Serialize)]
 struct CcPathBinding {
     working_dir: PathBuf,
@@ -799,14 +860,56 @@ struct CcPathBinding {
     roots: BTreeMap<String, PathBuf>,
 }
 
+/// The literal paths behind the roots an object is known to retain.
+///
+/// An object that keeps `__FILE__` of a registry source names Cargo's home and
+/// nothing of the checkout that built it. Binding only the roots it names lets
+/// every checkout with the same Cargo home share it, where [`CcPathBinding`]
+/// ties it to one checkout and one target directory.
+#[derive(Debug, Serialize)]
+struct CcBoundPaths {
+    /// Where each retained placeholder points. `None` is a placeholder this
+    /// compilation has no root for, which no stored object can match.
+    roots: BTreeMap<String, Option<PathBuf>>,
+    /// The working directory as spelled, when it lies under a retained root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<PathBuf>,
+    /// The arguments as spelled that name a path under a retained root, and
+    /// every relative one: `src/a.c` and `./src/a.c` are different `__FILE__`
+    /// strings, and neither depends on where the checkout is.
+    arguments: Vec<Argument>,
+}
+
+/// How much of a compilation's literal path spelling its action is tied to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CcPathBindingScope<'a> {
+    /// The output retained no mapped path, so equivalent checkouts share it.
+    Portable,
+    /// The output retained a path and nothing says under which root, so the
+    /// action is tied to every root and to the command line as spelled.
+    EveryRoot,
+    /// The output retained paths under the roots with these placeholders only.
+    Roots(&'a [String]),
+}
+
 /// Normalized input names from the last successful execution of one modeled
 /// compile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Version 1 wrote `inputs` and `search_order_operands` as plain paths.
+/// Version 2 front-codes both on the wire (see
+/// [`mbx_cache_core::prefix_coding`]), because a C file's header list repeats
+/// the same few directories a hundred times and made these the largest records
+/// in a task manifest. The two versions mean the same thing, so either
+/// reads as [`PREDICTION_VERSION`], and a prediction re-recorded after a hit is
+/// written in the compact form.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CcInputPrediction {
     /// The output retained literal paths and requires a path-specific action key.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_specific: bool,
+    /// Placeholders of the mapped roots whose paths the output retained, when
+    /// `path_specific`. `None` is a record that does not say, and binds the
+    /// action to every root.
+    pub bound_roots: Option<Vec<String>>,
     /// Prediction schema version.
     pub version: u8,
     /// Normalized input paths, including include-manifest entries.
@@ -815,25 +918,113 @@ pub struct CcInputPrediction {
     pub environment: Vec<String>,
     /// Compiler wall time from the successful invocation that produced this
     /// prediction. Zero means no timing hint was recorded.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub compiler_duration_ns: u64,
     /// Source file name associated with the timing hint.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_name: String,
     /// Whether any input reads the include search order (`#include_next`,
     /// `..` operands). Recorded when two or more `-I` directories exist, so
     /// later key builds need not reread the headers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_order_dependent: Option<bool>,
     /// Digest of the file contents that answer was read from. The answer is
     /// used only while the files still hash to this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_order_scanned: Option<String>,
     /// The sorted include operands looked up through the search path, recorded
     /// when `search_order_dependent` is `false`. A name that exists in two
     /// directories matters only if one of these asks for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_order_operands: Option<Vec<String>>,
+}
+
+/// Current [`CcInputPrediction`] schema version.
+pub const PREDICTION_VERSION: u8 = 2;
+/// Version 1 predictions wrote their paths uncompressed.
+const PLAIN_INPUTS_VERSION: u8 = 1;
+/// Bound on a decoded input list, so a hostile chain of shared prefixes cannot
+/// turn a small payload into an unreasonable allocation.
+const MAX_DECODED_PREDICTION_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CcInputPredictionWire {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    path_specific: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_roots: Option<Vec<String>>,
+    version: u8,
+    inputs: Vec<String>,
+    environment: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    compiler_duration_ns: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_order_dependent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_order_scanned: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_order_operands: Option<Vec<String>>,
+}
+
+impl Serialize for CcInputPrediction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CcInputPredictionWire {
+            path_specific: self.path_specific,
+            bound_roots: self.bound_roots.clone(),
+            version: self.version,
+            inputs: if self.version == PREDICTION_VERSION {
+                mbx_cache_core::prefix_coding::compact_paths(&self.inputs)
+            } else {
+                self.inputs.clone()
+            },
+            environment: self.environment.clone(),
+            compiler_duration_ns: self.compiler_duration_ns,
+            source_name: self.source_name.clone(),
+            search_order_dependent: self.search_order_dependent,
+            search_order_scanned: self.search_order_scanned.clone(),
+            search_order_operands: match &self.search_order_operands {
+                Some(operands) if self.version == PREDICTION_VERSION => {
+                    Some(mbx_cache_core::prefix_coding::compact_paths(operands))
+                }
+                operands => operands.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CcInputPrediction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CcInputPredictionWire::deserialize(deserializer)?;
+        let expand = |paths: &[String]| {
+            mbx_cache_core::prefix_coding::expand_paths(paths, MAX_DECODED_PREDICTION_BYTES)
+                .map_err(serde::de::Error::custom)
+        };
+        let (version, inputs, search_order_operands) = match wire.version {
+            PLAIN_INPUTS_VERSION => (PREDICTION_VERSION, wire.inputs, wire.search_order_operands),
+            PREDICTION_VERSION => (
+                PREDICTION_VERSION,
+                expand(&wire.inputs)?,
+                wire.search_order_operands
+                    .as_deref()
+                    .map(expand)
+                    .transpose()?,
+            ),
+            // A future schema is kept as it was written, for `discover` to
+            // refuse.
+            other => (other, wire.inputs, wire.search_order_operands),
+        };
+        Ok(Self {
+            path_specific: wire.path_specific,
+            bound_roots: wire.bound_roots,
+            version,
+            inputs,
+            environment: wire.environment,
+            compiler_duration_ns: wire.compiler_duration_ns,
+            source_name: wire.source_name,
+            search_order_dependent: wire.search_order_dependent,
+            search_order_scanned: wire.search_order_scanned,
+            search_order_operands,
+        })
+    }
 }
 
 /// One digest over the contents of every file input, in a stable order.
@@ -1101,7 +1292,25 @@ impl CcInvocation {
         context: CcActionContext,
         path_specific: bool,
     ) -> Result<CcAction, CcBypassReason> {
-        ActionBuilder::new(self, context).build(path_specific)
+        self.action_bound_to(
+            context,
+            if path_specific {
+                CcPathBindingScope::EveryRoot
+            } else {
+                CcPathBindingScope::Portable
+            },
+        )
+    }
+
+    /// Build an action tied to as much of the literal path spelling as the
+    /// output is known to retain. Portable actions keep their existing keys,
+    /// and so do actions tied to every root.
+    pub fn action_bound_to(
+        &self,
+        context: CcActionContext,
+        scope: CcPathBindingScope<'_>,
+    ) -> Result<CcAction, CcBypassReason> {
+        ActionBuilder::new(self, context).build(scope)
     }
 
     /// Record the normalized inputs of a successful compile so the next cold
@@ -1122,7 +1331,8 @@ impl CcInvocation {
         let scan = builder.search_order_scan();
         Ok(CcInputPrediction {
             path_specific: false,
-            version: 1,
+            bound_roots: None,
+            version: PREDICTION_VERSION,
             inputs,
             environment: context.environment.keys().cloned().collect(),
             compiler_duration_ns,
@@ -1137,6 +1347,24 @@ impl CcInvocation {
 }
 
 impl CcInputPrediction {
+    /// Give `context` the search-order answer this prediction read, so the
+    /// action built from it next does not scan every header again for the
+    /// same answer. Only for a prediction just made from `context`: its
+    /// answer describes the contents of exactly those inputs.
+    pub fn lend_search_order_to(&self, context: &mut CcActionContext) {
+        context.search_order_dependent = self.search_order_dependent;
+        context.search_order_operands = self.search_order_operands.clone();
+    }
+
+    /// What the action of this compilation is tied to.
+    pub fn path_binding(&self) -> CcPathBindingScope<'_> {
+        match (&self.bound_roots, self.path_specific) {
+            (_, false) => CcPathBindingScope::Portable,
+            (Some(roots), true) => CcPathBindingScope::Roots(roots),
+            (None, true) => CcPathBindingScope::EveryRoot,
+        }
+    }
+
     /// Rehash the predicted paths and recompute include manifests. The caller
     /// still recomputes the full action digest, so changed inputs are misses.
     pub fn discover(
@@ -1145,7 +1373,7 @@ impl CcInputPrediction {
         path_mappings: &[PathMapping],
         digests: &dyn FileDigestCache,
     ) -> Result<CcDiscoveredInputs, CcBypassReason> {
-        if self.version != 1 {
+        if self.version != PREDICTION_VERSION {
             return Err(CcBypassReason::UnsupportedPrediction);
         }
         if self.inputs.len() > MAX_PREDICTED_INPUTS || self.environment.len() > 4 * 1024 {
@@ -1327,6 +1555,13 @@ where
         }
         environment.insert((*name).to_string(), lookup(name));
     }
+    // Recorded only when set, so a build that sets none keeps the key it had.
+    for name in SEARCH_PATH_ENVIRONMENT {
+        if let Some(value) = lookup(name) {
+            modeled_search_path(name, &value)?;
+            environment.insert((*name).to_string(), Some(value));
+        }
+    }
     if family.is_msvc() {
         // INCLUDE changes header resolution without appearing in argv. The
         // toolset and SDK versions make the otherwise machine-local paths
@@ -1346,6 +1581,63 @@ where
         }
     }
     Ok(environment)
+}
+
+/// The directories a [`SEARCH_PATH_ENVIRONMENT`] value names, as the driver
+/// splits it.
+///
+/// GCC and Clang agree: an empty value adds nothing, and an empty element --
+/// a leading, trailing or doubled separator -- is the working directory.
+fn search_path_entries(value: &str) -> impl Iterator<Item = &str> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    value
+        .split(separator)
+        .filter(move |_| !value.is_empty())
+        .map(|entry| if entry.is_empty() { "." } else { entry })
+}
+
+fn has_parent_component(entry: &str) -> bool {
+    Path::new(entry)
+        .components()
+        .any(|component| component == Component::ParentDir)
+}
+
+/// The directories `value` names, or a bypass when one is reached through
+/// `..`; see [`SEARCH_PATH_ENVIRONMENT`].
+fn modeled_search_path<'a>(name: &str, value: &'a str) -> Result<Vec<&'a str>, CcBypassReason> {
+    let entries = search_path_entries(value).collect::<Vec<_>>();
+    if entries.iter().any(|entry| has_parent_component(entry)) {
+        return Err(CcBypassReason::UnsupportedEnvironment(name.into()));
+    }
+    Ok(entries)
+}
+
+/// Whether a [`SEARCH_PATH_ENVIRONMENT`] value is one that bypasses: it is
+/// not UTF-8, or it names a directory through `..`.
+pub fn unmodeled_search_path(value: &std::ffi::OsStr) -> bool {
+    value
+        .to_str()
+        .is_none_or(|value| search_path_entries(value).any(has_parent_component))
+}
+
+/// The directories the [`SEARCH_PATH_ENVIRONMENT`] variables in `environment`
+/// add to the header search, made absolute against the compiler's working
+/// directory.
+///
+/// A header appearing in one of these can shadow one that was read, exactly
+/// as in a directory named with `-I`, so the caller manifests both alike.
+/// The paths are joined and nothing more, as a `-I` directory is, so that
+/// listing one opens the directory the driver opens.
+pub fn environment_search_directories(
+    environment: &BTreeMap<String, Option<String>>,
+    working_dir: &Path,
+) -> Vec<PathBuf> {
+    SEARCH_PATH_ENVIRONMENT
+        .iter()
+        .filter_map(|name| environment.get(*name)?.as_deref())
+        .flat_map(search_path_entries)
+        .map(|directory| working_dir.join(directory))
+        .collect()
 }
 
 struct ActionBuilder<'a> {
@@ -1368,7 +1660,7 @@ impl<'a> ActionBuilder<'a> {
         }
     }
 
-    fn build(self, path_specific: bool) -> Result<CcAction, CcBypassReason> {
+    fn build(self, scope: CcPathBindingScope<'_>) -> Result<CcAction, CcBypassReason> {
         self.validate_mappings()?;
         let canonical_includes = self.include_order_is_irrelevant();
         let invocation = self.invocation_descriptor(canonical_includes)?;
@@ -1423,17 +1715,29 @@ impl<'a> ActionBuilder<'a> {
         } else {
             self.invocation.arguments.clone()
         };
+        let (path_binding, bound_paths) = match scope {
+            CcPathBindingScope::Portable => (None, None),
+            CcPathBindingScope::EveryRoot => (
+                Some(CcPathBinding {
+                    working_dir: self.context.working_dir.clone(),
+                    arguments: binding_arguments,
+                    roots: self
+                        .context
+                        .path_mappings
+                        .iter()
+                        .map(|mapping| (mapping.placeholder.clone(), mapping.root.clone()))
+                        .collect(),
+                }),
+                None,
+            ),
+            CcPathBindingScope::Roots(placeholders) => (
+                None,
+                Some(self.bound_paths(placeholders, binding_arguments)),
+            ),
+        };
         let descriptor = CcActionDescriptor {
-            path_binding: path_specific.then(|| CcPathBinding {
-                working_dir: self.context.working_dir.clone(),
-                arguments: binding_arguments,
-                roots: self
-                    .context
-                    .path_mappings
-                    .iter()
-                    .map(|mapping| (mapping.placeholder.clone(), mapping.root.clone()))
-                    .collect(),
-            }),
+            path_binding,
+            bound_paths,
             version: ACTION_SCHEMA_VERSION,
             kind: "cc",
             adapter_version: ADAPTER_VERSION,
@@ -1442,7 +1746,16 @@ impl<'a> ActionBuilder<'a> {
             order_independent_includes: canonical_includes,
             compiler: invocation.compiler,
             arguments: invocation.arguments,
-            environment: self.context.environment.clone(),
+            // The search-path variables are keyed as the directories they
+            // name, which two checkouts can agree on; their text is not.
+            environment: self
+                .context
+                .environment
+                .iter()
+                .filter(|(name, _)| !SEARCH_PATH_ENVIRONMENT.contains(&name.as_str()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            search_path_environment: invocation.search_path_environment,
             inputs,
         };
         let bytes = canonical_json(&descriptor)
@@ -1488,6 +1801,61 @@ impl<'a> ActionBuilder<'a> {
                         .any(|operand| shadowable.contains(operand))
             }
         }
+    }
+
+    /// The directories each set search-path variable names, in the order the
+    /// driver searches them.
+    ///
+    /// Normalized like a `-I` operand, with the same consequence: a directory
+    /// outside every mapped and system root is a bypass. The `-I` directories
+    /// on the command line may still be keyed without their order, because
+    /// the driver searches all of these after all of those.
+    fn search_path_environment(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<SearchPathEntry>>, CcBypassReason> {
+        let mut variables = BTreeMap::new();
+        for name in SEARCH_PATH_ENVIRONMENT {
+            let Some(Some(value)) = self.context.environment.get(*name) else {
+                continue;
+            };
+            let directories = modeled_search_path(name, value)?
+                .into_iter()
+                .map(|entry| {
+                    let directory = self.normalize_path(Path::new(entry))?;
+                    let spelling = Some(self.search_path_spelling(entry))
+                        .filter(|spelling| *spelling != directory);
+                    Ok(SearchPathEntry {
+                        directory,
+                        spelling,
+                    })
+                })
+                .collect::<Result<Vec<_>, CcBypassReason>>()?;
+            variables.insert((*name).to_string(), directories);
+        }
+        Ok(variables)
+    }
+
+    /// The text of one search-path entry, with a leading mapped root replaced
+    /// by its placeholder so two checkouts spell their own directory alike.
+    ///
+    /// Only a root the text itself begins with is replaced, and the rest is
+    /// kept as written, so the placeholder and the root together give back
+    /// exactly what the driver was told. Output that keeps the absolute
+    /// spelling keeps the root, which binds its action to the literal roots.
+    /// An absolute entry that reaches a root some other way, through a
+    /// symlink for one, stays as written.
+    fn search_path_spelling(&self, entry: &str) -> String {
+        if Path::new(entry).is_absolute() {
+            for mapping in &self.context.path_mappings {
+                if let Some(root) = mapping.root.to_str()
+                    && let Some(rest) = entry.strip_prefix(root)
+                    && rest.chars().next().is_none_or(std::path::is_separator)
+                {
+                    return format!("${{{}}}{rest}", mapping.placeholder);
+                }
+            }
+        }
+        entry.to_string()
     }
 
     fn include_directories(&self) -> Vec<PathBuf> {
@@ -1550,6 +1918,64 @@ impl<'a> ActionBuilder<'a> {
         scan
     }
 
+    /// The literal spellings an object that retains `placeholders` depends on.
+    fn bound_paths(&self, placeholders: &[String], arguments: Vec<Argument>) -> CcBoundPaths {
+        let bound = placeholders
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        // The root a spelling lies under, taking roots as mapped and as their
+        // links resolve: the deepest one, as normalization does. A checkout in
+        // the home directory is under its own root, not under home's.
+        let spelled_under = |path: &Path| {
+            self.context
+                .path_mappings
+                .iter()
+                .chain(&self.mappings)
+                .filter(|mapping| path.starts_with(&mapping.root))
+                .max_by_key(|mapping| mapping.root.components().count())
+                .map(|mapping| mapping.placeholder.as_str())
+        };
+        // An object names a path as it was spelled, and the spelling can lie
+        // under a bound root while the file it resolves to lies under another:
+        // a link in the home directory to a registry source. Either one keeps
+        // the spelling in the key. So does a spelling under no root at all, a
+        // link from elsewhere into a checkout: the scan has no root to find
+        // it by, so it cannot say the object left that spelling out. A path
+        // that does not normalize is kept for the same reason.
+        let retained = |path: &Path| {
+            spelled_under(path).is_none_or(|name| bound.contains(name))
+                || self.normalize_path(path).map_or(true, |normalized| {
+                    placeholder_of(&normalized).is_some_and(|name| bound.contains(name))
+                })
+        };
+        CcBoundPaths {
+            roots: bound
+                .iter()
+                .map(|name| {
+                    let root = self
+                        .context
+                        .path_mappings
+                        .iter()
+                        .find(|mapping| mapping.placeholder == *name)
+                        .map(|mapping| mapping.root.clone());
+                    ((*name).to_owned(), root)
+                })
+                .collect(),
+            working_dir: retained(&self.context.working_dir)
+                .then(|| self.context.working_dir.clone()),
+            arguments: arguments
+                .into_iter()
+                .filter(|argument| match argument {
+                    Argument::Plain(_) => false,
+                    Argument::Path { path, .. }
+                    | Argument::PrefixMap { from: path, .. }
+                    | Argument::Source(path) => path.is_relative() || retained(path),
+                })
+                .collect(),
+        }
+    }
+
     fn invocation_descriptor(
         &self,
         canonical_includes: bool,
@@ -1607,6 +2033,7 @@ impl<'a> ActionBuilder<'a> {
                 }),
             compiler: self.compiler_descriptor(),
             arguments,
+            search_path_environment: self.search_path_environment()?,
             required_inputs,
         })
     }
@@ -1698,6 +2125,13 @@ impl<'a> ActionBuilder<'a> {
             None => self.normalize_path(path),
         }
     }
+}
+
+/// The placeholder a normalized path begins with, if it lies under a mapped
+/// root.
+fn placeholder_of(normalized: &str) -> Option<&str> {
+    let (name, _) = normalized.strip_prefix("${")?.split_once('}')?;
+    Some(name)
 }
 
 /// Sort each maximal run of consecutive items that `key` selects, leaving
@@ -2122,6 +2556,9 @@ impl<'a> Parser<'a> {
         {
             let flag = &value[..2];
             let definition = self.take_value(flag, Some(rest))?;
+            if flag == "-D" {
+                reject_hidden_timestamp(&definition)?;
+            }
             self.parsed
                 .push(Argument::Plain(format!("{flag}{definition}")));
             return Ok(());
@@ -2412,6 +2849,9 @@ impl<'a> MsvcParser<'a> {
         }
         if matches!(option, "D" | "U") {
             let definition = self.value(value, "")?;
+            if option == "D" {
+                reject_hidden_timestamp(&definition)?;
+            }
             self.parsed
                 .push(Argument::Plain(format!("/{option}{definition}")));
             return Ok(());
@@ -2419,6 +2859,9 @@ impl<'a> MsvcParser<'a> {
         // Definitions and the ordinary code-generation/diagnostic switches
         // produced by cc-rs are self-contained text and can be keyed verbatim.
         let definition = option.starts_with('D') || option.starts_with('U');
+        if let Some(definition) = option.strip_prefix('D') {
+            reject_hidden_timestamp(definition)?;
+        }
         let warning = matches!(lower.as_str(), "wall" | "wx" | "wx-")
             || lower
                 .strip_prefix('w')
@@ -2452,6 +2895,7 @@ impl<'a> MsvcParser<'a> {
                 lower.as_str(),
                 "nologo"
                     | "brepro"
+                    | "experimental:deterministic"
                     | "bigobj"
                     | "utf-8"
                     | "permissive-"
@@ -2467,6 +2911,34 @@ impl<'a> MsvcParser<'a> {
         }
         Err(CcBypassReason::UnknownFlag(value.into()))
     }
+}
+
+/// Refuse a command-line definition that can expand to the compile time.
+///
+/// Input files are scanned for `__DATE__`, `__TIME__` and `__TIMESTAMP__`, but
+/// a definition on the command line is not a file, so `-DBUILT=__DATE__`
+/// would otherwise put the time of the compilation into an object that is
+/// then served to every later build. Token pasting (`##`, or `%:%:`) can
+/// spell one of those names without writing it, so a definition that pastes
+/// is refused as well. The bypass names the macro being defined and leaves its
+/// value out, since a definition can carry text that should not reach logs.
+fn reject_hidden_timestamp(definition: &str) -> Result<(), CcBypassReason> {
+    const SPELLINGS: [&str; 5] = ["__DATE__", "__TIME__", "__TIMESTAMP__", "##", "%:%:"];
+    if SPELLINGS
+        .iter()
+        .any(|spelling| definition.contains(spelling))
+    {
+        // Only the leading identifier: `=`, `(` and MSVC's `#` all end the name,
+        // and whatever follows is the value.
+        let end = definition
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(definition.len());
+        let name = &definition[..end];
+        return Err(CcBypassReason::EmbeddedTimestampMacro(PathBuf::from(
+            format!("definition of {name}"),
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

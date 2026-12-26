@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.26.0...mbx-cache-cc-v0.26.1) - 2026-12-25
+
+### Fixed
+
+- *(cc)* reuse Windows C objects when include directories use 8.3 short names ([#1327](https://github.com/jdx/mr-boxington/pull/1327))
+
+## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.3...mbx-cache-cc-v0.26.0) - 2026-12-20
+
+### Fixed
+
+- *(cc)* make MSVC objects built by build scripts reproducible across checkouts ([#1260](https://github.com/jdx/mr-boxington/pull/1260))
+
+### Other
+
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+
+## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.1...mbx-cache-cc-v0.25.2) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+## [0.25.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.0...mbx-cache-cc-v0.25.1) - 2026-12-16
+
+### Other
+
+- *(cc)* stop reading every header twice after a cached C compile ([#1176](https://github.com/jdx/mr-boxington/pull/1176))
+
+## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.1...mbx-cache-cc-v0.25.0) - 2026-12-14
+
+### Added
+
+- *(cache)* cache the compilations of cargo fuzz builds ([#1112](https://github.com/jdx/mr-boxington/pull/1112))
+
+### Fixed
+
+- *(cc)* reuse C objects that name only registry paths across checkouts ([#1151](https://github.com/jdx/mr-boxington/pull/1151))
+
+## [0.24.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.0...mbx-cache-cc-v0.24.1) - 2026-12-06
+
+### Fixed
+
+- *(cc)* cache C compilations started from a git hook on macOS, where CPATH is set ([#1101](https://github.com/jdx/mr-boxington/pull/1101))
+
+## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.23.0...mbx-cache-cc-v0.24.0) - 2026-12-04
+
+### Fixed
+
+- *(cache)* stop large C dependencies from evicting workspace crate predictions ([#1072](https://github.com/jdx/mr-boxington/pull/1072))
+
 ## [0.22.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.21.0...mbx-cache-cc-v0.22.0) - 2026-11-24
 
 ### Fixed

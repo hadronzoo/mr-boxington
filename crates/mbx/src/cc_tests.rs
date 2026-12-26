@@ -63,6 +63,82 @@ fn manifest_directories_skip_system_roots_and_include_header_parents() {
     );
 }
 
+/// A header that appears in a directory `CPATH` names can shadow one the
+/// compilation read, exactly as in a directory `-I` names, so both kinds are
+/// listed before the compiler runs and again in the key.
+#[cfg(unix)]
+#[test]
+fn search_path_variables_name_directories_to_manifest() {
+    let arguments = ["-c", "-o", "a.o", "src/a.c"]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    let context = CcActionContext {
+        compiler: CcCompilerIdentity {
+            family: CcCompilerFamily::AppleClang,
+            version_text: "Apple clang version 21.0.0".into(),
+            target: "arm64-apple-darwin".into(),
+            assembler: String::new(),
+        },
+        working_dir: PathBuf::from("/work/pkg"),
+        path_mappings: Vec::new(),
+        environment: BTreeMap::from([
+            (
+                "CPATH".to_string(),
+                Some("/usr/local/include:vendor:".to_string()),
+            ),
+            (
+                "C_INCLUDE_PATH".to_string(),
+                Some("/work/shared/include".to_string()),
+            ),
+            ("SDKROOT".to_string(), Some("/work/sdk".to_string())),
+        ]),
+        inputs: Vec::new(),
+        search_order_dependent: None,
+        search_order_operands: None,
+    };
+    let expected = BTreeSet::from([
+        // The source's own directory, as before.
+        PathBuf::from("/work/pkg/src"),
+        PathBuf::from("/work/pkg/vendor"),
+        // The empty element after the trailing separator.
+        PathBuf::from("/work/pkg"),
+        PathBuf::from("/work/shared/include"),
+    ]);
+    assert_eq!(searchable_directories(&invocation, &context), expected);
+    let files = BTreeSet::from([PathBuf::from("/work/pkg/src/a.c")]);
+    assert_eq!(
+        manifest_directories(&invocation, &context, &files),
+        expected
+    );
+}
+
+/// `std::env::var` reports a value that is not UTF-8 as an error, which the
+/// key would read as the variable being unset.
+#[cfg(unix)]
+#[test]
+fn a_search_path_variable_that_is_not_utf8_is_not_read_as_unset() {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = || OsString::from_vec(vec![b'/', 0xff]);
+    for name in SEARCH_PATH_ENVIRONMENT.iter().chain(BYPASS_ENVIRONMENT) {
+        assert_eq!(
+            undecodable_environment(|candidate| (candidate == *name).then(bytes)),
+            Some(*name)
+        );
+    }
+    assert_eq!(
+        undecodable_environment(|candidate| (candidate == "CPATH").then(|| "/include".into())),
+        None
+    );
+    // Any other variable is the compiler's business.
+    assert_eq!(
+        undecodable_environment(|candidate| (candidate == "LIBRARY_PATH").then(bytes)),
+        None
+    );
+    assert_eq!(undecodable_environment(|_| None), None);
+}
+
 /// GCC resolves its assembler through its own exec prefix, so the first `as` on
 /// `PATH` is often not the one it runs. Keying the wrong one would let two
 /// toolchains share an entry whose object bytes they do not agree on.
@@ -216,6 +292,7 @@ fn a_portable_compilation_remaps_its_paths_and_refuses_an_output_that_kept_one()
     let directory = tempfile::tempdir().unwrap();
     let out_dir = "/checkout/target/debug/build/widget-1234/out";
     let portable = Portable {
+        msvc: false,
         arguments: vec![OsString::from(format!(
             "-fdebug-prefix-map={out_dir}=${{target}}/debug/build/widget-1234/out"
         ))],
@@ -235,25 +312,268 @@ fn a_portable_compilation_remaps_its_paths_and_refuses_an_output_that_kept_one()
 
     let clean = directory.path().join("clean.o");
     std::fs::write(&clean, b"nothing here names a checkout").unwrap();
-    assert!(portable.outputs_are_clean(&clean, &[]));
+    assert!(portable.retained(&clean, &[]).is_clean());
 
     // A path the source kept as a string survives the remap, and an object
     // carrying one must not be published under a key that normalized it.
     let dirty = directory.path().join("dirty.o");
     std::fs::write(&dirty, format!("built in {out_dir} and says so").as_bytes()).unwrap();
-    assert!(!portable.outputs_are_clean(&dirty, &[]));
+    assert!(!portable.retained(&dirty, &[]).is_clean());
 
     // An unreadable output is not evidence of cleanliness.
-    assert!(!portable.outputs_are_clean(&directory.path().join("absent.o"), &[]));
+    assert!(
+        !portable
+            .retained(&directory.path().join("absent.o"), &[])
+            .is_clean()
+    );
 
     // With nothing remapped there is nothing to promise, and every output
     // passes -- which is what a build with OUT_DIR sharing off looks like.
     let inert = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: Vec::new(),
     };
-    assert!(inert.outputs_are_clean(&dirty, &[]));
+    assert!(inert.retained(&dirty, &[]).is_clean());
     assert!(matches!(inert.applied_to(&arguments), Cow::Borrowed(_)));
+}
+
+/// `cl.exe` ignores `/pathmap` unless it is also deterministic, so the two
+/// travel together and an inert compilation gets neither.
+#[test]
+fn a_remapped_msvc_compilation_is_also_deterministic() {
+    let portable = Portable {
+        msvc: true,
+        arguments: vec![OsString::from("/pathmap:C:\\w\\target\\out=${target}\\out")],
+        values: vec!["C:\\w\\target\\out".to_string()],
+    };
+    let arguments = vec![OsString::from("/c"), OsString::from("a.c")];
+    let applied = portable.applied_to(&arguments);
+    assert_eq!(
+        &applied[3..],
+        [
+            OsString::from("/experimental:deterministic"),
+            OsString::from("/wd5048")
+        ]
+    );
+    let inert = Portable {
+        msvc: true,
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    assert!(matches!(inert.applied_to(&arguments), Cow::Borrowed(_)));
+}
+
+/// A caller that chose how C5048 is treated keeps that choice, so a compile
+/// that expands a timestamp macro still fails when the caller said it should.
+#[test]
+fn a_caller_policy_for_the_timestamp_warning_is_kept() {
+    let portable = Portable {
+        msvc: true,
+        arguments: vec![OsString::from("/pathmap:C:\\w\\out=${target}")],
+        values: Vec::new(),
+    };
+    for policy in ["/we5048", "/w15048", "/wd5048", "/wo5048", "-WE5048"] {
+        let arguments = vec![
+            OsString::from("/experimental:deterministic"),
+            OsString::from(policy),
+            OsString::from("/c"),
+        ];
+        let applied = portable.applied_to(&arguments);
+        assert_eq!(applied.len(), 4, "{policy}: {applied:?}");
+    }
+    let arguments = vec![OsString::from("/c")];
+    assert_eq!(portable.applied_to(&arguments).len(), 4);
+}
+
+/// Cargo can hand a build script an OUT_DIR that mixes both separators, which
+/// a `/pathmap` source side must not.
+#[cfg(windows)]
+#[test]
+fn the_msvc_out_dir_map_is_spelled_with_backslashes_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    let mixed = format!("{}/out", directory.path().to_str().unwrap());
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, [mixed.clone()]);
+    let flag = portable.arguments[0].to_string_lossy().into_owned();
+    let source = flag
+        .strip_prefix("/pathmap:")
+        .and_then(|rest| rest.split_once('=').map(|(from, _)| from))
+        .unwrap();
+    assert!(!source.contains('/'), "{flag}");
+    assert!(portable.values.contains(&mixed), "{:?}", portable.values);
+}
+
+fn map_flags(portable: &Portable) -> Vec<String> {
+    portable
+        .arguments
+        .iter()
+        .map(|flag| flag.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `cl.exe` applies the first matching `/pathmap`, so the root goes last.
+#[cfg(windows)]
+#[test]
+fn msvc_maps_the_shared_workspace_root_after_out_dir() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let out = directory.path().join("out").to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    let values = ordered_with_workspace_root(
+        CcCompilerFamily::Msvc,
+        vec![root.clone()],
+        vec![out.clone()],
+    );
+    assert_eq!(values, [out.clone(), root.clone()]);
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, values);
+    let flags = map_flags(&portable);
+    assert_eq!(flags.len(), 2, "{flags:?}");
+    assert!(
+        flags[0].starts_with(&format!("/pathmap:{out}=")),
+        "{flags:?}"
+    );
+    assert!(
+        flags[1].starts_with(&format!("/pathmap:{root}=")),
+        "{flags:?}"
+    );
+}
+
+/// GCC and Clang apply the last matching map, so the root goes first.
+#[test]
+fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let out = directory.path().join("out").to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    for family in [CcCompilerFamily::Gcc, CcCompilerFamily::Clang] {
+        let values = ordered_with_workspace_root(family, vec![root.clone()], vec![out.clone()]);
+        assert_eq!(values, [root.clone(), out.clone()]);
+        let flags = map_flags(&Portable::from_values(&mappings, family, values));
+        assert_eq!(flags.len(), 2, "{flags:?}");
+        let root_flag = format!("-fdebug-prefix-map={root}=");
+        let out_flag = format!("-fdebug-prefix-map={out}=");
+        assert!(flags[0].starts_with(&root_flag), "{flags:?}");
+        assert!(flags[1].starts_with(&out_flag), "{flags:?}");
+    }
+}
+
+/// With the root mapped, an object names `${workspace}/target/...`, never the
+/// literal target root, and it is still the target's object.
+#[test]
+fn an_object_under_a_nested_target_stays_bound_to_it_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let target = directory.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let mappings = [
+        PathMapping::new(directory.path(), "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Gcc, [root]);
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/target/gen/generated.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+    std::fs::write(&object, b"\0${workspace}/src/lib.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::new())
+    );
+}
+
+/// A prefix map is textual: `/repo` also rewrites `/repo-target`, which is
+/// still the target's object.
+#[test]
+fn a_sibling_target_sharing_the_root_text_stays_bound_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let target = directory.path().join("repo-target");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [root.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}-target/gen.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
+/// On Unix a backslash is an ordinary character of a directory name.
+#[cfg(unix)]
+#[test]
+fn a_target_with_a_backslash_in_its_name_stays_bound_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let target = root.join("tar\\get");
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [root.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/tar\\get/gen.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
+/// The root the compiler was given can be a link to the directory the
+/// mappings name, as `/var` is to `/private/var`; the binding still holds.
+#[cfg(unix)]
+#[test]
+fn a_nested_target_stays_bound_when_the_root_is_given_through_a_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("real");
+    let target = real.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mappings = [
+        PathMapping::new(&real, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [link.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/target/gen/generated.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
+/// Without `share_workspace_root` there is no root to add.
+#[test]
+fn no_workspace_root_leaves_the_order_alone() {
+    let values = vec!["/a".to_owned(), "/b".to_owned()];
+    {
+        let family = CcCompilerFamily::Gcc;
+        assert_eq!(
+            ordered_with_workspace_root(family, Vec::new(), values.clone()),
+            values
+        );
+    }
 }
 
 /// PWD and OUT_DIR can repeat the working directory without changing the key.
@@ -330,11 +650,273 @@ fn output_scan_covers_roots_without_debug_remaps() {
     let object = directory.path().join("object.o");
     std::fs::write(&object, target.join("generated.c").to_str().unwrap()).unwrap();
     let portable = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: Vec::new(),
     };
-    assert!(portable.outputs_are_clean(&object, &[]));
-    assert!(!portable.outputs_are_clean(&object, &[PathMapping::new(&target, "target")]));
+    assert!(portable.retained(&object, &[]).is_clean());
+    assert!(
+        !portable
+            .retained(&object, &[PathMapping::new(&target, "target")])
+            .is_clean()
+    );
+}
+
+/// The scan says which roots an output names, which decides who can reuse it.
+#[test]
+fn output_scan_reports_the_roots_an_object_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let cargo_home = root.join("cargo-home");
+    let workspace = root.join("checkout");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&target, "target"),
+        PathMapping::new(&workspace, "workspace"),
+        PathMapping::new(&cargo_home, "cargo_home"),
+    ];
+    let portable = Portable {
+        msvc: false,
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    let object = root.join("object.o");
+    let roots =
+        |names: &[&str]| Retained::Roots(names.iter().map(|name| (*name).to_owned()).collect());
+
+    // `__FILE__` of a registry source: nothing of the checkout is named.
+    let source = cargo_home.join("registry/src/index/aws-lc-sys-0.47.0/crypto/bcm.c");
+    std::fs::write(&object, source.to_str().unwrap()).unwrap();
+    let retained = portable.retained(&object, &mappings);
+    assert_eq!(retained, roots(&["cargo_home"]));
+    assert!(!retained.is_clean());
+    assert!(!retained.names_the_checkout());
+    assert_eq!(retained.bound_roots(), Some(vec!["cargo_home".to_owned()]));
+
+    // A target directory inside the checkout names both.
+    std::fs::write(&object, target.join("out/generated.c").to_str().unwrap()).unwrap();
+    let retained = portable.retained(&object, &mappings);
+    assert_eq!(retained, roots(&["target", "workspace"]));
+    assert!(retained.names_the_checkout());
+
+    std::fs::write(&object, b"no retained path").unwrap();
+    let retained = portable.retained(&object, &mappings);
+    assert_eq!(retained, roots(&[]));
+    assert!(retained.is_clean());
+    assert_eq!(retained.bound_roots(), None);
+
+    // An output that was not read, or a path under no root, binds everything.
+    let absent = portable.retained(&root.join("absent.o"), &mappings);
+    assert_eq!(absent, Retained::Unknown);
+    assert!(!absent.is_clean());
+    assert!(absent.names_the_checkout());
+    assert_eq!(absent.bound_roots(), None);
+    let elsewhere = root.join("elsewhere");
+    std::fs::write(&object, elsewhere.join("a.c").to_str().unwrap()).unwrap();
+    let unmapped = Portable {
+        msvc: false,
+        arguments: Vec::new(),
+        values: vec![elsewhere.to_str().unwrap().to_owned()],
+    };
+    assert_eq!(unmapped.retained(&object, &mappings), Retained::Unknown);
+}
+
+/// Two roots can be one directory, when one is a link to the other. An output
+/// that names it is tied to both, whichever is listed first.
+#[cfg(unix)]
+#[test]
+fn output_scan_reports_every_root_that_shares_a_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let workspace = root.join("checkout");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    let package = root.join("link");
+    std::os::unix::fs::symlink(&workspace, &package).unwrap();
+    let object = root.join("object.o");
+    std::fs::write(&object, workspace.join("src/a.c").to_str().unwrap()).unwrap();
+    let portable = Portable {
+        msvc: false,
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    let both = Retained::Roots(BTreeSet::from([
+        "package".to_owned(),
+        "workspace".to_owned(),
+    ]));
+    for mappings in [
+        [
+            PathMapping::new(&workspace, "workspace"),
+            PathMapping::new(&package, "package"),
+        ],
+        [
+            PathMapping::new(&package, "package"),
+            PathMapping::new(&workspace, "workspace"),
+        ],
+    ] {
+        assert_eq!(portable.retained(&object, &mappings), both);
+    }
+}
+
+/// A directory the compiler was given through a link is named by that
+/// spelling, and belongs to the root the link resolves under.
+#[cfg(unix)]
+#[test]
+fn output_scan_ties_an_aliased_directory_to_its_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let workspace = root.join("checkout");
+    std::fs::create_dir_all(workspace.join("out")).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(workspace.join("out"), &alias).unwrap();
+    let object = root.join("object.o");
+    std::fs::write(&object, alias.join("generated.c").to_str().unwrap()).unwrap();
+    let portable = Portable {
+        msvc: false,
+        arguments: Vec::new(),
+        values: vec![alias.to_str().unwrap().to_owned()],
+    };
+    assert_eq!(
+        portable.retained(&object, &[PathMapping::new(&workspace, "workspace")]),
+        Retained::Roots(BTreeSet::from(["workspace".to_owned()]))
+    );
+}
+
+/// Outside a build, a record lives in the shard of its own identity. Looking
+/// for the earlier one in this release's shard would miss it.
+#[test]
+fn an_earlier_prediction_is_looked_up_in_the_task_it_was_filed_under() {
+    // An invocation whose two identities fall in different shards, as nearly
+    // all do.
+    let (invocation, earlier) = (0u32..)
+        .map(|seed| {
+            let unversioned = CacheDigest::blake3(&seed.to_le_bytes());
+            (
+                prediction_invocation(&unversioned),
+                versioned_invocation(EARLIER_PREDICTION_ADAPTER, &unversioned),
+            )
+        })
+        .find(|(invocation, earlier)| invocation.hash[..2] != earlier.hash[..2])
+        .unwrap();
+
+    let [current, previous] = prediction_lookups(None, &invocation, &earlier);
+    assert_eq!(
+        current,
+        (
+            standalone_prediction_task(&invocation),
+            invocation.clone(),
+            PREDICTION_ADAPTER
+        )
+    );
+    assert_eq!(
+        previous,
+        (
+            standalone_prediction_task(&earlier),
+            earlier.clone(),
+            EARLIER_PREDICTION_ADAPTER
+        )
+    );
+    assert_ne!(current.0, previous.0);
+    // What the earlier release itself computed for this compile.
+    assert_eq!(previous.0, task_in(None, &earlier));
+
+    // Inside a build every record is in the build's task.
+    let [current, previous] = prediction_lookups(Some("build".into()), &invocation, &earlier);
+    assert_eq!(
+        (current.0.as_str(), previous.0.as_str()),
+        ("build", "build")
+    );
+    assert_eq!((current.1, previous.1), (invocation, earlier));
+}
+
+/// The earlier record must not cost this release's own: a task that cannot be
+/// loaded fails the whole exchange, and the lookup then asks for its own alone.
+#[test]
+fn a_failed_exchange_for_both_records_still_finds_this_releases() {
+    let invocation = CacheDigest::blake3(b"current");
+    let earlier = CacheDigest::blake3(b"earlier");
+    let recorded = |adapter: &str, source_name: &str| AgentResponse::ActionPrediction {
+        prediction: Some(ActionPrediction {
+            invocation: invocation.clone(),
+            action: CacheDigest::blake3(b"action"),
+            adapter: adapter.into(),
+            payload: serde_json::to_string(&CcInputPrediction {
+                path_specific: false,
+                bound_roots: None,
+                version: mbx_cache_cc::PREDICTION_VERSION,
+                inputs: Vec::new(),
+                environment: Vec::new(),
+                compiler_duration_ns: 0,
+                source_name: source_name.into(),
+                search_order_dependent: None,
+                search_order_scanned: None,
+                search_order_operands: None,
+            })
+            .unwrap(),
+        }),
+    };
+    let absent = || AgentResponse::ActionPrediction { prediction: None };
+    let asked = std::cell::RefCell::new(Vec::new());
+
+    // Asking for both fails; this release's record is then asked for alone.
+    let found = find_prediction_with(
+        |requests| {
+            asked.borrow_mut().push(requests.len());
+            if requests.len() == 2 {
+                eyre::bail!("the earlier task could not be loaded");
+            }
+            Ok(vec![recorded(PREDICTION_ADAPTER, "current.c")])
+        },
+        None,
+        &invocation,
+        &earlier,
+    )
+    .unwrap();
+    assert_eq!(found.unwrap().source_name, "current.c");
+    assert_eq!(*asked.borrow(), [2, 1]);
+
+    // With nothing of its own, the record an earlier release wrote is used.
+    let found = find_prediction_with(
+        |_| {
+            Ok(vec![
+                absent(),
+                recorded(EARLIER_PREDICTION_ADAPTER, "earlier.c"),
+            ])
+        },
+        None,
+        &invocation,
+        &earlier,
+    )
+    .unwrap();
+    assert_eq!(found.unwrap().source_name, "earlier.c");
+
+    // A record another adapter wrote is not this compile's.
+    let found = find_prediction_with(
+        |_| Ok(vec![recorded("rustc", "other.c"), absent()]),
+        None,
+        &invocation,
+        &earlier,
+    )
+    .unwrap();
+    assert!(found.is_none());
+
+    // An exchange that keeps failing is still an error, as it was.
+    assert!(
+        find_prediction_with(|_| eyre::bail!("no agent"), None, &invocation, &earlier).is_err()
+    );
+}
+
+/// A record an earlier release wrote is read from where that release filed it.
+#[test]
+fn earlier_predictions_are_filed_apart_from_this_release() {
+    let invocation = CacheDigest::blake3(b"invocation");
+    let earlier = versioned_invocation(EARLIER_PREDICTION_ADAPTER, &invocation);
+    assert_ne!(prediction_invocation(&invocation), earlier);
+    assert_eq!(
+        earlier,
+        CacheDigest::blake3(format!("cc-path-binding-v3\0{}", invocation.hash).as_bytes())
+    );
 }
 
 /// Canonical Windows roots must match the non-verbatim strings compilers emit.
@@ -347,18 +929,19 @@ fn output_scan_matches_plain_windows_drive_and_unc_paths() {
         (r"\\?\UNC\server\share\source", r"\\server\share\source"),
     ] {
         let portable = Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: vec![root.into()],
         };
         for spelling in [ordinary.to_owned(), ordinary.replace('\\', "/")] {
             std::fs::write(&object, format!("{spelling}/generated.c")).unwrap();
             assert!(
-                !portable.outputs_are_clean(&object, &[]),
+                !portable.retained(&object, &[]).is_clean(),
                 "{root}: {spelling}"
             );
         }
         std::fs::write(&object, b"no retained path").unwrap();
-        assert!(portable.outputs_are_clean(&object, &[]));
+        assert!(portable.retained(&object, &[]).is_clean());
     }
 }
 
@@ -374,10 +957,15 @@ fn output_scan_matches_logical_macos_mapping_roots() {
         let object = directory.path().join("object.o");
         std::fs::write(&object, logical.join("generated.c").to_str().unwrap()).unwrap();
         let portable = Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: Vec::new(),
         };
-        assert!(!portable.outputs_are_clean(&object, &[PathMapping::new(&physical, "target")]));
+        assert!(
+            !portable
+                .retained(&object, &[PathMapping::new(&physical, "target")])
+                .is_clean()
+        );
     }
 }
 

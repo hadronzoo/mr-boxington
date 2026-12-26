@@ -19,8 +19,9 @@ use crate::materialize::{
 use crate::session;
 use eyre::{Context, Result, bail};
 use mbx_cache_cc::{
-    CcAction, CcActionContext, CcBypassReason, CcCompilerFamily, CcCompilerIdentity, CcDepfile,
-    CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage, environment_inputs_for,
+    BYPASS_ENVIRONMENT, CcAction, CcActionContext, CcBypassReason, CcCompilerFamily,
+    CcCompilerIdentity, CcDepfile, CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage,
+    SEARCH_PATH_ENVIRONMENT, environment_inputs_for, environment_search_directories,
     is_system_path, manifest_snapshot,
 };
 use mbx_cache_core::{
@@ -38,7 +39,12 @@ use std::time::{Instant, SystemTime};
 const ADAPTER: &str = "cc";
 // Keep the extended prediction payload out of older shims' manifests and
 // flights. They reject unknown fields before checking the payload version.
-const PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
+const PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
+/// The name the previous payload was recorded under. This release reads it
+/// when it has no record of its own, so updating mbx does not recompile every
+/// C object once. Nothing is written under it. It can go once stores no longer
+/// hold records an earlier release wrote.
+const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///
@@ -58,6 +64,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         // Preprocessor output retains literal line markers and macro values;
         // its action identity includes the working directory and path roots.
         Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: Vec::new(),
         }
@@ -71,6 +78,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // one it needs; the caller's is written by the shim once the files this
     // compilation read are known.
     let compiler_arguments = invocation.compiler_arguments(arguments);
+    if let Some(name) = undecodable_environment(|name| std::env::var_os(name)) {
+        return Err(CcBypassReason::UnsupportedEnvironment(name.into()).into());
+    }
     let mut environment = environment_inputs_for(
         |name| std::env::var(name).ok(),
         invocation.sysroot(),
@@ -92,7 +102,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     };
 
     drop(setup);
-    let invocation_digest = prediction_invocation(&invocation.invocation_digest(&context)?);
+    let unversioned_digest = invocation.invocation_digest(&context)?;
+    let invocation_digest = prediction_invocation(&unversioned_digest);
+    let earlier_digest = versioned_invocation(EARLIER_PREDICTION_ADAPTER, &unversioned_digest);
     let _verification = session::verification::select(|| Ok(invocation_digest.clone()))?;
     let verify = session::verify_requested();
     let task = prediction_task(&invocation_digest);
@@ -103,7 +115,8 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // key, so bypassing here would leave the compilation permanently uncached,
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
-    let usable = find_prediction(&task, &invocation_digest)?.and_then(|prediction| {
+    let found = find_prediction(&invocation_digest, &earlier_digest)?;
+    let usable = found.and_then(|prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
             .discover(
@@ -122,9 +135,14 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
         let action = crate::phase_timing::measure("key", || {
-            invocation.action_with_path_binding(candidate, prediction.path_specific)
+            invocation.action_bound_to(candidate, prediction.path_binding())
         })?;
-        lookup.record(&action, &invocation_digest, prediction.path_specific);
+        lookup.record(
+            &action,
+            &invocation_digest,
+            &prediction,
+            could_share_workspace(&invocation),
+        );
         // A restore that fails is a miss, not a bypass. Bypassing would leave
         // the compilation uncached and publish nothing, so a partial or corrupt
         // entry would fail the same way on every later build; compiling and
@@ -139,7 +157,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         ) {
             Ok(restored) => restored,
             Err(error) => {
-                session::report_shim_warning(&format!("cc result was not restored: {error:#}"));
+                session::report_restore_failure("cc result was not restored", &error);
                 None
             }
         };
@@ -213,9 +231,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             }
             Ok(None) => {}
             Err(error) => {
-                session::report_shim_warning(&format!(
-                    "a flight prediction was not restored: {error:#}"
-                ));
+                session::report_restore_failure("a flight prediction was not restored", &error);
             }
         }
     }
@@ -270,9 +286,10 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                             return Ok(ExitCode::SUCCESS);
                         }
                         Ok(None) => {}
-                        Err(error) => session::report_shim_warning(&format!(
-                            "a remote flight prediction was not restored: {error:#}"
-                        )),
+                        Err(error) => session::report_restore_failure(
+                            "a remote flight prediction was not restored",
+                            &error,
+                        ),
                     }
                 }
                 Some(AgentResponse::ActionPromise { .. }) => {}
@@ -297,7 +314,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // Taken before the compiler runs: the manifest that lands in the key is
     // computed afterwards, and comparing the two is what stops a header that
     // appeared mid-compile from being recorded as one the compiler had seen.
-    let searchable = searchable_directories(&invocation, &working_dir);
+    let searchable = searchable_directories(&invocation, &context);
     let before = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
@@ -327,7 +344,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
     if verification.is_none() {
-        session::check_low_disk_after_compile();
+        session::check_disk_after_compile();
     }
     let duration_ns = duration_ns(started.elapsed());
     session::record_compiler_invocation_with_diagnostic(
@@ -402,6 +419,18 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     Ok(exit_code(output.status))
 }
 
+/// The first variable the driver acts on whose value is not UTF-8.
+///
+/// Such a value reads as unset where the environment is keyed, and the driver
+/// would still search the directories it names.
+fn undecodable_environment(lookup: impl Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+    BYPASS_ENVIRONMENT
+        .iter()
+        .chain(SEARCH_PATH_ENVIRONMENT)
+        .copied()
+        .find(|name| lookup(name).is_some_and(|value| value.to_str().is_none()))
+}
+
 /// Digest the inputs the compiler reported, build the key, and store the
 /// object under it.
 #[allow(clippy::too_many_arguments)]
@@ -438,14 +467,20 @@ fn publish(
     // share it. OpenSSL's makefiles compile every object that way.
     let object = invocation.output_in(&context.working_dir);
     let mut prediction = invocation.prediction(context, duration_ns)?;
-    prediction.path_specific = !portable.outputs_are_clean(&object, &context.path_mappings);
-    if prediction.path_specific
+    let retained = portable.retained(&object, &context.path_mappings);
+    prediction.path_specific = !retained.is_clean();
+    prediction.bound_roots = retained.bound_roots();
+    if retained.names_the_checkout()
         && std::env::var_os("MBX_CC_STORE_PATH_SPECIFIC")
             .is_some_and(|value| value == "0" || value.is_empty())
     {
         return Err(CcBypassReason::PathSpecificStorageDisabled.into());
     }
-    let action = invocation.action_with_path_binding(context.clone(), prediction.path_specific)?;
+    // The prediction has just read every header for the search-order answer.
+    // Building the key without it reads them all again, which on a C-heavy
+    // build script cost about as much as everything else mbx does per object.
+    prediction.lend_search_order_to(context);
+    let action = invocation.action_bound_to(context.clone(), prediction.path_binding())?;
     if let Err(error) = publish_result(&action, &object, output, &context.path_mappings) {
         // GCC can name a random assembler tempfile in stderr. An immutable
         // result may already exist even though this task has no prediction.
@@ -482,20 +517,49 @@ struct LookupState {
 }
 
 impl LookupState {
-    fn record(&mut self, action: &CcAction, invocation: &CacheDigest, path_specific: bool) {
+    fn record(
+        &mut self,
+        action: &CcAction,
+        invocation: &CacheDigest,
+        prediction: &CcInputPrediction,
+        could_share_workspace: bool,
+    ) {
         self.attempted = true;
-        self.diagnostic = path_specific.then(|| mbx_cache_core::ActionDiagnostic {
-            action: action.digest.clone(),
-            components: BTreeMap::from([
+        self.diagnostic = prediction.path_specific.then(|| {
+            let mut components = BTreeMap::from([
                 ("compilation unit".into(), invocation.clone()),
                 (
                     "path-specific C object".into(),
                     CacheDigest::blake3(b"path-specific"),
                 ),
-            ]),
-            inputs: Default::default(),
+            ]);
+            // Which roots the object names, for `mbx explain` to say where it
+            // can be reused.
+            for root in prediction.bound_roots.iter().flatten() {
+                components.insert(
+                    format!("{}{root}", crate::explain::RETAINED_ROOT_COMPONENT),
+                    CacheDigest::blake3(root.as_bytes()),
+                );
+            }
+            if could_share_workspace {
+                components.insert(
+                    crate::explain::UNSHARED_WORKSPACE_COMPONENT.into(),
+                    CacheDigest::blake3(b"unshared"),
+                );
+            }
+            mbx_cache_core::ActionDiagnostic {
+                action: action.digest.clone(),
+                components,
+                inputs: Default::default(),
+            }
         });
     }
+}
+
+/// Whether turning `share_workspace_root` on would change this compilation.
+/// Preprocessed output keeps its literal paths either way.
+fn could_share_workspace(invocation: &CcInvocation) -> bool {
+    !invocation.is_preprocessing() && !session::share_workspace_root_requested()
 }
 
 /// Restore through the prediction a flight left behind.
@@ -524,12 +588,17 @@ fn restore_flight_prediction(
     let mut candidate = context.clone();
     discovered.clone().apply_to(&mut candidate)?;
     let action = crate::phase_timing::measure("key", || {
-        invocation.action_with_path_binding(candidate, prediction.path_specific)
+        invocation.action_bound_to(candidate, prediction.path_binding())
     })?;
     if recorded_action.is_some_and(|recorded| recorded != &action.digest) {
         bail!("the action promise no longer matches its predicted inputs");
     }
-    lookup.record(&action, invocation_digest, prediction.path_specific);
+    lookup.record(
+        &action,
+        invocation_digest,
+        &prediction,
+        could_share_workspace(invocation),
+    );
     let restored = restore_result(
         &action,
         invocation,
@@ -591,6 +660,49 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
     }
 }
 
+/// The workspace root, when `share_workspace_root` asks for checkouts to share
+/// objects. The working directory and `OUT_DIR` can lie inside it.
+///
+/// GCC and Clang can record either spelling of a root reached through a link
+/// (`/var` against `/private/var` on macOS), so both are mapped. `cl.exe`
+/// keeps the spelling it was given; the canonical Windows form is a verbatim
+/// path it never records.
+fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
+    let Some(root) = session::share_workspace_root_requested()
+        .then(|| session_path(session::WORKSPACE_ROOT_ENV))
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    let canonical = (!family.is_msvc())
+        .then(|| std::fs::canonicalize(&root).ok())
+        .flatten();
+    [Some(root), canonical]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
+}
+
+/// Place the workspace root among the more specific directories.
+///
+/// The compilers disagree on which map wins when several match a path:
+/// `cl.exe` applies the first `/pathmap`, GCC and Clang the last
+/// `-fdebug-prefix-map`. The root contains the other directories, so it goes
+/// where it loses: last for `cl.exe`, first for the others.
+fn ordered_with_workspace_root(
+    family: CcCompilerFamily,
+    roots: Vec<String>,
+    mut values: Vec<String>,
+) -> Vec<String> {
+    if family.is_msvc() {
+        values.extend(roots);
+    } else {
+        values.splice(0..0, roots);
+    }
+    values
+}
+
 /// The environment values whose absolute paths a compilation is made
 /// independent of, and the check that says it really was.
 ///
@@ -613,11 +725,17 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
 /// `-fdebug-prefix-map` rather than `-ffile-prefix-map`: the latter also
 /// rewrites `__FILE__`, which a C program can print or assert on, and
 /// changing what a program says at runtime is not this cache's business.
+///
+/// With `share_workspace_root` the workspace root is mapped too, so objects
+/// built from two checkouts of one commit match. `cl.exe`'s `/pathmap` also
+/// rewrites `__FILE__` there; that is the cost of the setting.
 struct Portable {
     /// Flags appended to the real compiler invocation, one per value.
     arguments: Vec<OsString>,
     /// The literal values, for the check before publishing.
     values: Vec<String>,
+    /// Whether the compiler is `cl.exe`, which needs more than a map.
+    msvc: bool,
 }
 
 impl Portable {
@@ -635,10 +753,10 @@ impl Portable {
             Path::new(value).is_absolute()
                 && std::fs::canonicalize(value).is_ok_and(|path| path == physical_dir)
         });
-        // This working-directory remap is for GCC/Clang debug objects. MSVC
-        // ignores /pathmap without /experimental:deterministic; preserve its
-        // existing compilation mode rather than injecting an ignored map.
-        let values = working_dir
+        // This working-directory remap is for GCC/Clang debug objects. For
+        // MSVC the compiler records the `-Fo` path, not its working
+        // directory, so only OUT_DIR is mapped.
+        let values: Vec<String> = working_dir
             .to_str()
             .map(str::to_owned)
             .into_iter()
@@ -649,7 +767,9 @@ impl Portable {
                     .iter()
                     .filter(|_| session::share_out_dir_requested())
                     .filter_map(|name| std::env::var(name).ok()),
-            );
+            )
+            .collect();
+        let values = ordered_with_workspace_root(family, shared_workspace_root(family), values);
         Self::from_values(mappings, family, values)
     }
 
@@ -662,6 +782,7 @@ impl Portable {
         let mut portable = Self {
             arguments: Vec::new(),
             values: Vec::new(),
+            msvc: family.is_msvc(),
         };
         let mut seen = BTreeSet::new();
         for value in values
@@ -680,15 +801,28 @@ impl Portable {
             else {
                 continue;
             };
+            // `cl.exe` compares the map's source side with the spelling it
+            // records, and Cargo's OUT_DIR can mix in a forward slash that
+            // the recorded `-Fo` path does not match. Spell it with
+            // backslashes only, and keep both spellings for the check that
+            // an output no longer names the directory.
+            let spelled = if family.is_msvc() {
+                value.replace('/', "\\")
+            } else {
+                value.clone()
+            };
             let mut flag = OsString::from(if family.is_msvc() {
                 "/pathmap:"
             } else {
                 "-fdebug-prefix-map="
             });
-            flag.push(&value);
+            flag.push(&spelled);
             flag.push("=");
             flag.push(&placeholder);
             portable.arguments.push(flag);
+            if spelled != value {
+                portable.values.push(spelled);
+            }
             portable.values.push(value);
         }
         portable
@@ -700,36 +834,135 @@ impl Portable {
         }
         let mut applied = arguments.to_vec();
         applied.extend(self.arguments.iter().cloned());
+        if self.msvc {
+            // `cl.exe` ignores `/pathmap` (warning D9007) unless the
+            // compiler is also asked to be deterministic. The mode turns
+            // `__DATE__`, `__TIME__` and `__TIMESTAMP__` into warning C5048,
+            // which `/wd5048` keeps from failing a `/WX` build. Such a
+            // compilation is still never cached: the inputs are scanned for
+            // the macros, and so are the command-line definitions.
+            //
+            // A caller that already chose a policy for C5048 (`/we5048` to
+            // fail on it, or `/w15048` to show it) keeps that choice: the
+            // later `/wd5048` would silence it and let the compile succeed.
+            let sets_policy = |argument: &OsString| {
+                let argument = argument.to_string_lossy().to_ascii_lowercase();
+                argument.strip_prefix(['/', '-']).is_some_and(|option| {
+                    matches!(option, "we5048" | "wd5048") || {
+                        option
+                            .strip_prefix('w')
+                            .is_some_and(|rest| rest.len() == 5 && rest.ends_with("5048"))
+                    }
+                })
+            };
+            let deterministic = |argument: &OsString| {
+                argument
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("/experimental:deterministic")
+            };
+            if !arguments.iter().any(deterministic) {
+                applied.push("/experimental:deterministic".into());
+            }
+            if !arguments.iter().any(sets_policy) {
+                applied.push("/wd5048".into());
+            }
+        }
         Cow::Owned(applied)
     }
 
-    /// Whether an output is free of every value the flags normalized away.
-    fn outputs_are_clean(&self, path: &Path, mappings: &[PathMapping]) -> bool {
+    /// Which of the values the key normalized away an output still names.
+    ///
+    /// The answer is per mapped root, because that is what decides who can
+    /// reuse the object. One that names a registry source through `__FILE__`
+    /// is the same object in every checkout with that Cargo home; one that
+    /// names a file of the checkout is not.
+    fn retained(&self, path: &Path, mappings: &[PathMapping]) -> Retained {
         // Keys normalize every mapped root, even when no debug-prefix flag
         // was injected for it (for example a generated source under target).
         // Check both logical and canonical spellings, as the key builder does.
-        let values = self
+        // A value is a spelling of a directory under some root, and is looked
+        // up only if the output names it.
+        let mut spellings = self
             .values
             .iter()
-            .cloned()
-            .chain(mappings.iter().flat_map(|mapping| {
-                [
-                    Some(mapping.root.clone()),
-                    std::fs::canonicalize(&mapping.root).ok(),
-                ]
-                .into_iter()
-                .flatten()
-                .flat_map(mapping_root_spellings)
-            }))
-            .collect::<BTreeSet<_>>();
-        if values.is_empty() {
-            return true;
+            .map(|value| (value.clone(), BTreeSet::new()))
+            .collect::<BTreeMap<String, BTreeSet<&str>>>();
+        for mapping in mappings {
+            for spelling in [
+                Some(mapping.root.clone()),
+                std::fs::canonicalize(&mapping.root).ok(),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(mapping_root_spellings)
+            {
+                // Two roots can share a spelling, when one is a link to the
+                // other. An output that names it names both.
+                spellings
+                    .entry(spelling)
+                    .or_default()
+                    .insert(&mapping.placeholder);
+            }
+        }
+        // A mapped value (the workspace root, say) rewrites the roots below it
+        // to the value's placeholder plus the rest of the path, so an object
+        // names `${workspace}/target/...` and never the literal target root.
+        // Look for that spelling too, and bind it to the root it stands for.
+        // The value and the root can each be spelled through a link, so try
+        // the spelling given and the canonical one on both sides.
+        for value in &self.values {
+            let canonical_value =
+                std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+            for value in [PathBuf::from(value), canonical_value] {
+                let Ok(mapped) = normalize_mapped_path(&value, Path::new("/"), mappings) else {
+                    continue;
+                };
+                for mapping in mappings {
+                    for root in [
+                        Some(mapping.root.clone()),
+                        std::fs::canonicalize(&mapping.root).ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        // A prefix map rewrites text, so `/repo` also rewrites
+                        // `/repo-target`: match the textual prefix and keep
+                        // the suffix as written.
+                        // On Unix a backslash can be part of a name, so only
+                        // Windows paths get their separators unified.
+                        let text = |path: &Path| {
+                            let text = path.to_string_lossy().into_owned();
+                            if cfg!(windows) {
+                                text.replace('\\', "/")
+                            } else {
+                                text
+                            }
+                        };
+                        let root_text = text(&root);
+                        let value_text = text(&value);
+                        let Some(rest) = root_text.strip_prefix(value_text.as_str()) else {
+                            continue;
+                        };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        spellings
+                            .entry(format!("{mapped}{rest}"))
+                            .or_default()
+                            .insert(&mapping.placeholder);
+                    }
+                }
+            }
+        }
+        if spellings.is_empty() {
+            return Retained::Roots(BTreeSet::new());
         }
         let Ok(contents) = std::fs::read(path) else {
             // Unreadable is not evidence of cleanliness.
-            return false;
+            return Retained::Unknown;
         };
-        !values.iter().any(|value| {
+        let mut roots = BTreeSet::new();
+        for (value, placeholders) in &spellings {
             let slashes = value.replace('\\', "/");
             // Windows canonicalization returns verbatim paths, while compiler
             // strings usually use ordinary drive or UNC spellings.
@@ -738,11 +971,76 @@ impl Portable {
             } else {
                 slashes.strip_prefix("//?/").unwrap_or(&slashes).to_owned()
             };
-            [value.as_str(), &slashes, &plain, &plain.replace('/', "\\")]
+            if ![value.as_str(), &slashes, &plain, &plain.replace('/', "\\")]
                 .iter()
                 .any(|spelling| memchr::memmem::find(&contents, spelling.as_bytes()).is_some())
-        })
+            {
+                continue;
+            }
+            if !placeholders.is_empty() {
+                roots.extend(placeholders.iter().map(|name| (*name).to_owned()));
+                continue;
+            }
+            match root_placeholder(value, mappings) {
+                Some(placeholder) => roots.insert(placeholder),
+                // Named, and under no root that could be bound for it.
+                None => return Retained::Unknown,
+            };
+        }
+        Retained::Roots(roots)
     }
+}
+
+/// The roots that are one checkout's own. An object that names any of them is
+/// of no use to another checkout. One that names only the others (Cargo's
+/// home, the toolchain, an SDK) is the same object wherever those are the same.
+pub(crate) const CHECKOUT_ROOTS: &[&str] = &["target", "workspace", "package"];
+
+/// What an output still names of the paths its key normalized away.
+#[derive(Debug, PartialEq, Eq)]
+enum Retained {
+    /// Paths under the roots with these placeholders, and no others. Empty
+    /// for an output that names none.
+    Roots(BTreeSet<String>),
+    /// A path that belongs to no known root, or an output that was not read.
+    Unknown,
+}
+
+impl Retained {
+    /// Whether the output can be shared by every equivalent checkout.
+    fn is_clean(&self) -> bool {
+        matches!(self, Self::Roots(roots) if roots.is_empty())
+    }
+
+    /// Whether only the checkout that built the output can reuse it, which is
+    /// what `cc_store_path_specific = false` declines to store.
+    fn names_the_checkout(&self) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Roots(roots) => roots
+                .iter()
+                .any(|root| CHECKOUT_ROOTS.contains(&root.as_str())),
+        }
+    }
+
+    /// The roots a prediction records for an output that is not clean. `None`
+    /// leaves the action tied to every root.
+    fn bound_roots(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Roots(roots) if !roots.is_empty() => Some(roots.iter().cloned().collect()),
+            _ => None,
+        }
+    }
+}
+
+/// The placeholder of the root a directory lies under, by either spelling.
+fn root_placeholder(value: &str, mappings: &[PathMapping]) -> Option<String> {
+    let canonical = std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+    let normalized = normalize_mapped_path(Path::new(value), Path::new("/"), mappings)
+        .or_else(|_| normalize_mapped_path(&canonical, Path::new("/"), mappings))
+        .ok()?;
+    let (placeholder, _) = normalized.strip_prefix("${")?.split_once('}')?;
+    Some(placeholder.to_owned())
 }
 
 /// Include the logical spellings of macOS's system directory aliases only
@@ -802,15 +1100,23 @@ fn discover(
 /// compiler runs.
 ///
 /// The include search path and the source's own directory are named on the
-/// command line, so they can be snapshotted up front. A directory reached only
-/// through a header that includes its neighbour is not known until the
-/// dependency list names it, and is covered by the digests of the files that
-/// were actually read.
-fn searchable_directories(invocation: &CcInvocation, working_dir: &Path) -> BTreeSet<PathBuf> {
+/// command line or by a search-path variable such as `CPATH`, so they can be
+/// snapshotted up front. A directory reached only through a header that
+/// includes its neighbour is not known until the dependency list names it,
+/// and is covered by the digests of the files that were actually read.
+fn searchable_directories(
+    invocation: &CcInvocation,
+    context: &CcActionContext,
+) -> BTreeSet<PathBuf> {
+    let working_dir = &context.working_dir;
     invocation
         .include_dirs()
         .iter()
         .map(|directory| absolute(directory, working_dir))
+        .chain(environment_search_directories(
+            &context.environment,
+            working_dir,
+        ))
         .chain(
             invocation
                 .source()
@@ -843,11 +1149,12 @@ fn verify_search_path_unchanged(
 /// Directories whose contents could change which file a future include
 /// resolves to.
 ///
-/// Every search directory named on the command line qualifies, and so does the
-/// directory each discovered header actually came from -- a quoted include
-/// searches the includer's own directory, which never appears in argv. System
-/// roots are left out: enumerating an SDK per compile costs more than the
-/// residual risk, and anything actually read from one is digested anyway.
+/// Every search directory named on the command line or by a search-path
+/// variable such as `CPATH` qualifies, and so does the directory each
+/// discovered header actually came from -- a quoted include searches the
+/// includer's own directory, which never appears in argv. System roots are
+/// left out: enumerating an SDK per compile costs more than the residual
+/// risk, and anything actually read from one is digested anyway.
 fn manifest_directories(
     invocation: &CcInvocation,
     context: &CcActionContext,
@@ -857,6 +1164,10 @@ fn manifest_directories(
         .include_dirs()
         .iter()
         .map(|directory| absolute(directory, &context.working_dir))
+        .chain(environment_search_directories(
+            &context.environment,
+            &context.working_dir,
+        ))
         .chain(
             files
                 .iter()
@@ -1022,7 +1333,8 @@ fn probe_msvc(executable: &Path) -> Result<String> {
 /// Run the preprocessing probe itself, without consulting the agent's memo.
 fn run_msvc_probe(executable: &Path) -> Result<String> {
     let unavailable = |reason: String| CcBypassReason::CompilerIdentityUnavailable(reason);
-    let scratch = tempfile::tempdir().map_err(|error| unavailable(error.to_string()))?;
+    let scratch = crate::util::private_temp_dir("mbx-cc-probe-")
+        .map_err(|error| unavailable(error.to_string()))?;
     let source = scratch.path().join("identity.c");
     std::fs::write(&source, mbx_cache_cc::MSVC_IDENTITY_SOURCE)
         .map_err(|error| unavailable(error.to_string()))?;
@@ -1143,25 +1455,63 @@ fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Resul
 
 /// Separate extended predictions from legacy manifests and flight identities.
 fn prediction_invocation(invocation: &CacheDigest) -> CacheDigest {
-    CacheDigest::blake3(format!("{PREDICTION_ADAPTER}\0{}", invocation.hash).as_bytes())
+    versioned_invocation(PREDICTION_ADAPTER, invocation)
 }
 
-fn find_prediction(task: &str, invocation: &CacheDigest) -> Result<Option<CcInputPrediction>> {
-    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
-        task: task.to_string(),
-        invocation: invocation.clone(),
-    }])?;
-    let Some(AgentResponse::ActionPrediction { prediction }) = responses.into_iter().next() else {
-        return Ok(None);
+/// The identity predictions and flights of one payload version are filed
+/// under, so a release never reads a payload it cannot parse.
+fn versioned_invocation(adapter: &str, invocation: &CacheDigest) -> CacheDigest {
+    CacheDigest::blake3(format!("{adapter}\0{}", invocation.hash).as_bytes())
+}
+
+/// This release's prediction for a compile, or failing that the one an earlier
+/// release recorded. Both are asked for at once, so a build with nothing
+/// recorded pays for one exchange with the agent, as it did before.
+fn find_prediction(
+    invocation: &CacheDigest,
+    earlier: &CacheDigest,
+) -> Result<Option<CcInputPrediction>> {
+    find_prediction_with(
+        session::request_agent,
+        std::env::var(session::BUILD_ENV).ok(),
+        invocation,
+        earlier,
+    )
+}
+
+/// [`find_prediction`], asking through `request`.
+fn find_prediction_with(
+    request: impl Fn(&[AgentRequest]) -> Result<Vec<AgentResponse>>,
+    build: Option<String>,
+    invocation: &CacheDigest,
+    earlier: &CacheDigest,
+) -> Result<Option<CcInputPrediction>> {
+    let recorded = prediction_lookups(build, invocation, earlier);
+    let requests = recorded
+        .clone()
+        .map(|(task, invocation, _)| AgentRequest::FindActionPrediction { task, invocation });
+    let responses = match request(&requests) {
+        Ok(responses) => responses,
+        // Outside a build the earlier record is in a task of its own, and a
+        // task that cannot be loaded fails the exchange. The earlier record
+        // is a convenience, so ask again as releases before this one did, for
+        // this release's record alone.
+        Err(_) => request(&requests[..1])?,
     };
-    let Some(prediction) = prediction else {
-        return Ok(None);
-    };
-    if prediction.adapter != PREDICTION_ADAPTER {
-        return Ok(None);
+    for (response, (_, _, adapter)) in responses.into_iter().zip(recorded) {
+        let AgentResponse::ActionPrediction {
+            prediction: Some(prediction),
+        } = response
+        else {
+            continue;
+        };
+        if prediction.adapter != adapter {
+            continue;
+        }
+        let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
+        return Ok(Some(payload));
     }
-    let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
-    Ok(Some(payload))
+    Ok(None)
 }
 
 fn record_prediction(
@@ -1222,7 +1572,37 @@ fn record_prediction(
 /// found by the next. A shim running outside a session falls back to sharding
 /// by the invocation fingerprint, which keeps each manifest bounded.
 fn prediction_task(invocation: &CacheDigest) -> String {
-    std::env::var(session::BUILD_ENV).unwrap_or_else(|_| standalone_prediction_task(invocation))
+    task_in(std::env::var(session::BUILD_ENV).ok(), invocation)
+}
+
+/// The task of the build with this identity, or of a shim outside any build.
+fn task_in(build: Option<String>, invocation: &CacheDigest) -> String {
+    build.unwrap_or_else(|| standalone_prediction_task(invocation))
+}
+
+/// Where this release's record of one compile is filed, then where an earlier
+/// release filed its own: the task, the identity within it, and the adapter
+/// that wrote it.
+///
+/// Inside a build both are in the build's task. Outside one a task is a shard
+/// of the identity, so the earlier record is in the shard of the earlier
+/// identity, which is rarely the shard of this release's.
+fn prediction_lookups(
+    build: Option<String>,
+    invocation: &CacheDigest,
+    earlier: &CacheDigest,
+) -> [(String, CacheDigest, &'static str); 2] {
+    [
+        (invocation, PREDICTION_ADAPTER),
+        (earlier, EARLIER_PREDICTION_ADAPTER),
+    ]
+    .map(|(invocation, adapter)| {
+        (
+            task_in(build.clone(), invocation),
+            invocation.clone(),
+            adapter,
+        )
+    })
 }
 
 /// Shard predictions by invocation fingerprint, which is what a shim outside a
@@ -1323,7 +1703,7 @@ fn restore_result(
         restore.reused_output_bytes = node.digest.size;
     } else {
         let (temporary, materialization) =
-            stage_verified_cached_output(staging.path(), 0, &blobs[2], &node)?;
+            stage_verified_cached_output(staging.path(), 0, &blobs[2], &node, true)?;
         match materialization {
             Materialization::Reflink => {
                 restore.reflinked_output_files = 1;
@@ -1478,7 +1858,14 @@ fn publish_result(
     let mut published = BTreeSet::new();
     for (digest, source) in blobs {
         if published.insert(digest.clone()) {
-            requests.push(AgentRequest::StoreBlob { digest, source });
+            // Copied, never linked: these land in a build script's
+            // `OUT_DIR`, which the script and the archiver it runs next may
+            // write again in place.
+            requests.push(AgentRequest::StoreBlob {
+                digest,
+                source,
+                link: false,
+            });
         }
     }
     requests.push(AgentRequest::StoreActionResult {

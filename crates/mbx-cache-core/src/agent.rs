@@ -3,16 +3,16 @@ use crate::{
     ActionPrediction, ActionPromiseCompletion, ActionPromiseState, CacheDigest, CacheDirectory,
     LocalActionCache, LocalCas, MAX_STAGED_BLOB_PACK_BYTES, ManifestPutOutcome, RemoteActionResult,
     RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest, blob_pack_chunk,
-    canonical_json,
+    canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
 };
 use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,12 +22,18 @@ use std::time::{Duration, Instant, SystemTime};
 const ACTION_PROMISE_WAIT: Duration = Duration::from_secs(60 * 60);
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+mod compilers;
 mod file_digest;
 mod manifest;
 mod prefetch;
 mod stats;
 mod wire;
 
+pub use compilers::{
+    COMPILATION_RECORDED, COMPILATION_UNCONSULTED, CompilationRecord, compiler_record_dir,
+    compiler_record_path,
+};
+use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
 
@@ -36,20 +42,26 @@ pub use file_digest::{
     FileSnapshot, NoFileDigestCache, RecordedFileDigest, ValidatedFileDigest, digest_file,
     digest_file_validated,
 };
+#[cfg(test)]
+use manifest::task_manifest_bin_path_in_dir;
 pub use manifest::{
-    is_task_identity, task_manifest_actions,
-    update_task_predictions_in_order as merge_task_action_predictions,
+    TASK_MANIFEST_GENERATION, decode_task_manifest_bin, encode_task_manifest_bin,
+    generation_task_identity, is_task_identity, read_task_manifest, task_manifest_actions,
+    task_manifest_exists, update_task_predictions_in_order as merge_task_action_predictions,
+    write_task_manifest,
 };
 use manifest::{
-    merge_task_manifests, task_manifest_dir, update_task_predictions, validate_task_identity,
-    validate_task_manifest,
+    adds_task_predictions, merge_task_manifests, near_task_manifest_byte_budget,
+    read_task_manifest_in_dir, task_manifest_dir, update_task_predictions, validate_task_identity,
+    validate_task_manifest, write_task_manifest_in_dir,
 };
-pub use stats::{AgentStats, CompilerStats};
+use stats::FirstUses;
+pub use stats::{AgentStats, CompilerStats, HitSourceStats};
 use wire::MAX_REQUEST_BYTES;
 pub use wire::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRequest,
     AgentResponse, CompileMetadata, IncrementalState, PinnedFile, PinnedState, RestoreStats,
-    WrapperSpan, WrapperTiming,
+    SharedStateMetrics, WrapperSpan, WrapperTiming,
 };
 
 const MAX_EXECUTABLE_IDENTITIES: usize = 64;
@@ -69,6 +81,7 @@ const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 /// message, which deduplication already collapses; the cap only guards
 /// against a message that embeds something unique per compilation.
 const MAX_DIAGNOSTICS: usize = 128;
+type ProgressReporter = dyn Fn(&str) + Send + Sync;
 const ACTION_DIAGNOSTIC_PREFIX: &str = "@mbx-action-diagnostic\t";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -175,6 +188,16 @@ struct AtomicAgentStats {
     lookups: AtomicU64,
     unconsulted: AtomicU64,
     incremental_compilations: AtomicU64,
+    shared_state_restored_compilations: AtomicU64,
+    private_state_existing_compilations: AtomicU64,
+    private_state_cold_compilations: AtomicU64,
+    shared_state_fetched_bytes: AtomicU64,
+    shared_state_fetch_duration_ns: AtomicU64,
+    shared_state_unpacked_bytes: AtomicU64,
+    shared_state_unpack_duration_ns: AtomicU64,
+    shared_state_packed_units: AtomicU64,
+    shared_state_packed_bytes: AtomicU64,
+    shared_state_pack_duration_ns: AtomicU64,
     hits: AtomicU64,
     stores: AtomicU64,
     stored_bytes: AtomicU64,
@@ -190,6 +213,7 @@ struct AtomicAgentStats {
     prefetched_actions: AtomicU64,
     predictions_loaded: AtomicU64,
     remote_failures: AtomicU64,
+    remote_skipped: AtomicU64,
     remote_manifest_lookups: AtomicU64,
     remote_manifest_lookup_duration_ns: AtomicU64,
     remote_action_lookups: AtomicU64,
@@ -200,10 +224,12 @@ struct AtomicAgentStats {
     remote_blob_transfer_duration_ns: AtomicU64,
     local_cas_write_duration_ns: AtomicU64,
     prefetch_runs: AtomicU64,
-    prefetch_duration_ns: AtomicU64,
+    prefetch_duration: OverlapTimer,
     materialization_duration_ns: AtomicU64,
     bypasses: Mutex<BTreeMap<String, u64>>,
     avoided_compiler_duration_ns: AtomicU64,
+    local_hits: Mutex<HitSourceStats>,
+    remote_hits: Mutex<HitSourceStats>,
     compiler: Mutex<BTreeMap<String, CompilerStats>>,
     unit_outcomes: Mutex<BTreeMap<String, BTreeSet<String>>>,
     slow_compilations: Mutex<BTreeMap<String, u64>>,
@@ -236,6 +262,54 @@ impl<'a> AtomicDurationTimer<'a> {
 impl Drop for AtomicDurationTimer<'_> {
     fn drop(&mut self) {
         atomic_saturating_add(self.target, duration_ns(self.started));
+    }
+}
+
+/// Time during which at least one of several possibly overlapping runs was
+/// active.
+///
+/// Concurrent runs are counted once, so the total is the time a reader would
+/// have seen something running, not the sum of each run's own duration.
+#[derive(Default)]
+struct OverlapTimer {
+    /// Runs active now, and when the first of them started.
+    active: Mutex<(u32, Option<Instant>)>,
+    total_ns: AtomicU64,
+}
+
+impl OverlapTimer {
+    fn start(&self) -> OverlapTimerGuard<'_> {
+        let mut active = self.active.lock().unwrap();
+        if active.0 == 0 {
+            active.1 = Some(Instant::now());
+        }
+        active.0 += 1;
+        OverlapTimerGuard { timer: self }
+    }
+
+    /// The time counted so far, including the interval still open when a run
+    /// is active. Reading it commits nothing: the last run to end does that.
+    fn total_ns(&self) -> u64 {
+        let active = self.active.lock().unwrap();
+        let open = active.1.map_or(0, duration_ns);
+        self.total_ns.load(Ordering::Relaxed).saturating_add(open)
+    }
+}
+
+/// One active run of an [`OverlapTimer`], ended when dropped.
+struct OverlapTimerGuard<'a> {
+    timer: &'a OverlapTimer,
+}
+
+impl Drop for OverlapTimerGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.timer.active.lock().unwrap();
+        active.0 -= 1;
+        if active.0 == 0
+            && let Some(started) = active.1.take()
+        {
+            atomic_saturating_add(&self.timer.total_ns, duration_ns(started));
+        }
     }
 }
 
@@ -353,6 +427,9 @@ pub struct CacheAgent {
     version: Arc<str>,
     write_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
     action_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
+    /// Held while a result is published and marked, and while a hit reads
+    /// both. Unlike `action_locks`, never held across a remote request.
+    publication_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
     stats: Arc<AtomicAgentStats>,
     observer: Option<Arc<dyn AgentEventObserver>>,
     observer_emission: Arc<Mutex<()>>,
@@ -363,6 +440,8 @@ pub struct CacheAgent {
     /// Where identities pinned to their executables outlive the session.
     identity_dir: Arc<PathBuf>,
     manifest_dir: Arc<PathBuf>,
+    /// Which compilers earlier builds recorded each kind of compilation with.
+    recorded_compilers: Arc<compilers::RecordedCompilers>,
     task_actions: Arc<Mutex<BTreeMap<String, TaskActionState>>>,
     /// Where a task may inherit predictions from, by task identity.
     task_fallbacks: Arc<Mutex<BTreeMap<String, TaskFallbacks>>>,
@@ -370,18 +449,25 @@ pub struct CacheAgent {
     manifest_write_lock: Arc<Mutex<()>>,
     remote: Option<Arc<RemoteCacheClient>>,
     remote_mode: RemoteCacheMode,
+    /// The generation of remote task manifests this session publishes to;
+    /// every earlier one is read as well. See [`TASK_MANIFEST_GENERATION`].
+    remote_manifest_generation: u32,
     remote_staging_dir: Arc<PathBuf>,
     remote_download_limit: u64,
     remote_download_bytes: Arc<AtomicU64>,
     /// Blobs a build's own lookup could not fetch because the download budget
     /// was spent, so the response can say that instead of reporting them gone.
     budget_refused_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
+    /// Blobs the remote cache was asked for and no longer holds.
+    absent_remote_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
     pending_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
     /// Results this session wrote to the local store and has not had a hit
     /// on yet. A record written just now looks recently used, but the objects
     /// it shares with older results may not have been, so the first hit on
     /// one records its whole closure.
     stored_results: Arc<Mutex<BTreeSet<CacheDigest>>>,
+    /// Which results still owe their first hit to a prefetch.
+    first_uses: Arc<FirstUses>,
     remote_transfers: Arc<tokio::sync::Semaphore>,
     prefetch_transfers: Arc<tokio::sync::Semaphore>,
     prefetch_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -390,9 +476,21 @@ pub struct CacheAgent {
     /// of each key: a fatal reason must still be surfaced after the same text
     /// appeared as a warning.
     diagnostics: Arc<Mutex<BTreeSet<(DiagnosticLevel, String)>>>,
+    /// Transient progress can share a UI's stderr capture without entering its
+    /// persistent diagnostic history. Independent of optional event recording.
+    progress_reporter: Option<Arc<ProgressReporter>>,
+    progress_busy: Arc<AtomicBool>,
+    /// Whether this session has said the store skipped a result for want of
+    /// space; it is said once however many results that skips.
+    space_refusal_reported: Arc<AtomicBool>,
     /// Digests of files shims hashed or wrote this session, keyed by scope and
     /// path, each entry standing while its recorded identity matches the disk.
-    file_digests: Arc<Mutex<BTreeMap<(FileDigestScope, PathBuf), RecordedFileDigest>>>,
+    file_digests: Arc<Mutex<HashMap<(FileDigestScope, PathBuf), RecordedFileDigest>>>,
+    file_digests_recorded: Arc<AtomicBool>,
+    /// True while a background ledger seed is in progress so file-digest
+    /// operations wait for it without blocking unrelated early requests.
+    file_digests_seeding: Arc<AtomicBool>,
+    file_digests_seed: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
     /// Per-identity flights that make concurrent cold lookups share one read.
     file_digest_locks: Arc<Mutex<FileDigestFlights>>,
     file_digest_permits: Arc<tokio::sync::Semaphore>,
@@ -450,6 +548,17 @@ impl UploadSink for AgentUploadSink {
         self.stats
             .background_upload_failures
             .fetch_add(1, Ordering::Relaxed);
+        self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_upload_skipped(&self) {
+        self.stats
+            .background_upload_failures
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_request_failure(&self) {
         self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -540,33 +649,55 @@ struct TaskActionState {
     /// was inherited locally; it must not make every inherited value look
     /// unpublished.
     remote_predictions: Option<BTreeMap<CacheDigest, ActionPrediction>>,
-    /// The ordered remote snapshot associated with `remote_etag`. A
-    /// read-write publisher merges this back immediately before its PUT so a
-    /// bounded begin-time view cannot retract remote-only history.
+    /// This generation's remote manifest as ordered when this run read it. A
+    /// publisher merges it back so a bounded begin-time view cannot retract
+    /// remote-only history.
     remote_manifest: Option<TaskActionManifest>,
     /// The task identity has a useful local baseline but no known remote copy.
     /// Even an otherwise hit-only run must publish an inherited or missing
     /// remote manifest once.
     remote_publication_needed: bool,
-    prefetched_adapters: BTreeSet<String>,
-    remote_etag: Option<String>,
+    /// Each adapter and prefetch group whose wave has started. `None` is the
+    /// predictions an adapter recorded without a group.
+    prefetched_groups: BTreeSet<(String, Option<String>)>,
 }
 
-/// Match an invocation and, on an adapter's first match, select its prefetch wave.
+/// Match an invocation and, on the first match in its prefetch group, select
+/// that group's prefetch wave.
+///
+/// One manifest holds the predictions of every build of a workspace, a dev and
+/// a release build alike. A match prefetches only the predictions recorded
+/// with the same build settings, so a dev build does not download the release
+/// build's outputs. Predictions recorded without a group, by an adapter or a
+/// release that does not name one, are prefetched together on the adapter's
+/// first match, as they were before groups existed.
 fn activate_prediction_adapter(
     state: &mut TaskActionState,
     invocation: &CacheDigest,
 ) -> (Option<ActionPrediction>, Option<Vec<ActionPrediction>>) {
     let prediction = state.predictions.get(invocation).cloned();
     let prefetch = prediction.as_ref().and_then(|prediction| {
-        if !state.prefetched_adapters.insert(prediction.adapter.clone()) {
+        let adapter = &prediction.adapter;
+        let mut waves = vec![None];
+        if let Some(group) = prediction_prefetch_group(prediction) {
+            waves.push(Some(group));
+        }
+        waves.retain(|group| {
+            state
+                .prefetched_groups
+                .insert((adapter.clone(), group.clone()))
+        });
+        if waves.is_empty() {
             return None;
         }
         Some(
             state
                 .predictions
                 .values()
-                .filter(|candidate| candidate.adapter == prediction.adapter)
+                .filter(|candidate| {
+                    candidate.adapter == *adapter
+                        && waves.contains(&prediction_prefetch_group(candidate))
+                })
                 .cloned()
                 .collect(),
         )
@@ -639,8 +770,23 @@ fn effective_task_updates(
         .collect()
 }
 
-fn should_refresh_task_prediction_order(prediction_count: usize, has_recorded: bool) -> bool {
-    has_recorded && prediction_count >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
+/// Whether a hit-only run should still rewrite the manifest, moving its hits
+/// to the back of the durable LRU. Only near either bound, where the next run
+/// to record something will retire entries and should not take this run's.
+fn should_refresh_task_prediction_order(
+    predictions: &BTreeMap<CacheDigest, ActionPrediction>,
+    has_recorded: bool,
+) -> bool {
+    has_recorded && near_task_prediction_bounds(predictions.values())
+}
+
+/// Whether a manifest holding `predictions` is close enough to either bound
+/// that the next run to record something will retire part of it.
+fn near_task_prediction_bounds<'a>(
+    predictions: impl ExactSizeIterator<Item = &'a ActionPrediction> + Clone,
+) -> bool {
+    predictions.len() >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
+        || near_task_manifest_byte_budget(predictions)
 }
 
 /// Choose the last remotely observed value for every prediction this run
@@ -741,15 +887,41 @@ fn unpublished_task_actions(
 }
 
 /// Find final values the task's remote baseline does not prove were published.
+///
+/// A prediction is proven by the remote naming the same action for its
+/// invocation, whatever else its payload says: the remote manifest only
+/// advertises actions whose results were published, so a payload that merely
+/// gained metadata, such as a prefetch group, needs no new upload to be safe
+/// to advertise.
 fn unproven_task_predictions<'a>(
     predictions: impl IntoIterator<Item = &'a ActionPrediction>,
     remote: &BTreeMap<CacheDigest, ActionPrediction>,
 ) -> BTreeMap<CacheDigest, CacheDigest> {
     predictions
         .into_iter()
-        .filter(|prediction| remote.get(&prediction.invocation) != Some(*prediction))
+        .filter(|prediction| {
+            remote
+                .get(&prediction.invocation)
+                .is_none_or(|published| published.action != prediction.action)
+        })
         .map(|prediction| (prediction.invocation.clone(), prediction.action.clone()))
         .collect()
+}
+
+/// How many withheld predictions are news: ones this run changed, or whose
+/// upload failed.
+///
+/// The rest are local history the remote manifest no longer lists, as when a
+/// cache server has evicted their results, which leaves nothing to warn about.
+fn newly_withheld<V>(
+    withheld: &BTreeSet<CacheDigest>,
+    changed: &BTreeMap<CacheDigest, V>,
+    failed: &BTreeSet<CacheDigest>,
+) -> usize {
+    withheld
+        .iter()
+        .filter(|invocation| changed.contains_key(invocation) || failed.contains(invocation))
+        .count()
 }
 
 /// Remove new or replacement predictions whose actions did not publish,
@@ -942,6 +1114,7 @@ impl CacheAgent {
             version,
             write_locks: Arc::new(Mutex::new(BTreeMap::new())),
             action_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            publication_locks: Arc::default(),
             stats,
             observer: None,
             observer_emission: Arc::new(Mutex::new(())),
@@ -949,23 +1122,33 @@ impl CacheAgent {
             executable_identities: Arc::new(Mutex::new(BTreeMap::new())),
             identity_dir: Arc::new(cache_dir.join("executable-identities").join("v1")),
             manifest_dir: Arc::new(task_manifest_dir(&cache_dir)),
+            recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&cache_dir)),
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
             next_task_run: Arc::new(AtomicU64::new(0)),
             manifest_write_lock: Arc::new(Mutex::new(())),
             remote,
             remote_mode,
+            remote_manifest_generation: TASK_MANIFEST_GENERATION,
             remote_staging_dir: Arc::new(remote_staging_dir),
             remote_download_limit,
             remote_download_bytes: Arc::new(AtomicU64::new(0)),
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
+            absent_remote_blobs: Arc::default(),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
+            first_uses: Arc::default(),
             remote_transfers,
             prefetch_transfers: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_TRANSFERS)),
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
             diagnostics: Arc::new(Mutex::new(BTreeSet::new())),
-            file_digests: Arc::new(Mutex::new(BTreeMap::new())),
+            progress_reporter: None,
+            progress_busy: Arc::default(),
+            space_refusal_reported: Arc::default(),
+            file_digests: Arc::new(Mutex::new(HashMap::new())),
+            file_digests_recorded: Arc::default(),
+            file_digests_seeding: Arc::default(),
+            file_digests_seed: Arc::new(Mutex::new(None)),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_DIGESTS)),
             blob_verification_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -977,10 +1160,41 @@ impl CacheAgent {
         }
     }
 
+    /// Address remote task manifests as a client of `generation` would.
+    ///
+    /// Generation 1 is how releases that predate generations read and write
+    /// them, which is what most remote tests were written against.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_remote_manifest_generation(mut self, generation: u32) -> Self {
+        self.remote_manifest_generation = generation;
+        self
+    }
+
     /// Report each accounted cache decision to `observer` as it happens.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AgentEventObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Route transient scheduler feedback through the owning UI. The callback
+    /// receives the single-line message without a severity prefix.
+    #[must_use]
+    pub fn with_progress_reporter(
+        mut self,
+        reporter: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress_reporter = Some(Arc::new(reporter));
+        self
+    }
+
+    /// Keep `reserve` free on the store's disk: an object that would need
+    /// space of its own past it is not stored, the build goes on without it,
+    /// and the session warns once. See [`crate::SpaceReserve`].
+    #[must_use]
+    pub fn with_space_reserve(mut self, reserve: crate::SpaceReserve) -> Self {
+        self.cas = self.cas.with_space_reserve(reserve);
         self
     }
 
@@ -1105,6 +1319,55 @@ impl CacheAgent {
         }
     }
 
+    /// Whether `error` says the remote cache does not hold `digest`, in which
+    /// case it is remembered for the summary and the caller warns of nothing:
+    /// what needed the blob is a miss.
+    fn noted_as_absent(&self, digest: &CacheDigest, error: &eyre::Report) -> bool {
+        if error.downcast_ref::<crate::RemoteBlobAbsent>().is_none() {
+            return false;
+        }
+        debug!("{error:#}");
+        self.absent_remote_blobs
+            .lock()
+            .unwrap()
+            .insert(digest.clone());
+        true
+    }
+
+    /// The earlier records for `result`'s action that name a blob the remote
+    /// no longer holds, any of which publishing `result` has to overwrite.
+    ///
+    /// The candidates are the one fetched from the remote and `local`, the one
+    /// this store held before `result`: a local record answers a lookup
+    /// without the remote's being read, even once its blobs are gone.
+    fn broken_records(
+        &self,
+        result: &RemoteActionResult,
+        local: Option<RemoteActionResult>,
+    ) -> Vec<RemoteActionResult> {
+        let absent = self.absent_remote_blobs.lock().unwrap().clone();
+        if absent.is_empty() {
+            return Vec::new();
+        }
+        let fetched = self
+            .pending_remote_actions
+            .lock()
+            .unwrap()
+            .get(&result.action)
+            .cloned();
+        [fetched, local]
+            .into_iter()
+            .flatten()
+            .filter(|earlier| earlier != result)
+            .filter(|earlier| {
+                self.actions
+                    .named_objects(earlier)
+                    .iter()
+                    .any(|digest| absent.contains(digest))
+            })
+            .collect()
+    }
+
     /// The error to answer a lookup with when the budget, not the remote, is
     /// why a blob is not here.
     fn budget_refusal(&self, digests: &[CacheDigest]) -> Option<AgentResponse> {
@@ -1205,31 +1468,37 @@ impl CacheAgent {
                     .unwrap_or_default(),
             );
         }
-        let (remote_manifest, mut remote_etag, mut remote_predictions, remote_missing) =
+        let (remote_manifest, mut remote_predictions, remote_missing) =
             if self.remote.is_some() && self.remote_mode.reads() {
-                match self.get_remote_task_manifest(task).await {
-                    Ok(Some((manifest, etag))) => {
-                        let predictions = manifest
-                            .predictions
+                match self.get_remote_task_manifests(task).await {
+                    // Predictions read from an older generation are as
+                    // published as this generation's: they were recorded in
+                    // the same namespace after their results were uploaded.
+                    // Without a manifest of its own, this generation is still
+                    // to be written.
+                    Ok((current, combined)) => {
+                        let missing = current.is_none();
+                        let predictions = combined
                             .iter()
+                            .flat_map(|manifest| manifest.predictions.iter())
                             .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
                             .collect();
-                        (Some(manifest), Some(etag), Some(predictions), false)
+                        (combined, Some(predictions), missing)
                     }
-                    Ok(None) => (None, None, Some(BTreeMap::new()), true),
                     Err(error) => {
                         if strict {
                             return Err(error).wrap_err_with(|| {
                                 format!("remote task action manifest lookup failed for {task}")
                             });
                         }
-                        self.note_remote_failure();
-                        warn!("remote task action manifest lookup failed for {task}: {error}");
-                        (None, None, None, false)
+                        if self.note_remote_failure(&error) {
+                            warn!("remote task action manifest lookup failed for {task}: {error}");
+                        }
+                        (None, None, false)
                     }
                 }
             } else {
-                (None, None, None, false)
+                (None, None, false)
             };
         let remote_publication_base = remote_manifest.clone();
         // Without a remote there is nothing to reconcile: the manifest just
@@ -1257,7 +1526,6 @@ impl CacheAgent {
                         Ok(manifest) => Some(manifest),
                         Err(error) => {
                             warn!("remote task action manifest merge failed for {task}: {error}");
-                            remote_etag = None;
                             Some(local)
                         }
                     }
@@ -1274,17 +1542,15 @@ impl CacheAgent {
         } else {
             early_manifest
         };
-        let (manifest, remote_etag, inherited) = match manifest {
-            Some(manifest) => (Some(manifest), remote_etag, false),
-            // Inherited from another identity, so the remote's copy of that
-            // one is no precondition for publishing under this one.
+        let (manifest, inherited) = match manifest {
+            Some(manifest) => (Some(manifest), false),
             None => {
                 let (manifest, inherited_provenance, inherited) =
                     self.inherit_task_manifest(task, strict).await?;
                 if inherited {
                     remote_predictions = inherited_provenance;
                 }
-                (manifest, None, inherited)
+                (manifest, inherited)
             }
         };
         let mut state = if let Some(manifest) = manifest {
@@ -1306,8 +1572,7 @@ impl CacheAgent {
                 remote_publication_needed: self.remote.is_some()
                     && self.remote_mode.writes()
                     && (remote_missing || inherited || write_only_baseline),
-                prefetched_adapters: BTreeSet::new(),
-                remote_etag,
+                prefetched_groups: BTreeSet::new(),
             }
         } else {
             TaskActionState {
@@ -1315,7 +1580,6 @@ impl CacheAgent {
                 baseline_loaded: true,
                 remote_predictions,
                 remote_manifest: remote_publication_base,
-                remote_etag,
                 ..TaskActionState::default()
             }
         };
@@ -1332,12 +1596,14 @@ impl CacheAgent {
             Ordering::Relaxed,
         );
         if eager_prefetch {
-            state.prefetched_adapters.extend(
-                state
-                    .predictions
-                    .values()
-                    .map(|prediction| prediction.adapter.clone()),
-            );
+            state
+                .prefetched_groups
+                .extend(state.predictions.values().map(|prediction| {
+                    (
+                        prediction.adapter.clone(),
+                        prediction_prefetch_group(prediction),
+                    )
+                }));
         }
         // The early local wave already owns these actions. Only launch a
         // second wave for predictions learned from the remote or from a local
@@ -1389,8 +1655,8 @@ impl CacheAgent {
             let mut found = self.load_task_manifest(&identity)?;
             let mut provenance = None;
             if self.remote_mode.reads() && (found.is_some() || named) {
-                match self.get_remote_task_manifest(&identity).await {
-                    Ok(Some((remote, _))) => {
+                match self.get_remote_task_manifests(&identity).await {
+                    Ok((_, Some(remote))) => {
                         provenance = Some(
                             remote
                                 .predictions
@@ -1404,7 +1670,7 @@ impl CacheAgent {
                             found = Some(remote);
                         }
                     }
-                    Ok(None) => provenance = Some(BTreeMap::new()),
+                    Ok((_, None)) => provenance = Some(BTreeMap::new()),
                     Err(error) => {
                         // A local fallback is already useful without remote
                         // provenance. Keep that baseline with unknown
@@ -1415,8 +1681,11 @@ impl CacheAgent {
                                 format!("remote task action manifest lookup failed for {identity}")
                             });
                         }
-                        self.note_remote_failure();
-                        warn!("remote task action manifest lookup failed for {identity}: {error}");
+                        if self.note_remote_failure(&error) {
+                            warn!(
+                                "remote task action manifest lookup failed for {identity}: {error}"
+                            );
+                        }
                     }
                 }
             }
@@ -1453,15 +1722,36 @@ impl CacheAgent {
         let Ok(entries) = fs::read_dir(self.manifest_dir.as_path()) else {
             return Vec::new();
         };
-        let mut manifests: Vec<(std::time::SystemTime, String)> = entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name();
-                let identity = name.to_str()?.strip_suffix(".json")?.to_string();
-                validate_task_identity(&identity).ok()?;
-                let modified = entry.metadata().ok()?.modified().ok()?;
-                Some((modified, identity))
-            })
+        let mut by_identity: BTreeMap<String, SystemTime> = BTreeMap::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(identity) = name
+                .strip_suffix(".bin")
+                .or_else(|| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if validate_task_identity(identity).is_err() {
+                continue;
+            }
+            let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+                continue;
+            };
+            by_identity
+                .entry(identity.to_string())
+                .and_modify(|existing| {
+                    if modified > *existing {
+                        *existing = modified;
+                    }
+                })
+                .or_insert(modified);
+        }
+        let mut manifests: Vec<(SystemTime, String)> = by_identity
+            .into_iter()
+            .map(|(identity, modified)| (modified, identity))
             .collect();
         manifests.sort_by(|left, right| right.cmp(left));
         manifests
@@ -1520,6 +1810,31 @@ impl CacheAgent {
     /// earlier runs. Callers that need a receipt for this one run must not
     /// mistake that cumulative manifest for the work the run completed.
     pub async fn commit_task_actions(&self, run: &str) -> Result<Vec<ActionPrediction>> {
+        let task = self
+            .task_actions
+            .lock()
+            .unwrap()
+            .get(run)
+            .map(|state| state.manifest.clone());
+        let completed = self.commit_task_predictions(run).await?;
+        // Which compilers recorded the run's predictions, handed to the task
+        // only now that those predictions are committed, and written under the
+        // manifest's lock so a store sweep never removes a record a build is
+        // replacing. If the lock or the write fails, the task's next commit
+        // writes them.
+        if let Some(task) = task {
+            self.recorded_compilers.committed(run, &task);
+            if let Err(error) = self
+                .lock_task_manifest(&task)
+                .and_then(|_guard| self.recorded_compilers.write_pending(&task))
+            {
+                debug!("compiler record for {task} was not written: {error}");
+            }
+        }
+        Ok(completed)
+    }
+
+    async fn commit_task_predictions(&self, run: &str) -> Result<Vec<ActionPrediction>> {
         validate_task_identity(run)?;
         let mut state = {
             let mut runs = self.task_actions.lock().unwrap();
@@ -1530,7 +1845,7 @@ impl CacheAgent {
                 bail!("task action manifest baseline was not loaded");
             }
             // A hit-only run leaves a comfortably bounded manifest as it found
-            // it. Refresh durable LRU order only near the cap, where it can
+            // it. Refresh durable LRU order only near a cap, where it can
             // affect the next pruning decision, or when this task identity
             // still needs its first remote publication.
             debug!(
@@ -1540,7 +1855,7 @@ impl CacheAgent {
                 state.manifest
             );
             let refresh_hit_order = should_refresh_task_prediction_order(
-                state.predictions.len(),
+                &state.predictions,
                 !state.pending_predictions.is_empty(),
             );
             if state.changed_predictions.is_empty()
@@ -1557,17 +1872,32 @@ impl CacheAgent {
         validate_task_identity(&task)?;
         let write_only = self.remote_mode.writes() && !self.remote_mode.reads();
         // Write-only mode does not use remote predictions for cache hits, but
-        // it still needs the current manifest as a publication precondition
-        // and provenance baseline. The conditional update path may read the
-        // same metadata after a conflict, so doing it up front does not weaken
+        // it still needs the current manifest as a publication base and
+        // provenance baseline. Publication reads the same metadata again, so doing it up front does not weaken
         // the mode's promise not to satisfy build lookups from the remote.
+        //
+        // Older generations count as remote knowledge too. A value a released
+        // client recorded only there must neither be mistaken for a missing
+        // fallback nor be hidden behind a stale local value published to this
+        // generation, which readers prefer.
+        let mut older_generation_only = BTreeSet::new();
         let write_only_remote = if write_only {
-            match self.get_remote_task_manifest(&task).await {
-                Ok(Some((manifest, etag))) => {
-                    let remote_predictions: BTreeMap<_, _> = manifest
-                        .predictions
+            match self.get_remote_task_manifests(&task).await {
+                Ok((current, combined)) => {
+                    let remote_predictions: BTreeMap<_, _> = combined
                         .iter()
+                        .flat_map(|manifest| manifest.predictions.iter())
                         .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
+                        .collect();
+                    let own: BTreeSet<_> = current
+                        .iter()
+                        .flat_map(|(manifest, _)| manifest.predictions.iter())
+                        .map(|prediction| prediction.invocation.clone())
+                        .collect();
+                    older_generation_only = remote_predictions
+                        .keys()
+                        .filter(|invocation| !own.contains(*invocation))
+                        .cloned()
                         .collect();
                     let has_missing_fallback = state
                         .predictions
@@ -1578,29 +1908,27 @@ impl CacheAgent {
                     } else {
                         Some(remote_predictions)
                     };
-                    state.remote_etag = Some(etag);
-                    state.remote_manifest = Some(manifest.clone());
                     // Same-valued or conflicting remote entries already cover
                     // this unknown-provenance baseline. Missing invocations do
                     // not: publish those as fallbacks without letting a stale
                     // local value overwrite a value the remote already knows.
                     state.remote_publication_needed = has_missing_fallback;
-                    Some(manifest)
-                }
-                Ok(None) => {
-                    state.remote_predictions = if state.predictions.is_empty() {
-                        Some(BTreeMap::new())
-                    } else {
-                        None
-                    };
-                    state.remote_publication_needed = !state.predictions.is_empty();
-                    None
+                    // The publication base is this generation's alone: merging into the combined view would
+                    // copy older generations' entries into this one.
+                    match current {
+                        Some((manifest, _)) => {
+                            state.remote_manifest = Some(manifest.clone());
+                            Some(manifest)
+                        }
+                        None => None,
+                    }
                 }
                 Err(error) => {
                     state.remote_predictions = None;
                     state.remote_publication_needed = false;
-                    self.note_remote_failure();
-                    warn!("remote task action manifest lookup failed for {task}: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote task action manifest lookup failed for {task}: {error}");
+                    }
                     None
                 }
             }
@@ -1615,7 +1943,7 @@ impl CacheAgent {
         if write_only
             && state.changed_predictions.is_empty()
             && !should_refresh_task_prediction_order(
-                state.predictions.len(),
+                &state.predictions,
                 !state.pending_predictions.is_empty(),
             )
             && !state.remote_publication_needed
@@ -1673,7 +2001,7 @@ impl CacheAgent {
                     let replaced = replaced_task_predictions(remote_predictions, &candidates);
                     // A successful upload by this queue proves an otherwise
                     // local-only value is now safe to advertise.
-                    let unpublished = unpublished_task_actions(unproven, &held, failed);
+                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
                     (candidates, replaced, unpublished)
                 } else {
                     // Unknown provenance must not turn an inherited baseline
@@ -1697,23 +2025,35 @@ impl CacheAgent {
                         .filter(|prediction| candidates.contains(&prediction.invocation))
                         .map(|prediction| prediction.action.clone())
                         .collect();
-                    let unpublished = unpublished_task_actions(unproven, &held, failed);
+                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
                     (candidates, Vec::new(), unpublished)
                 };
             let prediction_count = manifest.predictions.len();
+            let failed_invocations = manifest
+                .predictions
+                .iter()
+                .filter(|prediction| failed.contains(&prediction.action))
+                .map(|prediction| prediction.invocation.clone())
+                .collect();
             let withheld = withhold_unpublished_updates(
                 &mut manifest,
                 &withhold_candidates,
                 &replaced,
                 &unpublished,
             );
-            if !withheld.is_empty() {
+            // An unreachable remote gets no manifest at all, and has already
+            // been warned about once.
+            let unreachable = self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.is_unreachable());
+            let omitted =
+                newly_withheld(&withheld, &state.changed_predictions, &failed_invocations);
+            if omitted != 0 && !unreachable {
                 // The local manifest keeps them: this checkout can still use
                 // what it built, and a later session can publish it.
                 warn!(
-                    "{} of {} predicted actions were not published, so the remote task action manifest omits them",
-                    withheld.len(),
-                    prediction_count
+                    "{omitted} of {prediction_count} predicted actions were not published, so the remote task action manifest omits them"
                 );
             }
             let published: BTreeMap<_, _> = manifest
@@ -1721,7 +2061,7 @@ impl CacheAgent {
                 .iter()
                 .map(|prediction| (prediction.invocation.clone(), prediction))
                 .collect();
-            let (required, fallbacks) = remote_publication_precedence(
+            let (required, mut fallbacks) = remote_publication_precedence(
                 &state,
                 &completed,
                 &concurrent_updates,
@@ -1729,12 +2069,22 @@ impl CacheAgent {
                 &published,
                 &withheld,
             );
+            if !older_generation_only.is_empty() {
+                // Only an older generation knows these. This generation's
+                // base lacks them, so a merge would take the local value
+                // unopposed; publish one only when this run owns it.
+                manifest.predictions.retain(|prediction| {
+                    required.contains(&prediction.invocation)
+                        || !older_generation_only.contains(&prediction.invocation)
+                });
+                fallbacks.retain(|invocation| !older_generation_only.contains(invocation));
+            }
             let publication_base = write_only_remote.or(state.remote_manifest);
             if let Some(remote) = publication_base {
                 manifest = merge_task_manifests(&task, remote, manifest, &required, &fallbacks)?;
             }
             match self
-                .put_remote_task_manifest(&task, manifest, state.remote_etag, &required, &fallbacks)
+                .put_remote_task_manifest(&task, manifest, &required, &fallbacks)
                 .await
             {
                 Ok(remote_manifest) => {
@@ -1775,16 +2125,18 @@ impl CacheAgent {
                     }
                 }
                 Err(error) => {
-                    self.note_remote_failure();
-                    warn!("remote task action manifest upload failed for {task}: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote task action manifest upload failed for {task}: {error}");
+                    }
                 }
             }
         }
         Ok(completed)
     }
 
+    #[cfg(test)]
     fn task_manifest_path(&self, task: &str) -> PathBuf {
-        self.manifest_dir.join(format!("{task}.json"))
+        task_manifest_bin_path_in_dir(self.manifest_dir.as_path(), task)
     }
 
     fn task_manifest_lock_path(&self, task: &str) -> PathBuf {
@@ -1800,11 +2152,7 @@ impl CacheAgent {
     }
 
     fn load_task_manifest(&self, task: &str) -> Result<Option<TaskActionManifest>> {
-        match fs::read(self.task_manifest_path(task)) {
-            Ok(contents) => Ok(Some(self.parse_task_manifest(task, &contents, false)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        read_task_manifest_in_dir(self.manifest_dir.as_path(), task)
     }
 
     fn parse_task_manifest(
@@ -1826,35 +2174,149 @@ impl CacheAgent {
     }
 
     fn persist_task_manifest(&self, manifest: &TaskActionManifest) -> Result<()> {
-        let bytes = canonical_json(manifest)?;
-        fs::create_dir_all(self.manifest_dir.as_path())?;
-        let mut temporary =
-            crate::shared_tempfile_builder().tempfile_in(self.manifest_dir.as_path())?;
-        std::io::Write::write_all(temporary.as_file_mut(), &bytes)?;
-        temporary.as_file_mut().sync_all()?;
-        temporary
-            .persist(self.task_manifest_path(&manifest.task))
-            .map_err(|error| error.error)?;
-        Ok(())
+        write_task_manifest_in_dir(self.manifest_dir.as_path(), manifest)
     }
 
+    /// Read this session's generation of the remote manifest for `task`.
+    ///
+    /// The manifest comes back under `task` whichever identity addresses it
+    /// on the remote, so callers merge it with the local one directly.
     async fn get_remote_task_manifest(
         &self,
         task: &str,
     ) -> Result<Option<(TaskActionManifest, String)>> {
+        self.get_remote_task_manifest_generation(task, self.remote_manifest_generation)
+            .await
+    }
+
+    async fn get_remote_task_manifest_generation(
+        &self,
+        task: &str,
+        generation: u32,
+    ) -> Result<Option<(TaskActionManifest, String)>> {
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
-        let (_, selector) = Self::task_manifest_selector(task)?;
+        let addressed = generation_task_identity(task, generation)?;
+        let (_, selector) = Self::task_manifest_selector(&addressed)?;
         let _permit = self.remote_transfers.acquire().await?;
-        self.stats
+        Self::fetch_remote_task_manifest(&self.stats, remote, &selector, |bytes| {
+            self.parse_remote_task_manifest(task, &addressed, bytes)
+        })
+        .await
+    }
+
+    /// Parse a remote manifest stored under `addressed` and return it under
+    /// `task`.
+    fn parse_remote_task_manifest(
+        &self,
+        task: &str,
+        addressed: &str,
+        bytes: &[u8],
+    ) -> Result<TaskActionManifest> {
+        let mut manifest = self.parse_task_manifest(addressed, bytes, true)?;
+        manifest.task = task.to_owned();
+        Ok(manifest)
+    }
+
+    /// Read the remote manifest for `task` together with what clients of
+    /// earlier generations recorded for it.
+    ///
+    /// The first value is this session's own generation, which alone sets the
+    /// precondition for publishing. The second adds the predictions older
+    /// generations hold for invocations it lacks, behind its own so they are
+    /// the first retired, and is what the session starts from. A newer
+    /// client can read every older payload, so nothing older clients recorded
+    /// is lost to it, and it never writes to their manifests. An older
+    /// generation that cannot be read only costs its predictions.
+    async fn get_remote_task_manifests(
+        &self,
+        task: &str,
+    ) -> Result<(
+        Option<(TaskActionManifest, String)>,
+        Option<TaskActionManifest>,
+    )> {
+        let older = async {
+            let mut manifests = Vec::new();
+            for generation in (1..self.remote_manifest_generation).rev() {
+                match self
+                    .get_remote_task_manifest_generation(task, generation)
+                    .await
+                {
+                    Ok(Some((manifest, _))) => manifests.push(manifest),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if self.note_remote_failure(&error) {
+                            warn!(
+                                "remote task action manifest lookup failed for generation {generation} of {task}: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+            manifests
+        };
+        let (current, older) =
+            futures_util::future::join(self.get_remote_task_manifest(task), older).await;
+        let current = current?;
+        let mut combined = current.as_ref().map(|(manifest, _)| manifest.clone());
+        for manifest in older {
+            combined = Some(match combined {
+                None => manifest,
+                Some(newer) => {
+                    let required = newer
+                        .predictions
+                        .iter()
+                        .map(|prediction| prediction.invocation.clone())
+                        .collect();
+                    match merge_task_manifests(
+                        task,
+                        manifest,
+                        newer.clone(),
+                        &required,
+                        &BTreeSet::new(),
+                    ) {
+                        Ok(merged) => merged,
+                        Err(error) => {
+                            debug!("older task action manifest for {task} was not merged: {error}");
+                            newer
+                        }
+                    }
+                }
+            });
+        }
+        Ok((current, combined))
+    }
+
+    /// The canonical bytes of `manifest` as stored under this session's
+    /// generation of its task.
+    fn remote_task_manifest_bytes(
+        manifest: &TaskActionManifest,
+        addressed: &str,
+    ) -> Result<Vec<u8>> {
+        if manifest.task == addressed {
+            return canonical_json(manifest);
+        }
+        let mut manifest = manifest.clone();
+        manifest.task = addressed.to_owned();
+        canonical_json(&manifest)
+    }
+
+    /// Read a task manifest without taking a transfer permit; the caller holds one.
+    async fn fetch_remote_task_manifest(
+        stats: &AtomicAgentStats,
+        remote: &RemoteCacheClient,
+        selector: &CacheDigest,
+        parse: impl FnOnce(&[u8]) -> Result<TaskActionManifest>,
+    ) -> Result<Option<(TaskActionManifest, String)>> {
+        stats
             .remote_manifest_lookups
             .fetch_add(1, Ordering::Relaxed);
-        let _timer = AtomicDurationTimer::start(&self.stats.remote_manifest_lookup_duration_ns);
-        let Some(remote_manifest) = remote.get_action_manifest(&selector).await? else {
+        let _timer = AtomicDurationTimer::start(&stats.remote_manifest_lookup_duration_ns);
+        let Some(remote_manifest) = remote.get_action_manifest(selector).await? else {
             return Ok(None);
         };
-        let manifest = self.parse_task_manifest(task, &remote_manifest.bytes, true)?;
+        let manifest = parse(&remote_manifest.bytes)?;
         Ok(Some((manifest, remote_manifest.etag)))
     }
 
@@ -1862,16 +2324,82 @@ impl CacheAgent {
         &self,
         task: &str,
         mut manifest: TaskActionManifest,
-        mut expected_etag: Option<String>,
         required: &BTreeSet<CacheDigest>,
         fallbacks: &BTreeSet<CacheDigest>,
     ) -> Result<TaskActionManifest> {
         let Some(remote) = &self.remote else {
             return Ok(manifest);
         };
-        let (_, selector) = Self::task_manifest_selector(task)?;
-        for _ in 0..4 {
-            let bytes = canonical_json(&manifest)?;
+        let addressed = generation_task_identity(task, self.remote_manifest_generation)?;
+        let (_, selector) = Self::task_manifest_selector(&addressed)?;
+        // The merge has to happen against the newest manifest, read immediately
+        // before the write, not the one this build started from: concurrent
+        // builds of one task would otherwise refuse each other's writes, or
+        // without a condition replace them. That leaves a race of one round
+        // trip instead of a whole build.
+        let mut conditional = remote.manifest_writes_are_conditional();
+        for attempt in 0..4 {
+            if !conditional {
+                // Each attempt, retries included, merges into the manifest as
+                // it is at that moment.
+                let current = std::sync::Mutex::new(manifest);
+                let _permit = self.remote_transfers.acquire().await?;
+                remote
+                    .put_action_manifest_unconditionally(&selector, || async {
+                        let newest = Self::fetch_remote_task_manifest(
+                            &self.stats,
+                            remote,
+                            &selector,
+                            |bytes| self.parse_remote_task_manifest(task, &addressed, bytes),
+                        )
+                        .await?;
+                        let mut manifest = current.lock().unwrap();
+                        if let Some((remote_manifest, _)) = newest {
+                            *manifest = merge_task_manifests(
+                                task,
+                                remote_manifest,
+                                manifest.clone(),
+                                required,
+                                fallbacks,
+                            )?;
+                        }
+                        Self::remote_task_manifest_bytes(&manifest, &addressed)
+                    })
+                    .await?;
+                return Ok(current.into_inner().unwrap());
+            }
+            let newest = match self.get_remote_task_manifest(task).await {
+                Ok(newest) => newest,
+                // A write that may only create the manifest can replace
+                // nothing unseen; a refusal reads it again.
+                Err(error) if attempt == 0 => {
+                    debug!("remote task action manifest for {task} was not read: {error}");
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            let expected_etag = match newest {
+                Some((remote_manifest, etag)) => {
+                    manifest = merge_task_manifests(
+                        task,
+                        remote_manifest.clone(),
+                        manifest,
+                        required,
+                        fallbacks,
+                    )?;
+                    // Another build of this task may have published everything
+                    // this one has. Order only matters near the bounds, where
+                    // the next write retires the oldest entries.
+                    if !adds_task_predictions(&remote_manifest, &manifest)
+                        && !near_task_prediction_bounds(manifest.predictions.iter())
+                    {
+                        return Ok(manifest);
+                    }
+                    Some(etag)
+                }
+                None => None,
+            };
+            let bytes = Self::remote_task_manifest_bytes(&manifest, &addressed)?;
             let outcome = {
                 let _permit = self.remote_transfers.acquire().await?;
                 remote
@@ -1880,16 +2408,8 @@ impl CacheAgent {
             };
             match outcome {
                 ManifestPutOutcome::Stored => return Ok(manifest),
-                ManifestPutOutcome::PreconditionFailed => {
-                    let Some((remote_manifest, etag)) = self.get_remote_task_manifest(task).await?
-                    else {
-                        expected_etag = None;
-                        continue;
-                    };
-                    manifest =
-                        merge_task_manifests(task, remote_manifest, manifest, required, fallbacks)?;
-                    expected_etag = Some(etag);
-                }
+                ManifestPutOutcome::PreconditionFailed => {}
+                ManifestPutOutcome::ConditionsUnsupported => conditional = false,
             }
         }
         bail!("remote task action manifest changed too frequently")
@@ -1902,6 +2422,40 @@ impl CacheAgent {
             lookups: self.stats.lookups.load(Ordering::Relaxed),
             unconsulted: self.stats.unconsulted.load(Ordering::Relaxed),
             incremental_compilations: self.stats.incremental_compilations.load(Ordering::Relaxed),
+            shared_state_restored_compilations: self
+                .stats
+                .shared_state_restored_compilations
+                .load(Ordering::Relaxed),
+            private_state_existing_compilations: self
+                .stats
+                .private_state_existing_compilations
+                .load(Ordering::Relaxed),
+            private_state_cold_compilations: self
+                .stats
+                .private_state_cold_compilations
+                .load(Ordering::Relaxed),
+            shared_state_fetched_bytes: self
+                .stats
+                .shared_state_fetched_bytes
+                .load(Ordering::Relaxed),
+            shared_state_fetch_duration_ns: self
+                .stats
+                .shared_state_fetch_duration_ns
+                .load(Ordering::Relaxed),
+            shared_state_unpacked_bytes: self
+                .stats
+                .shared_state_unpacked_bytes
+                .load(Ordering::Relaxed),
+            shared_state_unpack_duration_ns: self
+                .stats
+                .shared_state_unpack_duration_ns
+                .load(Ordering::Relaxed),
+            shared_state_packed_units: self.stats.shared_state_packed_units.load(Ordering::Relaxed),
+            shared_state_packed_bytes: self.stats.shared_state_packed_bytes.load(Ordering::Relaxed),
+            shared_state_pack_duration_ns: self
+                .stats
+                .shared_state_pack_duration_ns
+                .load(Ordering::Relaxed),
             hits: self.stats.hits.load(Ordering::Relaxed),
             stores: self.stats.stores.load(Ordering::Relaxed),
             stored_bytes: self.stats.stored_bytes.load(Ordering::Relaxed),
@@ -1923,6 +2477,8 @@ impl CacheAgent {
             prefetched_actions: self.stats.prefetched_actions.load(Ordering::Relaxed),
             predictions_loaded: self.stats.predictions_loaded.load(Ordering::Relaxed),
             bypasses: self.stats.bypasses.lock().unwrap().clone(),
+            local_hits: *self.stats.local_hits.lock().unwrap(),
+            remote_hits: *self.stats.remote_hits.lock().unwrap(),
             avoided_compiler_duration_ns: self
                 .stats
                 .avoided_compiler_duration_ns
@@ -1931,7 +2487,10 @@ impl CacheAgent {
             compiler: self.stats.compiler.lock().unwrap().clone(),
             slow_compilations: self.stats.slow_compilations.lock().unwrap().clone(),
             unit_outcomes: self.stats.unit_outcomes.lock().unwrap().clone(),
+            compiler_changes: self.recorded_compilers.changes(),
             remote_failures: self.stats.remote_failures.load(Ordering::Relaxed),
+            remote_skipped: self.stats.remote_skipped.load(Ordering::Relaxed),
+            remote_absent_blobs: self.absent_remote_blobs.lock().unwrap().len() as u64,
             remote_manifest_lookups: self.stats.remote_manifest_lookups.load(Ordering::Relaxed),
             remote_manifest_lookup_duration_ns: self
                 .stats
@@ -1954,7 +2513,7 @@ impl CacheAgent {
                 .local_cas_write_duration_ns
                 .load(Ordering::Relaxed),
             prefetch_runs: self.stats.prefetch_runs.load(Ordering::Relaxed),
-            prefetch_duration_ns: self.stats.prefetch_duration_ns.load(Ordering::Relaxed),
+            prefetch_duration_ns: self.stats.prefetch_duration.total_ns(),
             materialization_duration_ns: self
                 .stats
                 .materialization_duration_ns
@@ -2006,6 +2565,10 @@ impl CacheAgent {
         Self::digest_lock(&self.action_locks, digest)
     }
 
+    fn publication_lock(&self, digest: &CacheDigest) -> Arc<tokio::sync::Mutex<()>> {
+        Self::digest_lock(&self.publication_locks, digest)
+    }
+
     fn digest_lock(
         locks: &Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>,
         digest: &CacheDigest,
@@ -2055,9 +2618,11 @@ impl CacheAgent {
                 .map(|()| AgentResponse::TaskCommitted),
             AgentRequest::FindBlob { digest } => self.find_blob(&digest).await,
             AgentRequest::FindBlobs { digests } => self.find_blobs(digests).await,
-            AgentRequest::StoreBlob { digest, source } => {
-                self.store_blob(&digest, &source, connection).await
-            }
+            AgentRequest::StoreBlob {
+                digest,
+                source,
+                link,
+            } => self.store_blob(&digest, &source, link, connection).await,
             // Not counted here: a lookup is counted with the outcome it ends
             // in. One compilation can read several results -- a second
             // candidate key, a flight it waited on, an existing result after
@@ -2078,6 +2643,8 @@ impl CacheAgent {
                         crate_name: crate_name.clone(),
                         diagnostic,
                     });
+                let publication = self.publication_lock(&action);
+                let _guard = publication.lock().await;
                 self.record_action_hit(&action, restore, crate_name, metadata, diagnostic)
             }
             AgentRequest::RecordBypass { kind } => {
@@ -2109,47 +2676,92 @@ impl CacheAgent {
                 Some(Err(error)) => Err(error),
                 None => self.record_diagnostic(DiagnosticLevel::Warning, message),
             },
-            AgentRequest::RecordDebug { target, message } => (|| {
-                if target.is_empty()
-                    || target.len() > 256
-                    || target.contains(['\n', '\r', '\0'])
-                    || message.is_empty()
-                    || message.len() > MAX_DIAGNOSTIC_BYTES
-                    || message.contains(['\n', '\r', '\0'])
-                {
-                    bail!("invalid shim debug record");
-                }
-                if target == "mbx::unit-outcome" {
-                    let (unit, outcome): (String, String) = serde_json::from_str(&message)?;
-                    // Recorded as what the cache did, which is the column the
-                    // TUI shows. Whether a compilation kept incremental state
-                    // is reported by the summary, not per unit.
-                    let (outcome, _) = lookup_outcome(&outcome);
-                    if unit.len() > 256
-                        || !unit.contains(':')
-                        || !matches!(
-                            outcome,
-                            "hit" | "miss" | "bypass" | "unconsulted" | "verification"
-                        )
+            AgentRequest::RecordDebug { target, message } => {
+                async {
+                    if target.is_empty()
+                        || target.len() > 256
+                        || target.contains(['\n', '\r', '\0'])
+                        || message.is_empty()
+                        || message.len() > MAX_DIAGNOSTIC_BYTES
+                        || message.contains(['\n', '\r', '\0'])
                     {
-                        bail!("invalid unit outcome");
+                        bail!("invalid shim debug record");
                     }
-                    self.stats
-                        .unit_outcomes
-                        .lock()
-                        .unwrap()
-                        .entry(unit)
-                        .or_default()
-                        .insert(outcome.to_string());
-                } else {
-                    debug!(target: &target, "{message}");
+                    if target == "mbx::unit-outcome" {
+                        let (unit, outcome): (String, String) = serde_json::from_str(&message)?;
+                        // Recorded as what the cache did, which is the column the
+                        // TUI shows. Whether a compilation kept incremental state
+                        // is reported by the summary, not per unit.
+                        let (outcome, _) = lookup_outcome(&outcome);
+                        if unit.len() > 256
+                            || !unit.contains(':')
+                            || !matches!(
+                                outcome,
+                                "hit" | "miss" | "bypass" | "unconsulted" | "verification"
+                            )
+                        {
+                            bail!("invalid unit outcome");
+                        }
+                        self.stats
+                            .unit_outcomes
+                            .lock()
+                            .unwrap()
+                            .entry(unit)
+                            .or_default()
+                            .insert(outcome.to_string());
+                    } else if target == compilers::COMPILATION_RECORDED {
+                        if let Some((run, record)) = self.compilation_record(&message).await? {
+                            self.recorded_compilers.recorded(&run, record)?;
+                        }
+                    } else if target == compilers::COMPILATION_UNCONSULTED {
+                        if let Some((_, record)) = self.compilation_record(&message).await? {
+                            self.recorded_compilers.unconsulted(record)?;
+                        }
+                    } else if target == "mbx::scheduler-progress" {
+                        // Transient warning-level feedback: do not spend the
+                        // diagnostic budget or accumulate warning-browser entries
+                        // for a new elapsed time or queue position every minute.
+                        if !self.progress_busy.swap(true, Ordering::AcqRel) {
+                            let busy = Arc::clone(&self.progress_busy);
+                            let reporter = self.progress_reporter.clone();
+                            // A full stderr pipe must not occupy cache request
+                            // workers. At most one detached print is outstanding;
+                            // further notices are best-effort and can be dropped.
+                            if std::thread::Builder::new()
+                                .name("mbx-progress-output".into())
+                                .spawn(move || {
+                                    struct Reset(Arc<AtomicBool>);
+                                    impl Drop for Reset {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _reset = Reset(busy);
+                                    if let Some(reporter) = reporter {
+                                        reporter(&message);
+                                    } else {
+                                        eprintln!("mbx[warning]: {message}");
+                                    }
+                                })
+                                .is_err()
+                            {
+                                self.progress_busy.store(false, Ordering::Release);
+                            }
+                        }
+                    } else {
+                        debug!(target: &target, "{message}");
+                    }
+                    Ok(AgentResponse::DebugRecorded)
                 }
-                Ok(AgentResponse::DebugRecorded)
-            })(),
+                .await
+            }
             AgentRequest::RecordError { message } => {
                 self.record_diagnostic(DiagnosticLevel::Error, message)
             }
-            AgentRequest::FindFileDigests { scope, files } => self.find_file_digests(scope, files),
+            AgentRequest::FindFileDigests { scope, files } => {
+                self.wait_for_file_digests().await;
+                self.find_file_digests(scope, files)
+            }
             AgentRequest::JoinActionPromise {
                 adapter,
                 invocation,
@@ -2161,6 +2773,7 @@ impl CacheAgent {
                 self.resolve_file_digests(scope, files).await
             }
             AgentRequest::RecordFileDigests { scope, entries } => {
+                self.wait_for_file_digests().await;
                 self.record_file_digests(scope, entries)
             }
             AgentRequest::RecordWrapperTiming { timing } => (|| {
@@ -2278,10 +2891,12 @@ impl CacheAgent {
         match self.fetch_remote_blob(remote, digest).await {
             Ok(path) => Ok(AgentResponse::Blob { path: Some(path) }),
             Err(error) => {
-                warn!(
-                    "remote cache blob lookup failed for {}: {error}",
-                    digest.hash
-                );
+                if !self.reported_as_unreachable(&error) && !self.noted_as_absent(digest, &error) {
+                    warn!(
+                        "remote cache blob lookup failed for {}: {error}",
+                        digest.hash
+                    );
+                }
                 Ok(self
                     .budget_refusal(std::slice::from_ref(digest))
                     .unwrap_or(AgentResponse::Blob { path: None }))
@@ -2348,6 +2963,7 @@ impl CacheAgent {
         &self,
         digest: &CacheDigest,
         source: &Path,
+        link: bool,
         connection: &mut ConnectionUploads,
     ) -> Result<AgentResponse> {
         let path = {
@@ -2357,9 +2973,15 @@ impl CacheAgent {
                 path
             } else {
                 let timer = AtomicDurationTimer::start(&self.stats.local_cas_write_duration_ns);
-                let path = self.cas.store_file(digest, source)?;
+                let stored = if link {
+                    self.cas.store_compiler_output(digest, source)
+                } else {
+                    self.cas.store_file(digest, source)
+                };
+                let path = stored.inspect_err(|error| self.report_space_refusal(error))?;
                 drop(timer);
                 self.remember_verified_blob(digest, &path);
+                self.record_verified_cas_blob(&path, digest);
                 self.stats.stores.fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .stored_bytes
@@ -2373,6 +2995,28 @@ impl CacheAgent {
             uploads.queue_blob(digest, path.clone(), connection);
         }
         Ok(AgentResponse::Stored { path })
+    }
+
+    /// Warn the first time this session's store refuses an object to keep
+    /// its free-space reserve. Later refusals say nothing: the first one
+    /// already told the user every result after it may go unstored.
+    fn report_space_refusal(&self, error: &eyre::Report) {
+        let Some(refused) = error.downcast_ref::<crate::StoreSpaceRefused>() else {
+            return;
+        };
+        if self.space_refusal_reported.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let message = format!(
+            "the cache disk is nearly full: {:.1} GiB free at {}, and storing more would leave less than the {:.1} GiB reserve; the build goes on, but results it compiles from here are not cached. Free space or run `mbx gc`, or lower `gc.store_reserve_size` (MBX_GC_STORE_RESERVE_SIZE)",
+            gib(refused.available),
+            refused.directory.display(),
+            gib(refused.reserve),
+        );
+        if let Err(error) = self.record_diagnostic(DiagnosticLevel::Warning, message) {
+            debug!("the store's space warning was not shown: {error:#}");
+        }
     }
 
     fn find_verified_blob(&self, digest: &CacheDigest) -> Result<Option<PathBuf>> {
@@ -2393,14 +3037,70 @@ impl CacheAgent {
         &self,
         digest: CacheDigest,
     ) -> Result<(CacheDigest, Option<PathBuf>)> {
+        self.wait_for_file_digests().await;
+        if let Some(path) = self.find_ledger_verified_cas_blob(&digest) {
+            self.remember_verified_blob(&digest, &path);
+            return Ok((digest, Some(path)));
+        }
         let _permit = self.blob_verification_permits.acquire().await?;
         let cas = self.cas.clone();
         let lookup = digest.clone();
         let path = tokio::task::spawn_blocking(move || find_stored_blob(&cas, &lookup)).await?;
         if let Some(path) = &path {
             self.remember_verified_blob(&digest, path);
+            self.record_verified_cas_blob(path, &digest);
         }
         Ok((digest, path))
+    }
+
+    fn find_ledger_verified_cas_blob(&self, digest: &CacheDigest) -> Option<PathBuf> {
+        let path = self.cas.path_for(digest).ok()?;
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() != digest.size {
+            return None;
+        }
+        let identity = FileIdentity::for_digest_cache(&path, &metadata).ok()??;
+        let ledger = self.file_digests.lock().unwrap();
+        let recorded = ledger.get(&(FileDigestScope::Content, path.clone()))?;
+        // Match `VerifiedBlob::is_unchanged`: compare `(path, len, modified, object)`
+        // rather than `ctime` (`changed`), because hardlinking and unlinking a
+        // restored output changes `nlink` and updates `ctime` on the shared CAS
+        // inode without altering its contents.
+        let unchanged = recorded.file.path == identity.path
+            && recorded.file.len == identity.len
+            && recorded.file.modified == identity.modified
+            && recorded.file.object == identity.object
+            && recorded.digest == *digest;
+        unchanged.then_some(path)
+    }
+
+    fn record_verified_cas_blob(&self, path: &Path, digest: &CacheDigest) {
+        let Ok(metadata) = fs::metadata(path) else {
+            return;
+        };
+        if !metadata.is_file() || metadata.len() != digest.size {
+            return;
+        }
+        let Ok(Some(file)) = FileIdentity::for_digest_cache(path, &metadata) else {
+            return;
+        };
+        let entry = RecordedFileDigest {
+            file,
+            digest: digest.clone(),
+        };
+        if validate_file_digest_record(&entry).is_err() {
+            return;
+        }
+        let mut ledger = self.file_digests.lock().unwrap();
+        let key = (FileDigestScope::Content, entry.file.path.clone());
+        if ledger.len() >= MAX_FILE_DIGEST_ENTRIES && !ledger.contains_key(&key) {
+            return;
+        }
+        if ledger.get(&key) == Some(&entry) {
+            return;
+        }
+        ledger.insert(key, entry);
+        self.file_digests_recorded.store(true, Ordering::Relaxed);
     }
 
     fn find_remembered_blob(&self, digest: &CacheDigest) -> Option<PathBuf> {
@@ -2480,11 +3180,12 @@ impl CacheAgent {
             }
             Ok(None) => Ok(AgentResponse::ActionResult { result: None }),
             Err(error) => {
-                self.note_remote_failure();
-                warn!(
-                    "remote cache action lookup failed for {}: {error}",
-                    action.hash
-                );
+                if self.note_remote_failure(&error) {
+                    warn!(
+                        "remote cache action lookup failed for {}: {error}",
+                        action.hash
+                    );
+                }
                 Ok(AgentResponse::ActionResult { result: None })
             }
         }
@@ -2495,13 +3196,26 @@ impl CacheAgent {
         result: &RemoteActionResult,
         connection: &ConnectionUploads,
     ) -> Result<AgentResponse> {
-        let path = self.actions.store(result)?;
+        let (path, previous) = {
+            let publication = self.publication_lock(&result.action);
+            let _guard = publication.lock().await;
+            // Read before it is replaced. An unreadable record names nothing.
+            let previous = self.actions.find(&result.action).ok().flatten();
+            let path = self.actions.store(result)?;
+            // A result this session produced replaces whatever it prefetched.
+            self.first_uses.produced(&result.action);
+            (path, previous)
+        };
         self.stored_results
             .lock()
             .unwrap()
             .insert(result.action.clone());
         if let Some(uploads) = &self.uploads {
-            uploads.queue_action_result(result, connection);
+            // The descriptor is read on the upload worker, off this request; a
+            // missing one leaves the server to judge the upload.
+            let descriptor = self.cas.path_for(&result.action).ok();
+            let broken = self.broken_records(result, previous);
+            uploads.queue_action_result(result, descriptor, broken, connection);
         }
         Ok(AgentResponse::ActionStored { path })
     }
@@ -2560,11 +3274,12 @@ impl CacheAgent {
                     });
                 }
                 Err(error) => {
-                    self.note_remote_failure();
-                    warn!(
-                        "remote cache action promise failed for {}: {error}",
-                        invocation.hash
-                    );
+                    if self.note_remote_failure(&error) {
+                        warn!(
+                            "remote cache action promise failed for {}: {error}",
+                            invocation.hash
+                        );
+                    }
                     return Ok(AgentResponse::ActionPromise {
                         claim: None,
                         prediction: None,
@@ -2603,8 +3318,8 @@ impl CacheAgent {
         if let Err(error) = remote
             .complete_action_promise(&prediction.invocation, &completion)
             .await
+            && self.note_remote_failure(&error)
         {
-            self.note_remote_failure();
             warn!(
                 "remote cache action promise completion failed for {}: {error}",
                 prediction.invocation.hash
@@ -2614,8 +3329,38 @@ impl CacheAgent {
     }
 
     /// Record that a remote operation failed and the build carried on without it.
-    fn note_remote_failure(&self) {
+    ///
+    /// Returns whether the failure is still to be reported, which one caused
+    /// by the remote being unreachable is not.
+    fn note_remote_failure(&self, error: &eyre::Report) -> bool {
+        if self.reported_as_unreachable(error) {
+            return false;
+        }
         self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether a remote operation failed because the remote cache is
+    /// unreachable, in which case it is counted here and its caller prints
+    /// nothing.
+    ///
+    /// The outage was reported once when it was found, and a warning for each
+    /// operation it costs would bury that line. So that nothing goes both
+    /// unreported and uncounted, each such operation is counted: as skipped if
+    /// it was never attempted because the outage was already known, and as a
+    /// failure if it was sent and failed, as the one that showed the outage
+    /// was.
+    fn reported_as_unreachable(&self, error: &eyre::Report) -> bool {
+        if !is_remote_unreachable(error) {
+            return false;
+        }
+        let count = if was_skipped_as_unreachable(error) {
+            &self.stats.remote_skipped
+        } else {
+            &self.stats.remote_failures
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     async fn get_remote_action_result(
@@ -2639,8 +3384,8 @@ impl CacheAgent {
         diagnostic: Option<AgentEvent>,
     ) -> Result<AgentResponse> {
         validate_crate_name(crate_name.as_deref())?;
-        let (result, stored) = match self.actions.find(action)? {
-            Some(result) => (result, false),
+        let (result, stored, fetched) = match self.actions.find(action)? {
+            Some(result) => (result, false, false),
             None => {
                 let result = self
                     .pending_remote_actions
@@ -2651,9 +3396,15 @@ impl CacheAgent {
                         eyre::eyre!("cannot record a hit for a missing action result")
                     })?;
                 self.actions.store(&result)?;
-                (result, true)
+                (result, true, true)
             }
         };
+        let source = if self.first_uses.hit(action, fetched) {
+            &self.stats.remote_hits
+        } else {
+            &self.stats.local_hits
+        };
+        source.lock().unwrap().add_hit(&restore);
         // Marks the result, and everything it names, as used, so eviction
         // ranks it by when builds last needed it rather than when it was
         // written. Only a hit does this: lookups also serve publication
@@ -2735,6 +3486,26 @@ impl CacheAgent {
         if matches!(outcome, "miss" | "verification") {
             self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(shared) = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.shared_state.as_ref())
+        {
+            self.record_shared_state(shared);
+        }
+        // Fetched state is counted above; this is the rest of where a
+        // compilation's state came from.
+        let source = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.incremental_state.as_ref())
+            .map(|state| state.source.as_str());
+        let counter = match source {
+            Some("existing") => Some(&self.stats.private_state_existing_compilations),
+            Some("cold") => Some(&self.stats.private_state_cold_compilations),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         let mut compiler = self.stats.compiler.lock().unwrap();
         let stats = compiler.entry(outcome.to_string()).or_default();
         stats.invocations = stats.invocations.saturating_add(1);
@@ -2765,6 +3536,30 @@ impl CacheAgent {
         };
         self.emit_action(diagnostic, action);
         Ok(AgentResponse::CompilerInvocationRecorded)
+    }
+
+    fn record_shared_state(&self, shared: &SharedStateMetrics) {
+        let stats = &self.stats;
+        if shared.restored {
+            stats
+                .shared_state_restored_compilations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if shared.packed_bytes > 0 {
+            stats
+                .shared_state_packed_units
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        for (counter, value) in [
+            (&stats.shared_state_fetched_bytes, shared.fetched_bytes),
+            (&stats.shared_state_fetch_duration_ns, shared.fetch_ns),
+            (&stats.shared_state_unpacked_bytes, shared.unpacked_bytes),
+            (&stats.shared_state_unpack_duration_ns, shared.unpack_ns),
+            (&stats.shared_state_packed_bytes, shared.packed_bytes),
+            (&stats.shared_state_pack_duration_ns, shared.pack_ns),
+        ] {
+            atomic_saturating_add(counter, value);
+        }
     }
 
     fn record_materialization(&self, restore: RestoreStats) {
@@ -2820,6 +3615,38 @@ impl CacheAgent {
     /// the recorded one exactly. The caller statted the file to build the
     /// identity, so this is the [`VerifiedBlob`] freshness check with the
     /// stat moved to the side that was already making it.
+    /// Root directory of the local content and action store.
+    pub fn store_dir(&self) -> &Path {
+        self.cas.root()
+    }
+
+    /// Start seeding the file-digest ledger in the background so early
+    /// requests that do not consult the ledger (such as `hello` and compiler
+    /// identity lookups) proceed immediately while the ledger loads.
+    pub fn start_file_digest_seed(&self, seed: impl FnOnce(&CacheAgent) + Send + 'static) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *self.file_digests_seed.lock().unwrap() = Some(rx);
+        self.file_digests_seeding.store(true, Ordering::Release);
+        let agent = self.clone();
+        tokio::task::spawn_blocking(move || {
+            seed(&agent);
+            let _ = tx.send(true);
+            agent.file_digests_seeding.store(false, Ordering::Release);
+            *agent.file_digests_seed.lock().unwrap() = None;
+        });
+    }
+
+    /// Wait for any in-progress background file-digest ledger seed to finish.
+    pub async fn wait_for_file_digests(&self) {
+        if !self.file_digests_seeding.load(Ordering::Acquire) {
+            return;
+        }
+        let rx = self.file_digests_seed.lock().unwrap().clone();
+        if let Some(mut rx) = rx {
+            let _ = rx.wait_for(|&ready| ready).await;
+        }
+    }
+
     fn find_file_digests(
         &self,
         scope: FileDigestScope,
@@ -2854,14 +3681,49 @@ impl CacheAgent {
                 bail!("file-digest resolutions need absolute paths");
             }
         }
-        let resolutions = stream::iter(
-            files
-                .into_iter()
-                .map(|file| async move { self.resolve_file_digest(scope, file).await }),
-        )
-        .buffered(MAX_CONCURRENT_FILE_DIGESTS)
-        .collect()
-        .await;
+        self.wait_for_file_digests().await;
+        let mut results: Vec<Option<FileDigestResolution>> = vec![None; files.len()];
+        let mut candidates = Vec::new();
+        let mut misses = Vec::new();
+        {
+            let ledger = self.file_digests.lock().unwrap();
+            for (index, file) in files.into_iter().enumerate() {
+                if let Some(digest) = ledger
+                    .get(&(scope, file.path.clone()))
+                    .filter(|recorded| recorded.file == file)
+                    .map(|recorded| recorded.digest.clone())
+                    .filter(|digest| digest.size == file.len)
+                {
+                    candidates.push((index, file, digest));
+                } else {
+                    misses.push((index, file));
+                }
+            }
+        }
+        // Validate filesystem metadata after releasing the ledger lock so
+        // large batches on slow or NFS storage do not block other compilers.
+        for (index, file, digest) in candidates {
+            if file.still_describes().unwrap_or(false) {
+                results[index] = Some(FileDigestResolution::Digest(digest));
+            } else {
+                misses.push((index, file));
+            }
+        }
+        if !misses.is_empty() {
+            let resolved = stream::iter(misses.into_iter().map(|(index, file)| async move {
+                (index, self.resolve_file_digest(scope, file).await)
+            }))
+            .buffered(MAX_CONCURRENT_FILE_DIGESTS)
+            .collect::<Vec<_>>()
+            .await;
+            for (index, resolution) in resolved {
+                results[index] = Some(resolution);
+            }
+        }
+        let resolutions = results
+            .into_iter()
+            .map(|r| r.unwrap_or(FileDigestResolution::Unresolved))
+            .collect();
         Ok(AgentResponse::FileDigestsResolved { resolutions })
     }
 
@@ -2968,6 +3830,7 @@ impl CacheAgent {
                 break;
             }
             ledger.insert((scope, entry.file.path.clone()), entry);
+            self.file_digests_recorded.store(true, Ordering::Relaxed);
         }
         Ok(AgentResponse::FileDigestsRecorded)
     }
@@ -2995,6 +3858,7 @@ impl CacheAgent {
     ) -> usize {
         let mut ledger = self.file_digests.lock().unwrap();
         let entries = load();
+        ledger.reserve(entries.len().min(MAX_FILE_DIGEST_ENTRIES));
         let mut seeded = 0;
         for (scope, entry) in entries {
             if ledger.len() >= MAX_FILE_DIGEST_ENTRIES {
@@ -3003,7 +3867,7 @@ impl CacheAgent {
             if validate_file_digest_record(&entry).is_err() {
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) =
+            if let std::collections::hash_map::Entry::Vacant(slot) =
                 ledger.entry((scope, entry.file.path.clone()))
             {
                 slot.insert(entry);
@@ -3011,6 +3875,12 @@ impl CacheAgent {
             }
         }
         seeded
+    }
+
+    /// Whether this session recorded any file digests beyond the initial seed,
+    /// including replacements of existing records.
+    pub fn has_recorded_file_digests(&self) -> bool {
+        self.file_digests_recorded.load(Ordering::Relaxed)
     }
 
     /// Everything the file-digest ledger holds, for a later session to start
@@ -3022,6 +3892,32 @@ impl CacheAgent {
             .iter()
             .map(|((scope, _), entry)| (*scope, entry.clone()))
             .collect()
+    }
+
+    /// Read a shim's compilation record, returning its run and the record
+    /// named by the run's task identity.
+    ///
+    /// A shim knows the run it was given, which is the task identity for a
+    /// Cargo session and a fresh identity for each standalone run. Records are
+    /// kept by task, so a run this agent is not holding is ignored.
+    async fn compilation_record(
+        &self,
+        message: &str,
+    ) -> Result<Option<(String, compilers::CompilationRecord)>> {
+        let mut record = compilers::parse(message)?;
+        // Private inputs can skip prediction lookup entirely.
+        self.ensure_task_loaded(&record.task).await;
+        let Some(task) = self
+            .task_actions
+            .lock()
+            .unwrap()
+            .get(&record.task)
+            .map(|state| state.manifest.clone())
+        else {
+            return Ok(None);
+        };
+        let run = std::mem::replace(&mut record.task, task);
+        Ok(Some((run, record)))
     }
 
     fn find_action_prediction(
@@ -3092,17 +3988,22 @@ impl CacheAgent {
     ) -> Result<ExecutableIdentityKey> {
         // Restricted to the variables that actually select what an identity
         // probe reports: the toolchain rustup resolves, the SDK a linker
-        // driver builds against, a `-fuse-ld` linker selection, the search
-        // path a driver finds its linker on, and the working directory when
-        // that search path reaches into it. Anything else would let one key
-        // stand for two different compilers.
+        // driver builds against, a `-fuse-ld` linker selection, the `-B`
+        // directories it searches first, the search path it finds its linker
+        // on, the working directory when that search path reaches into it, and
+        // the marks of questions that one compiler answers beside its version:
+        // about the processor, and about how rustc links. Anything else would
+        // let one key stand for two different compilers.
         if !environment.keys().all(|name| {
             matches!(
                 name.as_str(),
                 "COMPILER_PATH"
                     | "GCC_EXEC_PREFIX"
                     | "LIBRARY_PATH"
+                    | "MBX_DRIVER_PREFIXES"
                     | "MBX_FUSE_LD"
+                    | "MBX_HOST_CPU"
+                    | "MBX_RUSTC_HOST_LINK"
                     | "MBX_WORKING_DIRECTORY"
                     | "PATH"
                     | "RUSTUP_HOME"

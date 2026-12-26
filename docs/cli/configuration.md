@@ -26,6 +26,16 @@ mbx sets the variable through the build-script wrapper that `build_script_execut
 - `off`
 
 
+### `baseline_primary_only`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_BASELINE_PRIMARY_ONLY`
+
+Keep first-build incremental state only for packages selected by Cargo.
+
+With `learned_incremental`, use this to save disk space when you usually edit the packages you select with `-p`. The first edit to a workspace dependency can take longer because rustc has to create its state then. This does not enable incremental compilation or change eager builds.
+
 ### `blaze`
 
 - **Type:** `bool`
@@ -34,7 +44,7 @@ mbx sets the variable through the build-script wrapper that `build_script_execut
 
 Send dev builds typed as plain `cargo` through blaze.
 
-When the Cargo shim receives `cargo build`, `run`, `test`, or `check` without `--release` or `--profile`, and `blaze` is on `PATH`, it runs `blaze` with the same arguments instead of Cargo. blaze rebuilds an edited function in milliseconds, runs no Cargo, and compiles workspace crates itself, so mbx caches none of its builds. The shim runs `blaze test` with `BLAZE_TESTS=all` unless `BLAZE_TESTS` is set, so a routed `cargo test` runs every test, as Cargo does; a `blaze test` run directly defaults to the tests an edit affects. Releases of blaze from before its rename ship `ra-jit` and no `blaze`; with only `ra-jit` on `PATH` the shim runs `ra-jit cargo` instead, which runs Cargo when it has to, through this shim, so those builds still use the cache. That fallback goes away in mbx 2.0. Experimental: Linux and macOS on Apple silicon only, where blaze builds.
+When the Cargo shim receives `cargo build`, `run`, `test`, or `check` without `--release` or `--profile`, and `blaze` is on `PATH`, it runs `blaze` with the same arguments instead of Cargo. blaze rebuilds an edited function in milliseconds, runs no Cargo, and compiles workspace crates itself, so mbx caches none of its builds. The shim runs `blaze test` with `BLAZE_TESTS=all` unless `BLAZE_TESTS` is set, so a routed `cargo test` runs every test, as Cargo does; a `blaze test` run directly defaults to the tests an edit affects. Experimental: Linux and macOS on Apple silicon only, where blaze builds.
 
 ### `build_script_execution`
 
@@ -45,6 +55,20 @@ When the Cargo shim receives `cargo build`, `run`, `test`, or `check` without `-
 Cache executions of build scripts using Cargo's freshness inputs.
 
 This may also be set in workspace `.mbx.toml`; the environment variable wins.
+
+### `build_servers`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_BUILD_SERVERS`
+
+Machines that compile for this one when all of its own slots are taken.
+
+Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`. None by default. A compilation that would have to wait for a scheduler slot here is offered to each server in order, and runs on the first with a slot free there; otherwise it waits here as before. A build on a machine with free slots never uses a server.
+
+mbx runs `ssh <server> mbx build-server` and sends the files the compilation reads, each of them once. The server must accept this machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU architecture, and have the same Rust toolchain installed with rustup. This machine must run Linux too. A server that is unreachable, busy, or lacks the toolchain is skipped and the compilation runs here, so a server can never fail a build.
+
+Library crates are sent: ones Cargo downloaded, from a registry or a git repository, and the workspace's own crates, in any profile, when they compile without incremental state. A local development build compiles a workspace crate with that state, so those compiles stay here; a release build does not. CI turns on `shared_incremental` by default, so a CI build keeps a workspace crate here while that crate compiles with shared incremental state. Set `shared_incremental = false`, or `MBX_SHARED_INCREMENTAL=0`, when those libraries should be offered even then. A unit that compiles without that state can still be offered: one whose incremental state is past its budget, and an optimized release compile for which mbx does not add incremental state. Binaries, tests, proc macros, build scripts, and Clippy runs compile here. The scheduler must be enabled (`scheduler.enabled`).
 
 ### `bypass_log`
 
@@ -93,9 +117,19 @@ With this off, `mbx exec` runs its command uncached. This may also be set in wor
 - **Default:** `true`
 - **Set with:** `MBX_CC_STORE_PATH_SPECIFIC`
 
-Store C objects that embed absolute paths under checkout-specific keys.
+Store C objects that embed a path of the checkout under checkout-specific keys.
 
-Disable for disposable worktrees to avoid storing objects that cannot be reused at another path. Existing entries may still be restored.
+Disable for disposable worktrees to avoid storing objects that cannot be reused at another path. Existing entries may still be restored. Objects that embed only paths outside the checkout, such as a registry source, are stored either way: other checkouts reuse them.
+
+### `compiler_warm`
+
+- **Type:** `option<bool>`
+- **Optional:** true
+- **Set with:** `MBX_COMPILER_WARM`
+
+Read the parts of the compiler a build uses into memory in the background.
+
+On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. Linux only. At the start of a build, mbx reads the parts of the Rust toolchain that earlier builds with the same toolchain used, so the compiler does not wait on the disk for them. The first build with a toolchain records which parts it used, under `cache_dir`. It reads nothing when those parts are already in memory or memory is short, and it never fails the build. With a remote cache, storing a new record there is given at most three seconds after the build.
 
 ### `display`
 
@@ -160,6 +194,17 @@ Cargo can then start a dependent against a crate's metadata while that crate's c
 
 Sweep after a build when collection is due.
 
+### `gc.build_server_max_size`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Default:** 5% of the cache disk, from 5 GiB to 50 GiB; 20 GiB when `gc.max_total_size` is set
+- **Set with:** `MBX_GC_BUILD_SERVER_MAX_SIZE`
+
+Size budget for the files other machines sent this one as a build server, or `"none"`.
+
+`mbx build-server` keeps what it receives under `<cache_dir>/build-server` so later compilations need not receive it again. Past this size, the least recently used files go first; a file unused for 14 days goes regardless. The server checks after each compilation whether it has received enough to be past the budget, and then collects to a tenth under it. `mbx gc` and automatic sweeps collect to it as well. Removing a file never disturbs a compilation that is using it; the next one that needs it receives it again. Not part of `gc.max_total_size`. Below `gc.min_free_size`, these files are the first thing collected.
+
 ### `gc.events_max_age`
 
 - **Type:** `duration`
@@ -205,9 +250,22 @@ Over budget, mbx collects inactive incremental units least recently used first, 
 - **Default:** `1h`
 - **Set with:** `MBX_GC_INTERVAL`
 
-Minimum interval between automatic sweeps while the disks have room.
+Minimum interval between automatic sweeps while the disks have room and the cache has not grown past `gc.max_growth_size`.
 
-While a disk is short of `gc.min_free_size`, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+While a disk is short of `gc.min_free_size`, or has lost more than `gc.max_growth_size` of free space since the last collection, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+
+### `gc.max_growth_size`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Default:** 10% of `gc.max_size`, at least 5 GiB
+- **Set with:** `MBX_GC_MAX_GROWTH_SIZE`
+
+Free space the disks that hold the cache directory and managed targets may lose after a collection before the next automatic sweep is brought forward, or `"none"`.
+
+Several builds at once can grow the cache far past its budgets inside one `gc.interval`. Each automatic sweep and each `mbx gc` records how much space those disks have free when it finishes. Once they have this much less, the wait for the next automatic sweep is capped at five minutes, the same as below `gc.min_free_size`, and a compilation that misses the cache can start it before its build ends. That sweep collects to the usual budgets and no further.
+
+The measure is free space, not the cache's own size: it counts managed targets, incremental state, and the action store alike, but also anything else written to those disks, and it misses growth that only refills space freed since the last collection. Outputs that share their bytes with the store by hard link or clone take no space and are not counted. `"none"` leaves sweeps to `gc.interval` and `gc.min_free_size`.
 
 ### `gc.max_size`
 
@@ -234,12 +292,14 @@ A size such as `50GiB` counts logical bytes across the action store, managed tar
 
 - **Type:** `option<string>`
 - **Optional:** true
-- **Default:** 10% of each disk, from 5 GiB to 50 GiB
+- **Default:** 10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk
 - **Set with:** `MBX_GC_MIN_FREE_SIZE`
 
 Free space to keep on the disks that hold the cache directory and managed targets, or `"none"`.
 
 Below it, sweeps run more often and collect private state, generated source trees, managed targets, and shared store objects past their budgets to free the shortfall. Active state and explicitly kept targets stay, so the disk can remain short.
+
+Each account collects only its own cache, and only when it builds. On a machine several accounts share, every collection records its cache in `/var/tmp/mbx-caches`, so a collection that leaves the disk short, and `mbx doctor`, name the other accounts' caches on that disk and the account to run `mbx gc` as.
 
 ### `gc.rustc_max_age`
 
@@ -250,6 +310,16 @@ Below it, sweeps run more often and collect private state, generated source tree
 Collect cached Rust compilations for compiler versions unused this long, or `"none"`.
 
 A new compiler cannot reuse what an older one cached. A version counts as in use while any of its cached results was used within this window, and the sweep removes the results of the others along with the objects only they need. The most recently used version is always kept. Off by default; `"90d"` suits a machine that upgrades Rust now and then.
+
+### `gc.store_reserve_size`
+
+- **Type:** `string`
+- **Default:** `2GiB`
+- **Set with:** `MBX_GC_STORE_RESERVE_SIZE`
+
+Free space a build leaves on the cache disk when it stores results, or `"none"`.
+
+A result whose copy into the store would leave less free space than this is not stored; the build goes on and warns once. On a filesystem that clones (APFS, Btrfs), a clone counts as a copy. The exception is a compiler output that `store_hardlink` lets the store link or clone: it shares its bytes with the target directory, takes no space of its own, and is still stored. Unlike `gc.min_free_size`, this collects nothing: it only stops the cache from taking the last of a disk a build still needs. It covers what a build stores and not all it downloads: objects a remote cache sends together in one pack are kept whatever space is left.
 
 ### `http.download_timeout`
 
@@ -267,9 +337,9 @@ It also caps each whole request mbx makes to download a managed linker.
 - **Default:** `90s`
 - **Set with:** `MBX_HTTP_READ_STALL_BUDGET`
 
-Wall-clock time a build may lose to failed reads from a cache server.
+Wall-clock time a build may lose to failed reads from the remote cache.
 
-Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Has no effect on an `s3://` remote.
+Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
 
 ### `http.retries`
 
@@ -287,7 +357,7 @@ How many times to retry a remote cache request after a transient failure.
 
 Connect timeout, and how long a remote cache request may wait for data.
 
-A response must begin within this time of its request starting, so an upload's whole body has to be sent within it. After that, the clock restarts whenever response bytes arrive: a long download keeps going while data flows and fails only after this long with none. `http.download_timeout` caps a whole blob download, retries included. Managed linker downloads use this setting only as their connect timeout.
+A response must begin within this time of its request starting. After that, the clock restarts whenever response bytes arrive: a long download keeps going while data flows and fails only after this long with none. Blob uploads work the same way in the other direction: they may take any length of time while the server keeps accepting data, and fail after this long without it accepting more or answering. `http.download_timeout` caps a whole blob download, retries included. A connection to a remote cache gets a tenth less than this to open, and at most one second less, so that one which never opens is reported as a failed connection and not as a slow response. Managed linker downloads use this setting only as their connect timeout.
 
 ### `http.write_stall_budget`
 
@@ -295,9 +365,9 @@ A response must begin within this time of its request starting, so an upload's w
 - **Default:** `30s`
 - **Set with:** `MBX_HTTP_WRITE_STALL_BUDGET`
 
-Wall-clock time a build may lose to failed uploads to a cache server.
+Wall-clock time a build may lose to failed uploads to the remote cache.
 
-Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a server that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Has no effect on an `s3://` remote.
+Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
 
 ### `incremental`
 
@@ -315,9 +385,9 @@ mbx stops forcing `CARGO_INCREMENTAL=0`, so Cargo's profiles decide: by default,
 - **Default:** `true`
 - **Set with:** `MBX_LEARNED_INCREMENTAL`
 
-Use private incremental state for crates whose sources keep changing.
+Use private incremental state for workspace crates and for crates whose sources keep changing.
 
-A workspace crate qualifies on its first source edit; any other crate after three consecutive misses with changed sources. A qualifying crate's outputs, and those of crates that link them, stay out of the shared cache. Off in CI (`CI` set to `1`, `true`, or `yes`), while `incremental` or `eager_incremental` is in effect, and for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. Not used for compiles that use LTO or are optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO can produce rlibs that do not link. A profile with `lto = "off"` or `codegen-units = 1` stays eligible; Cargo's default `lto = false` does not.
+A workspace crate compiles with state the first time a checkout compiles it, and that result is stored without the state. From its first source edit, its outputs and those of crates that link them stay out of the shared cache. Any other crate keeps state after three consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while `incremental` or `eager_incremental` is in effect, and for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. Not used for compiles that use LTO or are optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO can produce rlibs that do not link. A profile with `lto = "off"` or `codegen-units = 1` stays eligible; Cargo's default `lto = false` does not, except at opt-level 1 on rustc 1.100 and later, which no longer rewrites the previous session in place.
 
 ### `linker.default`
 
@@ -401,7 +471,42 @@ Required when `remote.url` is set.
 
 GitHub Actions OIDC token audience for authenticating to a cache server.
 
-GitHub Actions only; the job needs `id-token: write`. An `s3://` remote refuses it.
+GitHub Actions only; the job needs `id-token: write`. An `s3://` or `oci://` remote refuses it.
+
+### `remote.s3_anonymous`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_REMOTE_S3_ANONYMOUS`
+
+Read a public S3 bucket without AWS credentials.
+
+Requests are sent unsigned, and mbx ignores any AWS credentials it could have found. The remote is read-only whatever `remote.mode` and `remote.trust_writes` say; `write-only` disables it.
+
+### `remote.s3_compression`
+
+- **Type:** `string`
+- **Default:** `none`
+- **Set with:** `MBX_REMOTE_S3_COMPRESSION`
+
+Compression applied to blobs uploaded to an S3 remote cache.
+
+`none` stores blobs uncompressed. `zstd` compresses uploaded blobs and sets `Content-Encoding: zstd`. Downloads inspect `Content-Encoding`, so uncompressed and zstd-compressed blobs remain readable regardless of this setting.
+
+**Choices:**
+- `none`
+- `zstd`
+
+
+### `remote.s3_compression_level`
+
+- **Type:** `int`
+- **Default:** `1`
+- **Set with:** `MBX_REMOTE_S3_COMPRESSION_LEVEL`
+
+Zstd compression level for S3 remote cache blobs (1–22).
+
+Only used when `remote.s3_compression` is `zstd`.
 
 ### `remote.s3_conditional_writes`
 
@@ -451,7 +556,7 @@ S3 region; Cloudflare R2 uses `auto`.
 
 Bearer token for a cache server.
 
-An `s3://` remote refuses it. Takes precedence over `remote.token_file` and `remote.oidc_audience`.
+An `s3://` remote refuses it. An `oci://` remote uses it as the registry token. Takes precedence over `remote.token_file` and `remote.oidc_audience`.
 
 ### `remote.token_file`
 
@@ -461,7 +566,7 @@ An `s3://` remote refuses it. Takes precedence over `remote.token_file` and `rem
 
 File containing a bearer token for a cache server.
 
-An `s3://` remote refuses it. `remote.token` takes precedence over it, and it takes precedence over `remote.oidc_audience`.
+An `s3://` remote refuses it. An `oci://` remote uses it as the registry token. `remote.token` takes precedence over it, and it takes precedence over `remote.oidc_audience`.
 
 ### `remote.trust_writes`
 
@@ -481,7 +586,7 @@ For CI systems mbx does not detect, such as Buildkite or Jenkins. Set it only fr
 
 Remote cache URL; its scheme selects the backend.
 
-Use `https://` for an mbx cache server or `s3://bucket[/prefix]` for an S3-compatible bucket. mbx refuses the `remote.s3_*` settings with any other scheme.
+Use `https://` for an mbx cache server, `s3://bucket[/prefix]` for an S3-compatible bucket, or `oci://registry/repository` for an OCI registry. mbx refuses the `remote.s3_*` settings with any other scheme.
 
 ### `restore_hardlink`
 
@@ -492,6 +597,10 @@ Use `https://` for an mbx cache server or `s3://bucket[/prefix]` for an S3-compa
 Restore cached outputs by hard link when the filesystem cannot clone them.
 
 Filesystems with clone support (APFS, Btrfs, XFS with reflink, ZFS) are unaffected: they clone either way. On other Unix filesystems, ext4 above all, this is the difference between a restore that writes nothing and one that copies every cached byte. On Windows, mbx copies whatever it cannot clone. A hard-linked output is the store's object, so it is read-only. mbx unlinks it before a compiler rewrites it, but Cargo run without mbx in the same target directory can fail with `output file ... is not writeable`. Disable to give every restored output a file of its own.
+
+Only one target directory shares a cached file this way. A link has one modification time, which a restore sets to now, and Cargo in another target directory holding the file would take that for a rebuild. So a restore of an output that a target directory already holds copies it.
+
+Of rustc's outputs, only libraries and metadata (`.rlib`, `.rmeta`), proc macros, build scripts, and test and bench harnesses are restored by link. Binaries, examples, and `cdylib` libraries, which Cargo places at `target/<profile>/` for a job to run, ship, strip, or patch, are always restored as writable files of their own.
 
 ### `savings`
 
@@ -523,7 +632,7 @@ mbx must be able to write to it. mbx uses it only on Linux, and only while `sche
 
 - **Type:** `option<int>`
 - **Optional:** true
-- **Default:** logical CPUs
+- **Default:** the machine's logical CPUs, or a lower CPU quota or cpuset on a parent cgroup; builds in a container are also held to its CPU limit
 - **Set with:** `MBX_SCHEDULER_CPUS`
 
 CPU core budget in the machine-wide pool before `scheduler.reserve_cpus`.
@@ -544,7 +653,7 @@ Cache hits never take a permit. A compilation that runs the compiler takes one f
 
 - **Type:** `option<string>`
 - **Optional:** true
-- **Default:** 85% of physical memory, or of the Linux cgroup memory limit if lower
+- **Default:** 85% of physical memory, or of a lower memory limit on a parent cgroup; builds in a Linux cgroup with a memory limit are also held to 85% of that limit
 - **Set with:** `MBX_SCHEDULER_MEMORY`
 
 Independent memory budget, such as `24GiB`, or `"none"`.
@@ -634,7 +743,31 @@ mbx gives rustc a shared, content-addressed `OUT_DIR` in the cache directory and
 
 Remap the workspace root so compilations do not record their checkout.
 
-A crate rebuilt in a second checkout then comes out byte-identical, so its dependents still share. Source paths in debug information and panic messages name a placeholder instead. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+A crate rebuilt in a second checkout then comes out byte-identical, so its dependents still share. Source paths in debug information and panic messages name a placeholder instead. C and C++ that build scripts compile are mapped too: with `cl.exe` that also rewrites `__FILE__`, while GCC and Clang leave `__FILE__` alone. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+
+### `shared_incremental`
+
+- **Type:** `option<bool>`
+- **Optional:** true
+- **Set with:** `MBX_SHARED_INCREMENTAL`
+
+Carry workspace crates' incremental state inside cached results.
+
+On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. It turns on `eager_incremental`, with the same limits, and changes what an eligible crate stores: the result of compiling it with private state is stored under a key of its own, with the finished incremental session attached. A later build at the same workspace path that misses fetches the state of the previous result and compiles from it. A hit restores the outputs only, and the state is never downloaded unless a compile needs it. State recorded at another workspace path is not used. A state that cannot be used never fails the build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps `learned_incremental` from compiling a workspace crate with state the first time, so nothing compiled with state is stored. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+
+### `shared_incremental_any_path`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_SHARED_INCREMENTAL_ANY_PATH`
+
+Let a checkout at another path start from carried incremental state.
+
+rustc normally discards state compiled in another directory. With this on, a workspace crate that carries state compiles with `-Zremap-cwd-prefix=.`, so its state fits any checkout.
+
+Under `shared_incremental`, which CI turns on, every compile carries its state. A local build that leaves `shared_incremental` unset carries only the state of crates it compiles unedited: the first edit in another checkout starts from the state of the result that checkout restored, and edits stay private and store nothing. That needs `learned_incremental`, and `eager_incremental` and `shared_incremental = false` turn it off.
+
+On stable and beta, mbx sets `RUSTC_BOOTSTRAP=1` for those rustc processes only, with language features still refused. Debug info records `.` as the working directory, so a debugger started outside the checkout needs a source path mapping. With `share_workspace_root` it records `${workspace}` instead. rustc also discards state when its output directory changes, so these compiles are given `--out-dir` relative to the directory rustc runs in. State does not move between checkouts when the target directory is outside that directory, or, away from Apple platforms, with `split-debuginfo=unpacked`, unless the output path is the same. Needs rustc 1.100 or newer; it does nothing for Clippy, for a build that sets `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a `-Z` flag. Results compiled this way have keys of their own. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
 ### `shims_dir`
 
@@ -654,6 +787,20 @@ Containers that share a cache directory should each use a private, dedicated loc
 - **Set with:** `MBX_STATS_REPORT`
 
 Write a JSON build report to this path.
+
+### `store_hardlink`
+
+- **Type:** `option<bool>`
+- **Optional:** true
+- **Set with:** `MBX_STORE_HARDLINK`
+
+Store compiler outputs by hard link when the filesystem cannot clone them.
+
+On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. Unix only. Filesystems with clone support (APFS, Btrfs, XFS with reflink, ZFS) are unaffected: they clone either way. On others, ext4 above all, mbx otherwise copies every fresh output into the cache, so the target directory and the cache each hold the bytes once. With this on, the cached file and the output in the target directory are one file on disk, so a cold build takes about half the space.
+
+Off on a developer machine because of what that shared file costs. Every freshly compiled output it links becomes read-only. mbx unlinks it before a compiler rewrites it, but Cargo run without mbx in the same target directory can fail with `output file ... is not writeable`. And another checkout restoring the same output gets a copy of it rather than a link (see `restore_hardlink`). On a fresh CI runner neither matters, and disk space is what runs out.
+
+Only rustc outputs that nobody addresses by path are linked: libraries and metadata (`.rlib`, `.rmeta`), proc macros, build-script executables, and test and bench harnesses. The binaries, examples, and `cdylib` libraries a build ships, which Cargo places at `target/<profile>/`, are always copied and stay writable, so a job can strip, patch, or sign them in place; so are build-script and C/C++ outputs, documentation, files mbx writes itself, and any output whose file has another name already or belongs to another user.
 
 ### `summary`
 
@@ -693,6 +840,8 @@ Checkouts whose managed targets are never collected for age or size.
 
 An absolute path covers the checkouts under it; a relative one matches wherever it appears in a checkout's path. A leading `~` is your home directory. When `target.evict_first` also matches a checkout, the entry that reaches deeper into its path wins, and a tie keeps it. A kept target is still collected once its checkout is deleted.
 
+A target directory mbx does not manage, such as one `CARGO_TARGET_DIR` names, is never removed, and loses no build units or incremental state while an entry matches a checkout that builds into it or the directory itself.
+
 ### `target.lanes`
 
 - **Type:** `bool`
@@ -709,7 +858,17 @@ They then run beside a build instead of waiting for Cargo's target lock.
 - **Default:** `30d`
 - **Set with:** `MBX_TARGET_MAX_AGE`
 
-Collect managed targets, and build units inside them, unused this long, or `"none"`.
+Collect managed targets, and build units and incremental state in any target directory mbx builds into, unused this long, or `"none"`.
+
+### `target.max_executable_builds`
+
+- **Type:** `string`
+- **Default:** `1`
+- **Set with:** `MBX_TARGET_MAX_EXECUTABLE_BUILDS`
+
+Builds of each test binary, example, benchmark, and program a target directory keeps, or `"none"`.
+
+A change to a package's features, profile, or dependencies links these again under a new hash and leaves the previous build behind. Collection keeps this many of the most recently used and removes the others once no build has used them for a day. Needs Cargo 1.100 or later and a filesystem that records access times.
 
 ### `target.max_size`
 
@@ -721,6 +880,16 @@ Collect managed targets, and build units inside them, unused this long, or `"non
 Size budget for managed targets, or `"none"`.
 
 Over budget, mbx collects inactive managed targets least recently used first. Use `target.keep` to protect specific checkouts.
+
+### `target.prune_outdated_dependencies`
+
+- **Type:** `bool`
+- **Default:** `true`
+- **Set with:** `MBX_TARGET_PRUNE_OUTDATED_DEPENDENCIES`
+
+Remove units of dependency versions a managed target's `Cargo.lock` no longer lists, and the units built against them, without waiting for `target.max_age`.
+
+Applies once builds through mbx have succeeded with the lockfile as it is for a day, to units untouched for a day, plus a day of slack for access times. Needs Cargo 1.100 or later.
 
 ### `target.root`
 
@@ -739,7 +908,7 @@ A relative path resolves under `cache_dir`. Changing it moves each checkout's ma
 - **Default:** `true`
 - **Set with:** `MBX_TARGET_SEED`
 
-Copy registry build units from another checkout's managed target into a profile this checkout has not built yet (Cargo 1.100 or later).
+Copy registry build units (Cargo 1.100 or later) and Cargo's record of the compiler's probe answers from another checkout's managed target into a profile this checkout has not built yet.
 
 ### `target.views`
 
@@ -765,3 +934,13 @@ Compile and consult the cache, then compare outputs.
 - **Set with:** `MBX_VERIFY_SAMPLE_RATE`
 
 Percentage of compilation identities to verify (0–100), selected deterministically.
+
+### `wrap_existing_wrapper`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_WRAP_EXISTING_WRAPPER`
+
+Cache inside a `rustc-wrapper` the project already sets.
+
+By default mbx defers to a wrapper that is already configured (`build.rustc-wrapper`, `RUSTC_WRAPPER`, or `CARGO_BUILD_RUSTC_WRAPPER`), because it may do more than cache, and that build is not cached. With this on, Cargo still runs mbx's shim, and the shim runs `<your wrapper> <mbx shim> <rustc> <arguments>`: your wrapper keeps its place (a lock or build slot it holds stays held while mbx restores or compiles) and the compilation is cached inside it. The wrapper must run its first argument with the remaining ones, as `RUSTC_WRAPPER` programs do. It also runs for the compiler queries Cargo makes, and a cache hit still passes through it. This may also be set in workspace `.mbx.toml`; the environment variable wins.

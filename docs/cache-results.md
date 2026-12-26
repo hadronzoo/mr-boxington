@@ -113,8 +113,8 @@ the explanation.
 Actionable bypasses carry their remediation with the reason that produced
 them, and `mbx explain` prints it in place of the category's general guidance.
 For example, links rejected because of `split-debuginfo=packed` point to the
-active Cargo profile or `RUSTFLAGS`, while C compilations affected by `CPATH`
-name the environment variable to unset.
+active Cargo profile or `RUSTFLAGS`, while C compilations affected by
+`COMPILER_PATH` name the environment variable to unset.
 
 `mbx explain --last` counts each recorded bypass by cause and does not keep the
 option or variable behind it. When a recorded build has bypasses beyond Cargo's
@@ -124,11 +124,30 @@ which names them. That command explains only compilations that run, so run
 `--target-dir`, which `mbx clean` does not remove. A restored build script runs
 no C compiler, so set `MBX_BUILD_SCRIPT_EXECUTION=0` to see C compilation
 bypasses. Build-script bypasses are not part of that detail. For `cc-unsupported-environment`, `explain --last`
-also lists which of `CPATH`, `COMPILER_PATH`, `C_INCLUDE_PATH`,
-`CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `GCC_EXEC_PREFIX`,
-`DEPENDENCIES_OUTPUT`, and `SUNPRO_DEPENDENCIES` are set in the current
-environment, plus `CL` and `_CL_` on Windows, which only MSVC reads.
-`LIBRARY_PATH` affects only linking and does not bypass C compilations.
+also lists which of `COMPILER_PATH`, `GCC_EXEC_PREFIX`, `DEPENDENCIES_OUTPUT`,
+and `SUNPRO_DEPENDENCIES` are set in the current environment, plus `CL` and
+`_CL_` on Windows, which only MSVC reads. `LIBRARY_PATH` affects only linking
+and does not bypass C compilations.
+
+The header search variables `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`,
+and `OBJC_INCLUDE_PATH` do not bypass either. mbx treats the directories they
+list as it treats directories given with `-I`: they are part of the cache key
+in the order listed and as they are spelled, and a header that appears later
+in one of them outside the system roots is a miss. System roots such as
+`/usr/local/include` are
+[exempt from that check](/limits#shadowing-is-modeled-by-name-not-by-content),
+wherever they are named. Apple's `/usr/bin/git` and `/usr/bin/python3` set
+`CPATH=/usr/local/include` for everything they start, so a build run from a
+git hook is cached like one run from a terminal, under a key of its own.
+
+Two kinds of listed directory still bypass. One outside the workspace, the
+target directory, Cargo's and rustup's homes, your home directory and the
+system include directories is reported as `cc-unmapped-absolute-path`, as the
+same directory given with `-I` is. One reached through `..`, such as
+`vendor/../include`, is reported as `cc-unsupported-environment`, and so is a
+value that is not UTF-8; `explain --last` lists the variable while its value
+is one of these, and names all four as possible causes when nothing in the
+current environment accounts for the bypass.
 
 `mbx explain` also reports cacheability problems that prevent a compilation
 from reaching mbx at all. If `CC`, `CXX`, `HOST_CC`, or `HOST_CXX` was already
@@ -141,9 +160,21 @@ not bypass counts, because mbx never observed the compiler invocations.
 mbx compiles a crate with private incremental state, through
 [learned incremental reuse](/incremental#learned-incremental-reuse) or
 [eager incremental reuse](/incremental#eager-incremental-reuse). The result
-never enters the shared cache. The short summary counts these compilations as
+never enters the shared cache, except a local build's
+[first compilation of a workspace crate](/incremental#state-from-the-first-build),
+which is stored and counted as any stored compilation is: as a [miss](#miss),
+or as [not looked up](#could-not-look-up) when mbx had nothing to derive its
+key from, as on a cold build. The short summary counts the others as
 `incremental`, and the full summary says how many
 `kept their own incremental state, so they were not stored`.
+
+Under the [`shared_incremental` setting](/incremental#carry-state-in-the-cache),
+which is on by default in CI, mbx stores these results with the state they
+were compiled with, under keys of their own, and counts them as misses rather
+than as `incremental`. The CI and full summaries add an
+`incremental state:` line saying how many compilations started from the state
+this checkout kept, how many from fetched state, how many started empty, and
+how many units were packed.
 
 Whether these compilations also appear in another count depends on whether
 mbx looked them up:
@@ -182,6 +213,30 @@ The warnings mbx prints as the build runs say what failed. The count also
 appears as `remote_failures` in the
 [JSON build report](#json-build-report) (`MBX_STATS_REPORT`), so CI can alert
 on a cache that has quietly stopped serving.
+
+A remote that stops accepting connections is not asked again for every
+compilation. After three failed connections in a row mbx reports the remote
+unreachable once, skips lookups and uploads until it answers again, and counts
+what it skipped instead of counting each as a failure. The requests that were
+sent and failed, including the ones that found the outage, still count as
+failures. The short summary includes the skipped count inline as
+`skipped while the remote was unreachable`; the full summary explains it:
+
+```text
+mbx[cache]: the remote cache was unreachable; 3578 lookups and uploads were skipped while it was, and this build ran without them
+```
+
+The count appears as `remote_skipped` in the JSON build report. A CI alert for
+a cache that has stopped serving should read both `remote_failures` and
+`remote_skipped`. See
+[An unreachable remote](/remote-cache#an-unreachable-remote) for how mbx
+decides and when it resumes.
+
+A bucket or server that expires objects can drop a blob before a result that
+names it. mbx runs that work again without a warning for each compilation, and
+counts the missing blobs: `blobs gone from the remote` in the short summary and
+`remote_absent_blobs` in the JSON build report. See
+[Expiring objects](/remote-cache#expiring-objects).
 
 ## Interpret the hit rate {#reading-the-hit-rate}
 
@@ -226,7 +281,13 @@ MBX_STATS_REPORT=mbx-report.json mbx build
 
 mbx writes the report even with `MBX_SUMMARY=off`. It includes the counts this
 page describes, such as `hits`, `misses`, `unconsulted`,
-`incremental_compilations`, `bypasses`, and `remote_failures`.
+`incremental_compilations`, `bypasses`, `remote_failures`, and
+`remote_skipped`. The `shared_state_*` fields record what
+[carrying incremental state in the cache](/incremental#incremental-counts-in-the-build-summary)
+fetched, unpacked, and packed, and are zero for a build that did none of it.
+`private_state_existing_compilations` and `private_state_cold_compilations`
+count the compilations that started from the state this checkout kept and
+those that started with none.
 Check its `version` field before parsing it; see
 [JSON output is versioned](/stability#json-output-is-versioned).
 
@@ -262,10 +323,17 @@ The usual causes, roughly in the order they show up:
 
   Run [`mbx analyze`](/analyze) to group either outcome by cause, such as a
   changed toolchain or changed compiler arguments. Run `mbx explain --last` to
-  replay the most recent recorded build. For each missed crate, it lists the
-  key details and inputs that changed since this checkout's most recent earlier
-  recording of that compilation. When this checkout has none, it compares with
-  the most recent recording from another checkout of the same project.
+  replay the most recent recorded build. For each crate that missed, and each
+  crate that was not looked up because no prediction named its key but has an
+  earlier recording, it names the build it compares with and lists the key details and inputs that changed
+  since that build's recording of the same compilation. It uses this
+  checkout's most recent earlier recording, or, when this checkout has none,
+  the most recent one from another checkout of the same project. A crate that
+  skipped the lookup for another reason, such as
+  [incremental state](/incremental) it keeps or shares, is left out; `mbx
+  analyze` accounts for those. To choose the
+  build yourself, such as the one CI recorded for your default branch, see
+  [Compare with another build](#compare-builds).
   [Session history](/tui#recording) stores hashes, not source contents or
   environment values.
 - Build-script output differs. mbx can share Rust compilations that read
@@ -286,6 +354,59 @@ The usual causes, roughly in the order they show up:
   With a remote cache configured, check the [remote failure](#remote-failure)
   count too: a remote that is failing every request reports the same zeros as
   one that is empty.
+
+## Compare with another build {#compare-builds}
+
+`mbx explain --last` picks the build it compares with. Name one instead with
+`--against`, which takes a session ID, a session file, or a directory of
+session files. Each crate is compared with the newest recording of the same
+compilation among them, whichever checkout or machine recorded it:
+
+```sh
+mbx explain --last --against 1797263701679-4035775-uqeh   # a build in this store
+mbx explain --last --against ./main-sessions              # files copied from CI
+```
+
+Session files live in `$(mbx cache dir)/sessions/v1`, one `<id>.jsonl` per
+build. `mbx explain --last` prints the ID of the build it explains and of each
+build it compares with. `--build` explains a recorded build other than this
+workspace's newest, so two copied builds can be compared from any directory:
+
+```sh
+mbx explain --build ./pr/1797264304842-464220-sk6c.jsonl --against ./main-sessions
+```
+
+After a build with features that no earlier build used, the crates it
+compiled were not looked up, and the report compares them with the last
+build:
+
+```text
+compared with build 1797264661879-753431-eg9i: cargo build --release
+
+crates compiled without a cache lookup
+  mbx had no key to look up for these, usually because no earlier build predicted one for these arguments; each is compared with the last recording of the same compilation
+
+engine
+  key details changed since the last recording:
+    - argument --cfg (a Cargo feature or a --cfg flag)
+  Cargo's hash for this unit moved as a result: --out-dir, -C extra-filename and -C metadata
+```
+
+Cargo derives a unit's `-C metadata`, its file names, its output directory, and
+the paths of the artifacts it reads from the hashes of the unit and its
+dependencies. The report lists those arguments as a consequence. When nothing
+else changed, it says only Cargo's hash moved: the profile, features,
+`RUSTFLAGS`, toolchain, or dependencies differ, even where mbx leaves the
+value itself out of the key.
+
+Session files name the workspace path, the Cargo commands, and the crates,
+with hashes of their key details and inputs. mbx writes no source contents or
+environment values into them, but each command is recorded as it was run, so
+an argument that holds a secret, such as a token a shell expanded into the
+command line, is saved with it. Check the recorded commands before you share
+session files outside the machine or job that wrote them. To compare a pull request with your default branch in
+GitHub Actions, see
+[Explain misses against the default branch](/github-action#explain-misses).
 
 ## Watch a build live {#watching-a-build-instead}
 

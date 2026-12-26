@@ -243,33 +243,39 @@ fn cargo_jobs_follow_cargo_cli_and_environment_precedence() {
     };
 
     assert_eq!(
-        cargo_job_limit_with(&args(&["build"]), Some("3"), 12),
+        cargo_job_limit_with(&args(&["build", "-j-1", "-j3"]), Some("-2"), || {
+            panic!("a fixed job limit must not probe CPU availability")
+        }),
         Some(3)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "-j4"]), Some("3"), 12),
+        cargo_job_limit_with(&args(&["build"]), Some("3"), || 12),
+        Some(3)
+    );
+    assert_eq!(
+        cargo_job_limit_with(&args(&["build", "-j4"]), Some("3"), || 12),
         Some(4)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "--jobs=-2"]), None, 12),
+        cargo_job_limit_with(&args(&["build", "--jobs=-2"]), None, || 12),
         Some(10)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "-j", "2"]), Some("7"), 12),
+        cargo_job_limit_with(&args(&["build", "-j", "2"]), Some("7"), || 12),
         Some(2)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "-j1", "-j", "5"]), None, 12),
+        cargo_job_limit_with(&args(&["build", "-j1", "-j", "5"]), None, || 12),
         Some(5),
         "Cargo's last occurrence wins"
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "--jobs", "default"]), Some("2"), 12),
+        cargo_job_limit_with(&args(&["build", "--jobs", "default"]), Some("2"), || 12),
         None,
         "default resets an environment limit"
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["test", "--", "-j1"]), Some("6"), 12),
+        cargo_job_limit_with(&args(&["test", "--", "-j1"]), Some("6"), || 12),
         Some(6),
         "test-harness arguments are not Cargo options"
     );
@@ -292,17 +298,17 @@ fn nextest_test_threads_are_not_cargo_jobs() {
         &["nextest", "run", "--test-threads", "4"],
     ] {
         assert_eq!(
-            cargo_job_limit_with(&args(threads), Some("3"), 12),
+            cargo_job_limit_with(&args(threads), Some("3"), || 12),
             Some(3),
             "{threads:?} sets nextest's test threads, not Cargo's jobs"
         );
-        assert_eq!(cargo_job_limit_with(&args(threads), None, 12), None);
+        assert_eq!(cargo_job_limit_with(&args(threads), None, || 12), None);
     }
     assert_eq!(
         cargo_job_limit_with(
             &args(&["nextest", "run", "--build-jobs", "2"]),
             Some("3"),
-            12
+            || 12
         ),
         Some(2)
     );
@@ -310,7 +316,7 @@ fn nextest_test_threads_are_not_cargo_jobs() {
         cargo_job_limit_with(
             &args(&["nextest", "run", "--build-jobs=-2", "-j", "1"]),
             None,
-            12
+            || 12
         ),
         Some(10)
     );
@@ -318,7 +324,7 @@ fn nextest_test_threads_are_not_cargo_jobs() {
         cargo_job_limit_with(
             &args(&["nextest", "run", "--", "--build-jobs", "2"]),
             None,
-            12
+            || 12
         ),
         None,
         "test-harness arguments are not nextest options"
@@ -350,14 +356,18 @@ fn the_first_run_notice_states_the_resolved_caps() {
     let retention = RetentionSettings {
         target_max_bytes: Some(25 * 1024 * 1024 * 1024),
         target_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
+        target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
         incremental_max_bytes: Some(20 * 1024 * 1024 * 1024),
         incremental_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
+        build_server_max_bytes: None,
         events_max_age: Some(std::time::Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
         max_total_bytes: None,
         target_precedence: Default::default(),
         min_free: None,
+        max_growth_bytes: None,
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -378,15 +388,19 @@ fn the_first_run_notice_omits_limits_that_are_off() {
     let config = managed_target_config(directory.path());
     let retention = RetentionSettings {
         target_max_bytes: None,
+        target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,
+        build_server_max_bytes: None,
         events_max_age: Some(std::time::Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
         max_total_bytes: None,
         target_precedence: Default::default(),
         min_free: None,
+        max_growth_bytes: None,
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -481,14 +495,20 @@ pub(super) fn managed_target_config(root: &Path) -> Config {
         verify_sample_rate: 0,
         incremental: false,
         eager_incremental: false,
+        shared_incremental: None,
+        shared_incremental_any_path: false,
+        compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
+        store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
         events: false,
         cc: false,
         cc_store_path_specific: true,
         forward_compiler_notifications: true,
+        wrap_existing_wrapper: false,
         remote: Default::default(),
         http: Default::default(),
         gc: Default::default(),
@@ -532,7 +552,7 @@ fn rust_analyzer_target_is_a_child_of_the_managed_view() {
     );
     assert!(managed.starts_with(&config.target.root));
     assert_eq!(placement.touch_path, workspace.join("target"));
-    assert_eq!(crate::target::stats(&config.target.root).unwrap().views, 1);
+    assert_eq!(crate::target::stats(&config.target.root).unwrap().views, 0);
 }
 
 #[test]
@@ -649,14 +669,7 @@ fn lane(
     placement: &TargetViewPlacement,
     arguments: &[String],
 ) -> Option<PathBuf> {
-    check_lane(
-        config,
-        roots,
-        placement,
-        std::ffi::OsStr::new("cargo"),
-        working_dir,
-        arguments,
-    )
+    check_lane(config, roots, placement, working_dir, arguments)
 }
 
 fn arguments(arguments: &[&str]) -> Vec<String> {
@@ -1056,6 +1069,88 @@ fn target_placement_without_a_lease_leaves_cargos_directory_alone() {
 }
 
 #[test]
+fn a_command_left_to_cargo_leases_a_named_target_directory_beside_its_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = managed_target_config(directory.path());
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut roots = Roots {
+        workspace_members: None,
+        workspace_root: workspace.clone(),
+        target_dir: workspace.join("target"),
+        build_dir: None,
+        target_dir_requested: false,
+    };
+    // An earlier build placed the default target directory as a view.
+    let placed = place_target_view(
+        &config,
+        &roots,
+        Some(&crate::target::ViewLease::acquire(&config.target.root, &workspace).unwrap()),
+    );
+    assert!(placed.directory.is_some());
+    assert!(crate::target::is_recorded(&config.target.root, &workspace));
+
+    // This command names a directory of its own, which collection cleans
+    // once a wrapped build has recorded it.
+    roots.target_dir = directory.path().join("shared-target");
+    roots.target_dir_requested = true;
+    let (view, plain) = passthrough_leases(&config, &roots);
+
+    assert!(view.is_some(), "the view the checkout still has");
+    assert!(
+        plain.is_some(),
+        "and the directory Cargo writes to in this command"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_left_to_cargo_that_builds_into_its_view_holds_the_view_lease_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = managed_target_config(directory.path());
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let roots = Roots {
+        workspace_members: None,
+        workspace_root: workspace.clone(),
+        target_dir: workspace.join("target"),
+        build_dir: None,
+        target_dir_requested: false,
+    };
+    let placed = place_target_view(
+        &config,
+        &roots,
+        Some(&crate::target::ViewLease::acquire(&config.target.root, &workspace).unwrap()),
+    );
+    assert!(placed.directory.is_some());
+
+    let (view, plain) = passthrough_leases(&config, &roots);
+
+    assert!(view.is_some());
+    assert!(plain.is_none(), "the link has no lease of its own");
+}
+
+#[test]
+fn a_command_left_to_cargo_without_a_view_leases_its_target_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = managed_target_config(directory.path());
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let roots = Roots {
+        workspace_members: None,
+        workspace_root: workspace,
+        target_dir: directory.path().join("shared-target"),
+        build_dir: None,
+        target_dir_requested: true,
+    };
+
+    let (view, plain) = passthrough_leases(&config, &roots);
+
+    assert!(view.is_none(), "a checkout that never had a view gets none");
+    assert!(plain.is_some());
+}
+
+#[test]
 fn resolves_only_a_rustup_toolchain_cargos_sibling_compiler() {
     let directory = tempfile::tempdir().unwrap();
     let bin = directory.path().join("toolchains/custom-toolchain/bin");
@@ -1261,4 +1356,114 @@ fn cargo_fix_gets_the_shim_as_its_workspace_wrapper_too() {
     let mut environment = session(&[("MBX_PREVIOUS_RUSTC_WRAPPER", "/sccache")]);
     run(&["fix"], &mut environment);
     assert!(!environment.contains_key("RUSTC_WORKSPACE_WRAPPER"));
+}
+
+#[test]
+fn configured_build_targets_follow_cargo_install_configuration() {
+    // `CARGO_BUILD_TARGET` outranks `build.target`, so check in a child
+    // that does not inherit one.
+    const CHILD: &str = "MBX_TEST_CONFIGURED_BUILD_TARGET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::cargo_tests::configured_build_targets_follow_cargo_install_configuration",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("CARGO_BUILD_TARGET")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let cargo_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(checkout.path().join(".cargo")).unwrap();
+    std::fs::write(
+        checkout.path().join(".cargo/config.toml"),
+        "[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+    )
+    .unwrap();
+    let environment = std::collections::BTreeMap::from([(
+        "CARGO_HOME".to_owned(),
+        cargo_home.path().display().to_string(),
+    )]);
+    let targets = |arguments: &[&str]| {
+        let arguments = arguments
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect::<Vec<_>>();
+        cargo::configured_build_targets_with(checkout.path(), &arguments, &environment)
+    };
+
+    assert_eq!(targets(&["build"]), ["wasm32-unknown-unknown"]);
+    assert_eq!(
+        targets(&["install", "--path", "."]),
+        ["wasm32-unknown-unknown"]
+    );
+    // A registry install reads only `CARGO_HOME`, not the caller's checkout.
+    assert!(targets(&["install", "ripgrep"]).is_empty());
+}
+
+#[test]
+fn an_alias_that_names_another_workspace_or_target_moves_the_build() {
+    let arguments = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for expanded in [
+        "check --target-dir elsewhere",
+        "check --target-dir=elsewhere",
+        "build --manifest-path ../other/Cargo.toml",
+        "-C ../other build",
+        "build --config build.target-dir='elsewhere'",
+    ] {
+        assert!(
+            moves_the_build(&arguments("alias"), &arguments(expanded)),
+            "{expanded}"
+        );
+    }
+    assert!(!moves_the_build(
+        &arguments("nt"),
+        &arguments("nextest run")
+    ));
+    // Typed options were already part of resolving where the build goes, and
+    // a program's own arguments are not Cargo's.
+    let typed = arguments("build --manifest-path app/Cargo.toml");
+    assert!(!moves_the_build(&typed, &typed));
+    assert!(!moves_the_build(
+        &arguments("r"),
+        &arguments("run -- --config app.toml")
+    ));
+}
+
+#[test]
+fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
+    let compiles = |arguments: &str| {
+        super::cargo::compiles(&arguments.split(' ').map(str::to_string).collect::<Vec<_>>())
+    };
+    for builds in [
+        "nextest run",
+        "nextest --color always r",
+        "nextest list",
+        "nextest archive --archive-file tests.tar.zst",
+        "nextest run -- --archive-file",
+    ] {
+        assert!(compiles(builds), "{builds}");
+    }
+    for reuses_or_builds_nothing in [
+        "nextest run --archive-file tests.tar.zst",
+        "nextest run --archive-file=tests.tar.zst",
+        "nextest list --binaries-metadata binaries.json",
+        "nextest show-config test-groups",
+        "nextest store list",
+        "nextest self update",
+    ] {
+        assert!(
+            !compiles(reuses_or_builds_nothing),
+            "{reuses_or_builds_nothing}"
+        );
+    }
 }

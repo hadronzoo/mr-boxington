@@ -136,7 +136,7 @@ impl TestRunner {
             SHIM,
             crate::session::ShimLink::Tracking,
         )?;
-        let reservation = RunReservation::start(config, arguments, directory);
+        let reservation = RunReservation::start(config, arguments, workspace_root, directory);
         Ok(Some(Self {
             keys,
             runners,
@@ -171,12 +171,15 @@ impl TestRunner {
             project: self.project.clone(),
         };
         environment.insert(RUNNERS.into(), serde_json::to_string(&overlay)?);
-        if let Some(reservation) = &self.reservation {
-            environment.insert(
-                RUN_DIR.into(),
-                reservation.dir.to_string_lossy().into_owned(),
-            );
-        }
+        // Stated even when empty, so a run without a reservation never
+        // inherits an outer run's and posts its listings there.
+        environment.insert(
+            RUN_DIR.into(),
+            self.reservation
+                .as_ref()
+                .map(|reservation| reservation.dir.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         Ok(())
     }
 }
@@ -197,20 +200,29 @@ struct RunReservation {
 
 impl RunReservation {
     /// `None` unless this is `cargo nextest run` with a pool to draw from.
-    fn start(config: &crate::config::Config, arguments: &[String], session: &Path) -> Option<Self> {
-        if !is_nextest_run(arguments) {
+    ///
+    /// Inside an enclosing reservation the run takes nothing: that lease
+    /// already pays for its tests, and asking the pool again would wait for
+    /// capacity the enclosing reservation holds.
+    fn start(
+        config: &crate::config::Config,
+        arguments: &[String],
+        workspace_root: &Path,
+        session: &Path,
+    ) -> Option<Self> {
+        if !is_nextest_run(arguments) || crate::scheduler::covered_by_enclosing_reservation() {
             return None;
         }
         let pool = crate::scheduler::reservation_pool(config, config.scheduler.priority)?;
         let dir = session.join("nextest-run");
         std::fs::create_dir_all(&dir).ok()?;
-        let threads = nextest_test_threads(
+        let cpus = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+        let threads = super::nextest_width::test_threads(
             arguments,
-            std::env::var("NEXTEST_TEST_THREADS").ok().as_deref(),
-        )
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, |count| count.get() as u64)
-        });
+            &super::nextest_width::Environment::current(),
+            workspace_root,
+            cpus,
+        );
         // Held for as long as the thread can still answer, so a shim waiting
         // for it can tell when no answer is coming.
         let mut alive = fslock::LockFile::open(&dir.join(RUN_ALIVE)).ok()?;
@@ -253,16 +265,20 @@ fn hold_run_reservation(
     };
     let (weight, memory) = pool.nextest_run_reservation(&binary, threads);
     let (admitted, wait) = std::sync::mpsc::channel::<()>();
-    let notice = std::thread::spawn(move || {
-        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(WAIT_NOTICE) {
-            eprintln!(
-                "mbx: waiting for machine-wide scheduler capacity before running tests; nextest does not time this wait"
-            );
-        }
+    let permit = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(WAIT_NOTICE)
+            {
+                eprintln!(
+                    "mbx: waiting for machine-wide scheduler capacity before running tests; nextest does not time this wait{}",
+                    held_by(pool)
+                );
+            }
+        });
+        let permit = pool.reserve(Some(weight), memory);
+        drop(admitted);
+        permit
     });
-    let permit = pool.reserve(Some(weight), memory);
-    drop(admitted);
-    let _ = notice.join();
     let outcome = match &permit {
         Ok(_) if !stop.load(SeqCst) => RUN_GRANTED,
         _ => RUN_DECLINED,
@@ -278,11 +294,79 @@ fn hold_run_reservation(
     // back rather than hold it until the command ends. A shim still waiting
     // sees the lock go and runs its tests unreserved.
     if outcome == RUN_GRANTED && published {
+        // Only Linux tests follow their own cores, so elsewhere what they
+        // hold never falls and the run keeps its reservation. Windows also
+        // refuses a write to a lease file another handle has locked.
+        let mut following = permit
+            .as_ref()
+            .ok()
+            .filter(|_| cfg!(target_os = "linux"))
+            .and_then(|permit| Some((permit, permit.granted_cpu()?)))
+            .map(|(permit, granted)| RunFollower {
+                permit,
+                slice: pool.within_reservation(
+                    dir.join("pool"),
+                    weight,
+                    memory.filter(|memory| *memory > 0),
+                ),
+                follower: crate::elastic::Follower::new(granted),
+                tests_started: false,
+            });
+        let mut sampled = std::time::Instant::now();
         while !stop.load(SeqCst) {
             std::thread::sleep(RUN_POLL);
+            if sampled.elapsed() >= crate::elastic::INTERVAL {
+                sampled = std::time::Instant::now();
+                if following.as_mut().is_some_and(|run| !run.sample()) {
+                    following = None;
+                }
+            }
         }
     }
     drop(permit);
+}
+
+/// A run's reservation, charged for what its tests hold or wait for.
+///
+/// Its tests each follow the cores they keep busy, and the run follows their
+/// total. Near the end of a run, when fewer tests are left than it runs at
+/// once, the cores the finished ones held go back to the machine. Nothing is
+/// given back before the first test starts, while nextest is still listing.
+struct RunFollower<'a> {
+    permit: &'a crate::scheduler::Permit,
+    /// The pool the run's tests draw from, as their shims build it.
+    slice: crate::scheduler::Pool,
+    follower: crate::elastic::Follower,
+    tests_started: bool,
+}
+
+impl RunFollower<'_> {
+    /// Charge the reservation for what its tests use now. `false` once it
+    /// cannot be charged, which leaves it at its last charge.
+    fn sample(&mut self) -> bool {
+        let demand = match self.slice.demand() {
+            Ok(demand) => demand,
+            Err(error) => {
+                log::debug!("this run's reservation keeps its cores: {error:#}");
+                return false;
+            }
+        };
+        self.tests_started |= demand > 0;
+        if !self.tests_started {
+            return true;
+        }
+        let observed = self.follower.observe(demand as f64);
+        match observed.or_else(|| self.follower.renewal()) {
+            Some(charge) => match self.permit.charge_cpu(charge) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::debug!("this run's reservation keeps its cores: {error:#}");
+                    false
+                }
+            },
+            None => true,
+        }
+    }
 }
 
 /// Wait, while nextest lists tests and times nothing, until the run's
@@ -344,28 +428,6 @@ fn is_nextest_run(arguments: &[String]) -> bool {
         }
     }
     false
-}
-
-/// The number of tests nextest runs at once, when the command line or
-/// environment says. Its own default, one per CPU, is left to the caller.
-fn nextest_test_threads(arguments: &[String], environment: Option<&str>) -> Option<u64> {
-    let mut stated = None;
-    let mut arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_str() != "--")
-        .map(String::as_str);
-    while let Some(argument) = arguments.next() {
-        let value = match argument {
-            "--test-threads" | "-j" => arguments.next(),
-            _ => argument
-                .strip_prefix("--test-threads=")
-                .or_else(|| argument.strip_prefix("-j").filter(|rest| !rest.is_empty())),
-        };
-        if let Some(value) = value {
-            stated = value.parse().ok();
-        }
-    }
-    stated.or_else(|| environment?.parse().ok())
 }
 
 /// Whether a Cargo command line runs test binaries mbx can wrap.
@@ -473,7 +535,9 @@ pub fn dispatch() -> Option<ExitCode> {
             });
         // nextest does not time a listing, so the wait for the run's
         // reservation belongs here rather than in a test's own clock.
-        let run_dir = std::env::var_os(RUN_DIR).map(PathBuf::from);
+        let run_dir = std::env::var_os(RUN_DIR)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
         if nextest_phase.as_deref() == Some("list")
             && let Some(dir) = &run_dir
             && let Some(binary) = nextest_binary(
@@ -503,13 +567,17 @@ pub fn dispatch() -> Option<ExitCode> {
                 } else if nextest_identity.is_some() {
                     admit_nextest(pool, demand, "machine-wide scheduler capacity")
                 } else {
-                    pool.admit(demand)
+                    admit_test(pool, demand)
                 }?;
                 Some((demand, permit))
             });
         let started = std::time::Instant::now();
         let status = command
-            .status()
+            .spawn()
+            .and_then(|child| {
+                crate::scheduler::measure_child(&child);
+                wait_following(child, permit.as_ref().map(|(_, permit)| permit))
+            })
             .wrap_err_with(|| format!("failed to run {}", Path::new(&executable).display()))?;
         let wall = started.elapsed();
         if let Some((demand, permit)) = permit {
@@ -731,21 +799,24 @@ fn admit_nextest(
     demand: &crate::scheduler::Demand,
     capacity: &str,
 ) -> Option<crate::scheduler::Permit> {
-    let capacity = capacity.to_owned();
     let (admitted, wait) = std::sync::mpsc::channel::<()>();
-    let notice = std::thread::spawn(move || {
-        // Admission ends the wait by dropping the sender, which disconnects.
-        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(WAIT_NOTICE) {
-            eprintln!(
-                "mbx: waiting for {capacity} before starting this test; nextest counts this wait toward its slow-timeout"
-            );
-        }
-    });
     let started = std::time::Instant::now();
-    let permit = pool.admit(demand);
+    let permit = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Admission ends the wait by dropping the sender, which disconnects.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(WAIT_NOTICE)
+            {
+                eprintln!(
+                    "mbx: waiting for {capacity} before starting this test; nextest counts this wait toward its slow-timeout{}",
+                    held_by(pool)
+                );
+            }
+        });
+        let permit = pool.admit(demand);
+        drop(admitted);
+        permit
+    });
     let waited = started.elapsed();
-    drop(admitted);
-    let _ = notice.join();
     if permit.is_some() && waited >= WAIT_NOTICE {
         eprintln!(
             "mbx: test started after waiting {:.1}s for scheduler capacity",
@@ -753,6 +824,94 @@ fn admit_nextest(
         );
     }
     permit
+}
+
+/// How long a Cargo test binary waits for permits before saying who holds
+/// them. Longer than nextest's notice, because nothing times this wait.
+const TEST_WAIT_NOTICE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Admit one Cargo test binary. Once it has waited `TEST_WAIT_NOTICE`, say on
+/// stderr who holds the pool, so a suite that seems stuck after Cargo prints
+/// its `Running` line says what it is waiting for.
+fn admit_test(
+    pool: &crate::scheduler::Pool,
+    demand: &crate::scheduler::Demand,
+) -> Option<crate::scheduler::Permit> {
+    let (admitted, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(TEST_WAIT_NOTICE)
+            {
+                eprintln!(
+                    "mbx: this test binary has waited {}s for scheduler capacity{}",
+                    TEST_WAIT_NOTICE.as_secs(),
+                    held_by(pool)
+                );
+            }
+        });
+        let permit = pool.admit(demand);
+        drop(admitted);
+        permit
+    })
+}
+
+/// `"; held by ..."` naming the pool's busiest holders, or nothing when the
+/// pool cannot be read.
+fn held_by(pool: &crate::scheduler::Pool) -> String {
+    match pool.holders() {
+        Ok(holders) if !holders.is_empty() => format!("; held by {}", describe_holders(&holders)),
+        _ => String::new(),
+    }
+}
+
+/// The first few holders by name and cores, then how many more there are.
+fn describe_holders(holders: &[crate::scheduler::Holder]) -> String {
+    const SHOWN: usize = 4;
+    let mut parts: Vec<String> = holders
+        .iter()
+        .take(SHOWN)
+        .map(|holder| {
+            let cores = match holder.cpu {
+                1 => "1 core".to_owned(),
+                cpu => format!("{cpu} cores"),
+            };
+            match (holder.name.as_deref(), holder.leases) {
+                (Some(name), 1) => format!("{name} ({cores})"),
+                (Some(name), leases) => format!("{name} ({leases} at once, {cores})"),
+                (None, 1) => format!("a reservation ({cores})"),
+                (None, leases) => format!("{leases} reservations ({cores})"),
+            }
+        })
+        .collect();
+    if holders.len() > SHOWN {
+        parts.push(format!("{} more", holders.len() - SHOWN));
+    }
+    parts.join(", ")
+}
+
+/// Wait for a test binary to exit. On Linux, keep its permit charged for the
+/// cores it and the processes it starts keep busy meanwhile; see
+/// `crate::elastic`.
+fn wait_following(
+    mut child: std::process::Child,
+    permit: Option<&crate::scheduler::Permit>,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "linux")]
+    if let Some(permit) = permit {
+        let pid = child.id();
+        let (finished, done) = std::sync::mpsc::channel::<()>();
+        return std::thread::scope(|scope| {
+            scope.spawn(move || {
+                crate::elastic::follow(permit, || crate::elastic::tree_cpu(pid), &done);
+            });
+            let status = child.wait();
+            drop(finished);
+            status
+        });
+    }
+    let _ = permit;
+    child.wait()
 }
 
 #[cfg(test)]
@@ -765,6 +924,27 @@ mod tests {
 
     fn os(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_wait_notice_names_the_busiest_holders() {
+        use crate::scheduler::Holder;
+        let holder = |name: Option<&str>, cpu, leases| Holder {
+            name: name.map(str::to_owned),
+            cpu,
+            leases,
+        };
+        assert_eq!(
+            describe_holders(&[
+                holder(Some("app [test]"), 8, 1),
+                holder(None, 4, 2),
+                holder(Some("serde"), 3, 3),
+                holder(None, 1, 1),
+                holder(Some("syn"), 1, 1),
+                holder(Some("quote"), 1, 1),
+            ]),
+            "app [test] (8 cores), 2 reservations (4 cores), serde (3 at once, 3 cores), a reservation (1 core), 2 more"
+        );
     }
 
     #[test]
@@ -798,41 +978,6 @@ mod tests {
         assert!(!is_nextest_run(&strings(&["nextest"])));
         assert!(!is_nextest_run(&strings(&["test"])));
         assert!(!is_nextest_run(&strings(&["nextest", "list", "--", "run"])));
-    }
-
-    #[test]
-    fn nextest_test_threads_reads_flags_then_environment() {
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run"]), None),
-            None
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "--test-threads", "4"]), None),
-            Some(4)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "--test-threads=3"]), Some("8")),
-            Some(3)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "-j", "2"]), None),
-            Some(2)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "-j6"]), None),
-            Some(6)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run"]), Some("5")),
-            Some(5)
-        );
-        assert_eq!(
-            nextest_test_threads(
-                &strings(&["nextest", "run", "--", "--test-threads", "9"]),
-                None
-            ),
-            None
-        );
     }
 
     #[test]

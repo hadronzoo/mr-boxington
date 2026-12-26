@@ -1,8 +1,8 @@
 //! Installation and connectivity diagnostics.
 
 use crate::config::Config;
-use crate::policy;
 use eyre::{Context, Result};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -20,6 +20,14 @@ struct Check {
     severity: Severity,
     name: &'static str,
     detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<FailureReason>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureReason {
+    Throttled,
 }
 
 impl Check {
@@ -28,6 +36,7 @@ impl Check {
             severity: Severity::Pass,
             name,
             detail: detail.into(),
+            reason: None,
         }
     }
 
@@ -36,6 +45,7 @@ impl Check {
             severity: Severity::Warn,
             name,
             detail: detail.into(),
+            reason: None,
         }
     }
 
@@ -44,6 +54,7 @@ impl Check {
             severity: Severity::Fail,
             name,
             detail: detail.into(),
+            reason: None,
         }
     }
 
@@ -55,10 +66,34 @@ impl Check {
     /// the report says which of the two this location gets, and says plainly
     /// when it gets neither.
     fn and_then_link(self, cache_dir: &Path, target_dir: &Path, hardlink: bool) -> Self {
+        self.and_then_link_on(cache_dir, target_dir, hardlink, cfg!(windows))
+    }
+
+    /// [`Self::and_then_link`] with the platform passed in, so the Windows
+    /// answer can be tested anywhere.
+    ///
+    /// Windows never hard links a restored output, so a successful link probe
+    /// there says nothing about what a restore does: it copies.
+    fn and_then_link_on(
+        self,
+        cache_dir: &Path,
+        target_dir: &Path,
+        hardlink: bool,
+        windows: bool,
+    ) -> Self {
         if self.severity == Severity::Pass {
             return self;
         }
         let layout = format!("{} -> {}", cache_dir.display(), target_dir.display());
+        if windows {
+            return Check::warn(
+                "restore",
+                format!(
+                    "{layout}: cannot clone, and Windows never hard links restores; every restored byte is copied (the clone probe said: {})",
+                    self.detail
+                ),
+            );
+        }
         if !hardlink {
             return Check::warn(
                 "restore",
@@ -82,18 +117,32 @@ impl Check {
 
 /// Run all diagnostics and fail only when mbx cannot operate as configured.
 pub fn run(config: &Config) -> Result<ExitCode> {
-    run_formatted(config, false, None)
+    run_formatted(
+        config,
+        &crate::config::RetentionSettings::default(),
+        false,
+        None,
+    )
 }
 
+/// Run every check, with the collection settings `retention`.
 pub(crate) fn run_formatted(
     config: &Config,
+    retention: &crate::config::RetentionSettings,
     json: bool,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let checks = runtime.block_on(check(config, toolchain));
+    let mut checks = runtime.block_on(check(config, toolchain));
+    checks.extend(build_server_check(
+        &config.cache_dir,
+        retention.build_server_max_bytes,
+    ));
+    checks.extend(
+        crate::shared_disk::root().and_then(|root| shared_disk_check(&root, config, retention)),
+    );
     render(&checks, json)
 }
 
@@ -135,12 +184,12 @@ fn render(checks: &[Check], json: bool) -> Result<ExitCode> {
 }
 
 pub(crate) fn run_loaded(
-    config: Result<Config>,
+    config: Result<(Config, crate::config::CliSettings)>,
     json: bool,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
     match config {
-        Ok(config) => run_formatted(&config, json, toolchain),
+        Ok((config, settings)) => run_formatted(&config, &settings.retention, json, toolchain),
         Err(error) => render(&[Check::fail("config", format!("{error:#}"))], json),
     }
 }
@@ -165,7 +214,7 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
     if config.target.views {
         checks.push(atime_check(
             &crate::target::views_root(&config.target.root),
-            "unused-unit collection is skipped",
+            "cleanup rules that go by when a unit was last used are skipped",
         ));
     }
     #[cfg(unix)]
@@ -193,17 +242,98 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
     checks
 }
 
+/// How much this machine keeps of what other machines sent it as a build
+/// server, against its budget. Nothing on a machine that has never served.
+fn build_server_check(cache_dir: &Path, budget: Option<u64>) -> Option<Check> {
+    let state = crate::build_server::inputs::state_dir(cache_dir);
+    if !state.is_dir() {
+        return None;
+    }
+    let size = |bytes| bytesize::ByteSize::b(bytes).display().iec().to_string();
+    let Some(stats) = crate::build_server::inputs::stats(&state) else {
+        return Some(Check::warn(
+            "build server",
+            format!(
+                "received inputs under {} could not be listed",
+                state.display()
+            ),
+        ));
+    };
+    let held = format!(
+        "{} received inputs ({}) under {}",
+        stats.remaining_inputs,
+        size(stats.remaining_bytes),
+        state.display()
+    );
+    Some(match budget {
+        Some(budget) if stats.remaining_bytes > budget => Check::warn(
+            "build server",
+            format!(
+                "{held}, past the {} `gc.build_server_max_size` budget; the next compilation served here or `mbx gc` collects them",
+                size(budget)
+            ),
+        ),
+        Some(budget) => Check::pass(
+            "build server",
+            format!(
+                "{held}, within the {} `gc.build_server_max_size` budget",
+                size(budget)
+            ),
+        ),
+        None => Check::pass(
+            "build server",
+            format!("{held}, with no size budget (`gc.build_server_max_size`)"),
+        ),
+    })
+}
+
+/// Other accounts' mbx caches on the disks this one uses, which only those
+/// accounts can collect. Nothing when there are none.
+fn shared_disk_check(
+    root: &Path,
+    config: &Config,
+    retention: &crate::config::RetentionSettings,
+) -> Option<Check> {
+    let mut disks = vec![config.cache_dir.as_path()];
+    if !crate::util::same_disk(&config.cache_dir, &config.target.root) {
+        disks.push(&config.target.root);
+    }
+    let mut neighbors = Vec::new();
+    for disk in &disks {
+        for neighbor in crate::shared_disk::neighbors(root, disk) {
+            if !neighbors.contains(&neighbor) {
+                neighbors.push(neighbor);
+            }
+        }
+    }
+    let named = crate::shared_disk::describe(&neighbors, std::time::SystemTime::now())?;
+    let short = disks.iter().any(|disk| {
+        retention
+            .min_free
+            .zip(crate::util::disk_space(disk))
+            .is_some_and(|(min_free, space)| space.available < min_free.bytes(space.total))
+    });
+    Some(if short {
+        Check::warn(
+            "shared disk",
+            format!(
+                "the disk is under `gc.min_free_size`, and this account's collections cannot free {named}"
+            ),
+        )
+    } else {
+        Check::pass("shared disk", named)
+    })
+}
+
 /// Probe the transport every orchestrated build needs in this environment.
 ///
-/// This uses a fresh temporary directory just like a real session. Sandboxes
-/// can permit both creating the directory and opening an AF_UNIX socket while
-/// still rejecting `bind`, so no filesystem-only check can answer this.
+/// This creates its directory exactly as a real session does, so the socket
+/// path it binds has the same length. Sandboxes can permit both creating the
+/// directory and opening an AF_UNIX socket while still rejecting `bind`, so no
+/// filesystem-only check can answer this.
 #[cfg(unix)]
 fn session_check() -> Check {
-    let directory = match tempfile::Builder::new()
-        .prefix("mbx-session-probe-")
-        .tempdir()
-    {
+    let directory = match crate::session::create_session_dir() {
         Ok(directory) => directory,
         Err(error) => {
             return Check::warn(
@@ -214,7 +344,7 @@ fn session_check() -> Check {
             );
         }
     };
-    let socket = directory.path().join("cache-agent.sock");
+    let socket = directory.path().join(crate::session::SOCKET_FILE);
     let socket_probe = std::os::unix::net::UnixListener::bind(&socket).map(drop);
     session_check_from(socket_probe, || {
         crate::session::create_fifo(&directory.path().join("cache-agent.fifo"))
@@ -229,6 +359,16 @@ fn session_check_from(
 ) -> Check {
     match socket_probe {
         Ok(()) => Check::pass("session", "Unix-domain listeners are available"),
+        // Builds fall back to FIFOs only for these errors; any other bind
+        // failure stops the session from starting.
+        Err(socket_error) if !crate::session::socket_bind_unavailable(&socket_error) => {
+            Check::warn(
+                "session",
+                format!(
+                    "Unix-domain listener failed ({socket_error}); builds will fail to start a cache session"
+                ),
+            )
+        }
         Err(socket_error) => match fifo_probe() {
             Ok(()) => Check::warn(
                 "session",
@@ -516,9 +656,26 @@ fn reflink_check_with(
 /// dependency republishes the same archive under a new digest and misses every
 /// cached action downstream of it. So the probe's answer is only worth a
 /// warning when the configured policy leaves this build unnormalized.
+///
+/// MSVC hosts are not probed: they archive with `lib.exe`, which the Unix tools
+/// the probe runs say nothing about and `ZERO_AR_DATE` does not reach.
 fn archive_check(config: &Config) -> Check {
+    archive_check_with(config, cfg!(target_env = "msvc"), crate::ar::probe)
+}
+
+fn archive_check_with(
+    config: &Config,
+    msvc: bool,
+    probe: impl FnOnce() -> crate::ar::Probe,
+) -> Check {
+    if msvc {
+        return Check::pass(
+            "archives",
+            "not applicable: MSVC builds archive with lib.exe, which ZERO_AR_DATE does not affect",
+        );
+    }
     let mode = crate::ar::ArDeterminism::parse(&config.ar_determinism);
-    match crate::ar::probe() {
+    match probe() {
         crate::ar::Probe::Deterministic => Check::pass(
             "archives",
             "the archive tools already produce identical bytes for identical input",
@@ -687,7 +844,7 @@ fn cargo_on_path(path: &OsStr) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|metadata| metadata.is_file() && has_execute_bit(&metadata))
 }
@@ -725,9 +882,7 @@ fn setup_path() -> Option<PathBuf> {
 }
 
 async fn remote_checks(config: &Config) -> Vec<Check> {
-    let effective_mode =
-        policy::effective_remote_cache_mode(config.remote.mode, config.remote.trust_writes);
-    remote_checks_with_policy(config, effective_mode).await
+    remote_checks_with_policy(config, config.remote.effective_mode()).await
 }
 
 async fn remote_checks_with_policy(
@@ -784,12 +939,69 @@ async fn remote_checks_with_policy(
         .wrap_err("connection check failed")
     {
         Ok(()) => Check::pass("remote", format!("{base_url} ({namespace}) is compatible")),
-        Err(error) => Check::fail("remote", format!("{error:#}")),
+        Err(error) => {
+            let mut check = Check::fail("remote", format!("{error:#}"));
+            if mbx_cache_core::is_remote_throttled(&error) {
+                check.reason = Some(FailureReason::Throttled);
+            }
+            check
+        }
     };
+    let compatible = remote.severity == Severity::Pass;
     let mut checks = vec![policy];
     checks.extend(credentials.map(|origin| Check::pass("credentials", origin.describe())));
     checks.push(remote);
+    // Only an upload can be refused for its schema; a read of an older
+    // schema is simply a miss.
+    if compatible && effective_mode.is_some_and(|mode| mode.writes()) {
+        match client.action_schemas().await {
+            Ok(advertised) => checks.extend(action_schema_check(&advertised)),
+            Err(error) => checks.push(Check::warn(
+                "action schemas",
+                format!("could not read the server's action schemas: {error:#}"),
+            )),
+        }
+    }
     checks
+}
+
+/// The action descriptor schema this client writes for each kind it publishes.
+fn client_action_schemas() -> [(&'static str, u8); 3] {
+    [
+        (
+            crate::build_script::ADAPTER,
+            crate::build_script::ACTION_SCHEMA_VERSION,
+        ),
+        ("cc", mbx_cache_cc::ACTION_SCHEMA_VERSION),
+        ("rustc", mbx_cache_rustc::ACTION_SCHEMA_VERSION),
+    ]
+}
+
+/// A warning naming each action kind whose schema the server predates.
+///
+/// Builds skip uploads of those kinds, so their results are never shared until
+/// the server is upgraded. A kind the server does not advertise is not judged.
+fn action_schema_check(advertised: &BTreeMap<String, u8>) -> Option<Check> {
+    let outdated: Vec<String> = client_action_schemas()
+        .into_iter()
+        .filter_map(|(kind, schema)| {
+            let accepted = *advertised.get(kind)?;
+            (schema > accepted).then(|| {
+                format!(
+                    "{kind} (mbx writes schema {schema}, the server accepts at most {accepted})"
+                )
+            })
+        })
+        .collect();
+    (!outdated.is_empty()).then(|| {
+        Check::warn(
+            "action schemas",
+            format!(
+                "uploads skipped for {}; upgrade the cache server to share these results",
+                outdated.join(", ")
+            ),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -919,6 +1131,7 @@ mod tests {
             Severity::Warn => assert!(
                 check.detail.contains("FIFO transport")
                     || check.detail.contains("without mbx caching")
+                    || check.detail.contains("fail to start")
             ),
             Severity::Fail => panic!("session transport probes are advisory"),
         }
@@ -933,6 +1146,29 @@ mod tests {
         );
         assert_eq!(check.severity, Severity::Warn);
         assert!(check.detail.contains("builds will use FIFO transport"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_overlong_socket_path_reports_the_fifo_fallback() {
+        let socket_error = std::os::unix::net::UnixListener::bind(
+            std::path::Path::new("/tmp").join("x".repeat(200)),
+        )
+        .map(drop);
+        let check = session_check_from(socket_error, || Ok(()));
+        assert_eq!(check.severity, Severity::Warn);
+        assert!(check.detail.contains("builds will use FIFO transport"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bind_error_without_a_fallback_reports_that_builds_fail() {
+        let check = session_check_from(
+            Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)),
+            || panic!("builds do not try FIFOs after this error"),
+        );
+        assert_eq!(check.severity, Severity::Warn);
+        assert!(check.detail.contains("builds will fail to start"));
     }
 
     #[cfg(unix)]
@@ -1132,6 +1368,47 @@ mod tests {
     fn make_executable(_path: &Path) {}
 
     #[test]
+    fn an_older_server_action_schema_warns_for_that_kind_only() {
+        let current = BTreeMap::from(
+            client_action_schemas().map(|(kind, schema)| (kind.to_string(), schema)),
+        );
+        assert!(action_schema_check(&current).is_none());
+        assert!(action_schema_check(&BTreeMap::new()).is_none());
+
+        let mut older = current;
+        older.insert(
+            crate::build_script::ADAPTER.into(),
+            crate::build_script::ACTION_SCHEMA_VERSION - 1,
+        );
+        let check = action_schema_check(&older).expect("an older schema should warn");
+        assert_eq!(check.severity, Severity::Warn);
+        assert_eq!(check.name, "action schemas");
+        let expected = format!(
+            "build-script (mbx writes schema {}, the server accepts at most {})",
+            crate::build_script::ACTION_SCHEMA_VERSION,
+            crate::build_script::ACTION_SCHEMA_VERSION - 1,
+        );
+        assert!(check.detail.contains(&expected), "{}", check.detail);
+        assert!(check.detail.contains("upgrade the cache server"));
+        assert!(!check.detail.contains("rustc"));
+    }
+
+    #[test]
+    fn msvc_hosts_are_not_probed_for_unix_archive_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::for_test(directory.path());
+
+        let check = archive_check_with(&config, true, || panic!("MSVC must not probe"));
+        assert_eq!(check.severity, Severity::Pass);
+        assert!(check.detail.starts_with("not applicable"));
+
+        let check = archive_check_with(&config, false, || {
+            crate::ar::Probe::Unavailable("neither ar nor llvm-ar was found".into())
+        });
+        assert_eq!(check.severity, Severity::Warn);
+    }
+
+    #[test]
     fn missing_remote_namespace_fails() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = Config {
@@ -1143,14 +1420,20 @@ mod tests {
             verify_sample_rate: 0,
             incremental: false,
             eager_incremental: false,
+            shared_incremental: None,
+            shared_incremental_any_path: false,
+            compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            build_servers: Vec::new(),
+            store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
             events: false,
             cc: false,
             cc_store_path_specific: true,
             forward_compiler_notifications: true,
+            wrap_existing_wrapper: false,
             remote: Default::default(),
             http: Default::default(),
             gc: Default::default(),
@@ -1192,14 +1475,20 @@ mod tests {
             verify_sample_rate: 0,
             incremental: false,
             eager_incremental: false,
+            shared_incremental: None,
+            shared_incremental_any_path: false,
+            compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            build_servers: Vec::new(),
+            store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
             events: false,
             cc: false,
             cc_store_path_specific: true,
             forward_compiler_notifications: true,
+            wrap_existing_wrapper: false,
             remote: Default::default(),
             http: Default::default(),
             gc: Default::default(),
@@ -1234,6 +1523,25 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn windows_warns_that_restores_copy_when_cloning_fails() {
+        let cache = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        for hardlink in [true, false] {
+            let failed = reflink_check_with(cache.path(), target.path(), |_, _| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            });
+            let result = failed.and_then_link_on(cache.path(), target.path(), hardlink, true);
+            assert_eq!(result.severity, Severity::Warn);
+            assert!(result.detail.contains("Windows never hard links"));
+            assert!(result.detail.contains("every restored byte is copied"));
+            assert!(result.detail.contains("permission denied"));
+        }
+        let passed = Check::pass("restore", "cloning is supported");
+        let result = passed.and_then_link_on(cache.path(), target.path(), true, true);
+        assert_eq!(result.severity, Severity::Pass);
+    }
 
     #[test]
     fn probe_crosses_from_cache_into_target_and_cleans_up() {

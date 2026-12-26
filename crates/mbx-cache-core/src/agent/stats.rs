@@ -1,4 +1,6 @@
+use crate::CacheDigest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// Aggregate cache activity for one task session.
 ///
@@ -25,6 +27,13 @@ pub struct AgentStats {
     pub unconsulted: u64,
     /// Number of lookups that found a valid local action result.
     pub hits: u64,
+    /// The hits whose result this session did not have to ask the remote
+    /// cache for.
+    pub local_hits: HitSourceStats,
+    /// The hits that were the first use of a result this session fetched from
+    /// the remote cache, on demand or ahead of time. With
+    /// [`Self::local_hits`] these add up to [`Self::hits`].
+    pub remote_hits: HitSourceStats,
     /// Compilations that kept private incremental state, so their results were
     /// not stored.
     ///
@@ -33,6 +42,29 @@ pub struct AgentStats {
     /// result, and a summary that reports only one of those is wrong about the
     /// other.
     pub incremental_compilations: u64,
+    /// Compilations that started from incremental state fetched with an
+    /// earlier cached result.
+    pub shared_state_restored_compilations: u64,
+    /// Compilations that started from incremental state this checkout kept
+    /// from an earlier build, as on a persistent CI volume or a developer's
+    /// machine.
+    pub private_state_existing_compilations: u64,
+    /// Compilations that kept incremental state but had none to start from.
+    pub private_state_cold_compilations: u64,
+    /// Packed incremental state read from the local store or downloaded.
+    pub shared_state_fetched_bytes: u64,
+    /// Cumulative time spent fetching packed incremental state.
+    pub shared_state_fetch_duration_ns: u64,
+    /// Incremental state files unpacked into units, before compression.
+    pub shared_state_unpacked_bytes: u64,
+    /// Cumulative time spent unpacking incremental state.
+    pub shared_state_unpack_duration_ns: u64,
+    /// Units whose incremental state was packed and stored with their result.
+    pub shared_state_packed_units: u64,
+    /// Packed incremental state stored with results, after compression.
+    pub shared_state_packed_bytes: u64,
+    /// Cumulative time spent packing incremental state.
+    pub shared_state_pack_duration_ns: u64,
     /// Number of newly stored content-addressed objects.
     pub stores: u64,
     /// Total size of newly stored objects.
@@ -65,11 +97,9 @@ pub struct AgentStats {
     /// Predictions carried by the task manifest this session loaded.
     ///
     /// Zero means no earlier build left a manifest behind -- a genuinely cold
-    /// start. Together with `lookups`, this is what tells a session that loaded
-    /// hundreds of predictions and matched none of them apart from one that had
-    /// nothing to match against; the first means the invocations changed (a
-    /// compiler update does this to every one of them at once), the second that
-    /// the store was empty.
+    /// start. A manifest is shared by every command a workspace runs, so how
+    /// many it holds says little about why this build matched none of them;
+    /// [`Self::compiler_changes`] says when a compiler change is why.
     pub predictions_loaded: u64,
     /// Compilations that were not cacheable, counted by reason.
     pub bypasses: BTreeMap<String, u64>,
@@ -77,6 +107,15 @@ pub struct AgentStats {
     pub avoided_compiler_duration_ns: u64,
     /// Real compiler work performed in this session, grouped by outcome.
     pub compiler: BTreeMap<String, CompilerStats>,
+    /// Compilations that found no prediction although earlier builds had
+    /// recorded their kind -- only ever with other compilers.
+    ///
+    /// Keyed by the compiler those builds most recently used and the one this
+    /// build uses. A prediction is found by an invocation digest that includes
+    /// the compiler, so a toolchain change leaves every one of them unusable.
+    /// A kind no earlier build recorded is not counted: a new command's first
+    /// run matches nothing either, and nothing about the compiler changed.
+    pub compiler_changes: BTreeMap<(String, String), u64>,
     /// Observed outcomes keyed by crate name and Cargo unit fingerprint.
     pub unit_outcomes: BTreeMap<String, BTreeSet<String>>,
     /// Cumulative real compiler time by crate name.
@@ -89,6 +128,17 @@ pub struct AgentStats {
     /// remote that is failing every request from reading as one that merely had
     /// nothing to offer.
     pub remote_failures: u64,
+    /// Remote cache lookups and uploads not attempted because the remote was
+    /// unreachable.
+    ///
+    /// Once a few connections in a row fail, the session stops asking until
+    /// the remote answers again. What it left out in the meantime is counted
+    /// here rather than in `remote_failures`, which counts requests that were
+    /// tried.
+    pub remote_skipped: u64,
+    /// Blobs that results named and the remote cache no longer held, which a
+    /// bucket or server that expires objects leaves behind.
+    pub remote_absent_blobs: u64,
     /// Number of task manifest requests made to the remote cache.
     pub remote_manifest_lookups: u64,
     /// Cumulative time spent requesting remote task manifests.
@@ -109,7 +159,9 @@ pub struct AgentStats {
     pub local_cas_write_duration_ns: u64,
     /// Number of speculative prefetch runs started for task manifests.
     pub prefetch_runs: u64,
-    /// Cumulative wall time of speculative task-manifest prefetch runs.
+    /// Wall time during which at least one speculative task-manifest prefetch
+    /// run was active, including a run still active when the stats were read.
+    /// Overlapping runs are counted once.
     pub prefetch_duration_ns: u64,
     /// Cumulative time spent staging or materializing and validating cached outputs.
     pub materialization_duration_ns: u64,
@@ -156,5 +208,63 @@ impl CompilerStats {
             invocations,
             duration_ns,
         }
+    }
+}
+
+/// The hits served from one source, and the compiler time they avoided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HitSourceStats {
+    /// Number of hits.
+    pub hits: u64,
+    /// Compiler wall time recorded when these actions were produced.
+    pub avoided_compiler_duration_ns: u64,
+    /// Compiler CPU time recorded when these actions were produced.
+    pub avoided_compiler_cpu_ns: u64,
+    /// Hits whose action carried a CPU time. The rest add nothing to
+    /// [`Self::avoided_compiler_cpu_ns`].
+    pub cpu_timed_hits: u64,
+}
+
+impl HitSourceStats {
+    /// Count one hit and the compiler time its restore says it avoided.
+    pub(crate) fn add_hit(&mut self, restore: &crate::RestoreStats) {
+        self.hits = self.hits.saturating_add(1);
+        self.avoided_compiler_duration_ns = self
+            .avoided_compiler_duration_ns
+            .saturating_add(restore.avoided_compiler_duration_ns);
+        self.avoided_compiler_cpu_ns = self
+            .avoided_compiler_cpu_ns
+            .saturating_add(restore.avoided_compiler_cpu_ns);
+        if restore.avoided_compiler_cpu_ns > 0 {
+            self.cpu_timed_hits = self.cpu_timed_hits.saturating_add(1);
+        }
+    }
+}
+
+/// Tracks, per action, whether the next hit is the first use of a download.
+///
+/// A prefetch can finish after a hit has already used the action, which must
+/// then never be marked as unused again. Callers hold the action's
+/// publication lock, so a result and its mark change together.
+#[derive(Debug, Default)]
+pub(crate) struct FirstUses(Mutex<BTreeMap<CacheDigest, bool>>);
+
+impl FirstUses {
+    /// A prefetch published this result.
+    pub(crate) fn published(&self, action: &CacheDigest) {
+        self.0.lock().unwrap().entry(action.clone()).or_insert(true);
+    }
+
+    /// This session compiled the result itself.
+    pub(crate) fn produced(&self, action: &CacheDigest) {
+        self.0.lock().unwrap().insert(action.clone(), false);
+    }
+
+    /// Records a hit, and says whether it was a remote one: it either fetched
+    /// the result itself or is the first to use a prefetched one.
+    pub(crate) fn hit(&self, action: &CacheDigest, fetched: bool) -> bool {
+        let unused = self.0.lock().unwrap().insert(action.clone(), false) == Some(true);
+        fetched || unused
     }
 }

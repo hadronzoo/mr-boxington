@@ -14,14 +14,20 @@ fn test_config(root: &Path, views: bool) -> Config {
         verify_sample_rate: 0,
         incremental: false,
         eager_incremental: false,
+        shared_incremental: None,
+        shared_incremental_any_path: false,
+        compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
+        store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
         events: false,
         cc: false,
         cc_store_path_specific: true,
         forward_compiler_notifications: true,
+        wrap_existing_wrapper: false,
         remote: Default::default(),
         http: Default::default(),
         gc: Default::default(),
@@ -59,7 +65,225 @@ fn places_the_default_target_directory_under_the_managed_root() {
         managed,
         "the workspace should still have a target directory to reach"
     );
-    assert_eq!(stats(&config.target.root).unwrap().views, 1);
+    assert_eq!(stats(&config.target.root).unwrap().views, 0);
+}
+
+#[test]
+fn junction_reparse_names_handles_drive_verbatim_and_unc_paths() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    for (input, expected_sub, expected_print) in [
+        (r"C:\views\abc", r"\??\C:\views\abc", r"C:\views\abc"),
+        (r"\??\C:\views\abc", r"\??\C:\views\abc", r"C:\views\abc"),
+        (r"\\?\C:\views\abc", r"\??\C:\views\abc", r"C:\views\abc"),
+        (
+            r"\\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\UNC\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\Unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\??\unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+    ] {
+        let (sub, print) = junction_reparse_names(&encode(input));
+        assert_eq!(sub, encode(expected_sub), "substitute name for {input}");
+        assert_eq!(print, encode(expected_print), "print name for {input}");
+    }
+}
+
+#[test]
+fn windows_link_target_comparison_normalizes_verbatim_and_case() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    for (left, right) in [
+        (r"C:\views\abc", r"\\?\C:\views\abc"),
+        (r"C:\views\abc", r"\??\C:\views\abc"),
+        (r"c:\Views\abc\", r"C:\views\abc"),
+        (r"C:/views/abc", r"\\?\C:\views\abc"),
+        (
+            r"\\server\share\views\abc",
+            r"\\?\UNC\server\share\views\abc",
+        ),
+        (
+            r"\\SERVER\share\views\abc",
+            r"\\?\unc\server\share\views\abc",
+        ),
+    ] {
+        assert!(
+            same_windows_path_utf16(&encode(left), &encode(right)),
+            "expected {left} and {right} to match"
+        );
+    }
+    assert!(!same_windows_path_utf16(
+        &encode(r"C:\views\abc"),
+        &encode(r"C:\views\def")
+    ));
+}
+
+#[test]
+fn windows_verbatim_wide_nul_prefixes_drive_unc_and_rejects_nul() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    let encode_nul = |value: &str| {
+        value
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let long_path = format!(r"C:\{}\target", "a".repeat(300));
+    let long_expected = format!(r"\\?\{long_path}");
+    for (input, expected) in [
+        (r"C:\views\target", r"\\?\C:\views\target"),
+        (r"C:/views/target", r"\\?\C:\views\target"),
+        (r"\\?\C:\views\target", r"\\?\C:\views\target"),
+        (r"\??\C:\views\target", r"\\?\C:\views\target"),
+        (r"\\server\share\target", r"\\?\UNC\server\share\target"),
+        (
+            r"\??\unc\server\share\target",
+            r"\\?\UNC\server\share\target",
+        ),
+        (long_path.as_str(), long_expected.as_str()),
+    ] {
+        assert_eq!(
+            windows_verbatim_wide_nul(&encode(input)).unwrap(),
+            encode_nul(expected),
+            "verbatim encoding for {input}"
+        );
+    }
+    let with_nul = vec![b'C' as u16, b':' as u16, 0, b'a' as u16];
+    let error = windows_verbatim_wide_nul(&with_nul).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn junction_reparse_buffer_encodes_layout_and_rejects_oversized_paths() {
+    const MOUNT_POINT_TAG: u32 = 0xA000_0003;
+    const MAX_REPARSE_BYTES: usize = 16 * 1024;
+
+    let target: Vec<u16> = r"C:\a".encode_utf16().collect();
+    let buffer = junction_reparse_buffer(&target, MOUNT_POINT_TAG, MAX_REPARSE_BYTES).unwrap();
+    let sub_bytes = r"\??\C:\a".len() * 2;
+    let print_bytes = r"C:\a".len() * 2;
+    let reparse_data_length = 8 + sub_bytes + 2 + print_bytes + 2;
+    assert_eq!(buffer.len(), 8 + reparse_data_length);
+    assert_eq!(
+        u32::from_le_bytes(buffer[0..4].try_into().unwrap()),
+        MOUNT_POINT_TAG
+    );
+    assert_eq!(
+        u16::from_le_bytes(buffer[4..6].try_into().unwrap()) as usize,
+        reparse_data_length
+    );
+    assert_eq!(u16::from_le_bytes(buffer[6..8].try_into().unwrap()), 0);
+    assert_eq!(u16::from_le_bytes(buffer[8..10].try_into().unwrap()), 0);
+    assert_eq!(
+        u16::from_le_bytes(buffer[10..12].try_into().unwrap()) as usize,
+        sub_bytes
+    );
+    assert_eq!(
+        u16::from_le_bytes(buffer[12..14].try_into().unwrap()) as usize,
+        sub_bytes + 2
+    );
+    assert_eq!(
+        u16::from_le_bytes(buffer[14..16].try_into().unwrap()) as usize,
+        print_bytes
+    );
+    assert_eq!(
+        &buffer[16 + sub_bytes..16 + sub_bytes + 2],
+        &0u16.to_le_bytes()
+    );
+    assert_eq!(&buffer[buffer.len() - 2..], &0u16.to_le_bytes());
+
+    let oversized = vec![b'a' as u16; MAX_REPARSE_BYTES / 2];
+    let error =
+        junction_reparse_buffer(&oversized, MOUNT_POINT_TAG, MAX_REPARSE_BYTES).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(windows)]
+#[test]
+fn falls_back_to_a_junction_only_when_symlink_privilege_is_missing() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD};
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("managed");
+    let link = directory.path().join("target");
+    let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    let error = junction_on_privilege_error(&source, &link, Err(denied)).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    assert!(!link.exists());
+
+    let no_privilege = || {
+        Err(std::io::Error::from_raw_os_error(
+            ERROR_PRIVILEGE_NOT_HELD as i32,
+        ))
+    };
+    junction_on_privilege_error(&source, &link, no_privilege()).unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), source);
+
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(link.join("artifact"), b"cached").unwrap();
+    let existing_error = junction_on_privilege_error(&source, &link, no_privilege()).unwrap_err();
+    assert_eq!(existing_error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(source.join("artifact")).unwrap(), b"cached");
+    remove_link(&link).unwrap();
+    assert!(source.join("artifact").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_backup_removes_a_managed_junction() {
+    let directory = tempfile::tempdir().unwrap();
+    let managed = directory.path().join("managed");
+    let target_dir = directory.path().join("target");
+    let backup = directory.path().join("target-backup");
+    std::fs::create_dir(&managed).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::write(backup.join("old"), b"keep-me").unwrap();
+    create_junction(&managed, &target_dir).unwrap();
+
+    restore_backup(&target_dir, &managed, &backup).unwrap();
+    assert_eq!(std::fs::read(target_dir.join("old")).unwrap(), b"keep-me");
+    assert!(managed.is_dir());
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_junction_to_empty_view_is_not_treated_as_real_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let managed = view_dir(&config.target.root, &workspace);
+    std::fs::create_dir_all(&managed).unwrap();
+    create_junction(&managed, &target).unwrap();
+
+    let metadata = std::fs::symlink_metadata(&target).unwrap();
+    assert!(is_directory_link(&target, &metadata));
+    assert!(!is_real_dir(&target, &metadata));
+    assert!(!can_remove_existing(&config, &workspace, &target, false));
+
+    assert!(adopt_existing(&config, &workspace, &target, false).is_err());
+    assert!(managed.is_dir());
+    assert!(same_link_target(
+        &std::fs::read_link(&target).unwrap(),
+        &managed
+    ));
+    assert_eq!(place(&config, &workspace, &target, false).unwrap(), managed);
 }
 
 #[test]
@@ -73,6 +297,70 @@ fn concurrent_retirements_get_distinct_staging_paths() {
         (first.join().unwrap(), second.join().unwrap())
     });
     assert_ne!(first, second);
+}
+
+#[test]
+fn target_link_shortcut_requires_an_unambiguous_file_pattern() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".gitignore");
+    assert!(!target_explicitly_ignored(workspace.path()));
+    for (rules, expected) in [
+        // Directory-only patterns do not match a symlink.
+        ("target/\n", false),
+        ("/target/\n", false),
+        // Safe unrelated negations after `/target` or `target`.
+        ("!/target\ntarget\n", true),
+        ("/target\r\n!.env.sample\r\n", true),
+        (
+            "/target\nfuzz/corpus/*/*\n!fuzz/corpus/*/basic\n!fuzz/corpus/*/invalid_algorithm\n",
+            true,
+        ),
+        ("/target\n!/foo/bar\n", true),
+        ("/target\n!docs/readme.md\n", true),
+        ("/target\n!README.md\n", true),
+        ("/target\n!target-extra/foo\n", true),
+        ("target\n!foo/*\n", true),
+        ("/target\n!foo/\n", true),
+        // Dangerous negations that must still defer to `git check-ignore`.
+        ("target\n!target\n", false),
+        ("target\n!/target\n", false),
+        ("/target\n!target/\n", false),
+        ("/target\n!/target/\n", false),
+        ("/target\n!target/foo\n", false),
+        ("/target\n!Target \n", false),
+        ("/target\n!*\n", false),
+        ("/target\n!t*\n", false),
+        ("/target\n!/t*\n", false),
+        ("/target\n!*target\n", false),
+        ("/target\n![t]arget\n", false),
+        ("/target\n!t?rget\n", false),
+        ("/target\n!**/*\n", false),
+        ("/target\n!**/target\n", false),
+        ("/target\n!t\\arget\n", false),
+        ("/target\n!foo/bar\\ \n", false),
+        ("/target\n!\n", false),
+        ("/target\n!/\n", false),
+        ("/target\n!//foo\n", false),
+        ("/target\n!./target\n", false),
+        ("/target\n!../target\n", false),
+    ] {
+        std::fs::write(&path, rules).unwrap();
+        assert_eq!(
+            target_explicitly_ignored(workspace.path()),
+            expected,
+            "{rules:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_gitignore_cannot_prove_the_target_is_ignored() {
+    let workspace = tempfile::tempdir().unwrap();
+    let rules = workspace.path().join("rules");
+    std::fs::write(&rules, "/target\n").unwrap();
+    std::os::unix::fs::symlink(rules, workspace.path().join(".gitignore")).unwrap();
+    assert!(!target_explicitly_ignored(workspace.path()));
 }
 
 #[cfg(unix)]
@@ -125,7 +413,7 @@ fn placing_a_target_directory_twice_reaches_the_same_one() {
     let second = place(&config, &workspace, &workspace.join("target"), false).unwrap();
 
     assert_eq!(first, second);
-    assert_eq!(stats(&config.target.root).unwrap().views, 1);
+    assert_eq!(stats(&config.target.root).unwrap().views, 0);
 }
 
 #[test]
@@ -453,7 +741,7 @@ fn a_successful_migration_removes_old_outputs_after_placement() {
     assert!(!target.join("artifact").exists());
     assert_eq!(outcome.removed_bytes, Some(10));
     assert!(elsewhere.join("not-cleaned").is_file());
-    assert_eq!(stats(&config.target.root).unwrap().views, 1);
+    assert_eq!(stats(&config.target.root).unwrap().views, 0);
 }
 
 #[test]
@@ -549,6 +837,99 @@ fn adoption_refuses_a_directory_cargo_is_using() {
     assert_eq!(
         std::fs::read(target.join("debug/artifact")).unwrap(),
         b"old output"
+    );
+}
+
+#[test]
+fn adoption_waits_for_a_collection_cleaning_the_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/artifact"), b"old output").unwrap();
+    std::fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+    // What a collection holds while it cleans a directory mbx does not
+    // manage: the directory's lease, exclusively, and then Cargo's locks.
+    let lock = crate::target_plain::lock_path(&config.target.root, &target);
+    let reservation = try_reserve_lock(&lock, &target).unwrap();
+    let locks = cargo_locks(&target).unwrap().unwrap();
+    let cleaning = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(locks);
+        drop(reservation);
+    });
+
+    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
+
+    cleaning.join().unwrap();
+    assert_eq!(
+        std::fs::read_link(&target).unwrap(),
+        outcome.managed.unwrap()
+    );
+    assert_eq!(
+        std::fs::read(target.join("debug/artifact")).unwrap(),
+        b"old output"
+    );
+}
+
+#[test]
+fn adoption_leaves_a_directory_a_command_is_still_running_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/artifact"), b"old output").unwrap();
+    std::fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+    // What `mbx test` holds with views off once Cargo has compiled and the
+    // tests run: the directory's lease, and none of Cargo's locks.
+    let running = crate::target_plain::lease(&config.target.root, &target).unwrap();
+
+    let error = adopt_existing(&config, &workspace, &target, false).unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("another command is using"),
+        "{error:#}"
+    );
+    assert!(!target.is_symlink());
+    assert_eq!(
+        std::fs::read(target.join("debug/artifact")).unwrap(),
+        b"old output"
+    );
+    assert!(!is_recorded(&config.target.root, &workspace));
+
+    drop(running);
+    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
+    assert_eq!(
+        std::fs::read_link(&target).unwrap(),
+        outcome.managed.unwrap()
+    );
+}
+
+#[test]
+fn adoption_keeps_a_collection_out_until_the_directory_has_moved() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/artifact"), b"old output").unwrap();
+    let lock = crate::target_plain::lock_path(&config.target.root, &target);
+    let mut held_after_the_move = false;
+
+    // Placement runs once the directory has moved, and declines here.
+    let outcome = adopt_existing_with(&config, &workspace, &target, false, || {
+        held_after_the_move = try_reserve_lock(&lock, &target).is_none();
+        None
+    })
+    .unwrap();
+
+    assert!(held_after_the_move);
+    assert_eq!(outcome, AdoptionOutcome::default());
+    assert!(
+        try_reserve_lock(&lock, &target).is_some(),
+        "the lease ends with the adoption"
     );
 }
 
@@ -878,7 +1259,7 @@ fn target_budget_collects_oldest_live_view_first() {
     assert_eq!(outcome.removed_live_views, 1);
     assert_eq!(outcome.removed_bytes, 5);
     assert_eq!(outcome.remaining_bytes, 10);
-    assert!(!old.exists());
+    assert!(!has_outputs(&old));
     assert!(new.exists());
 }
 
@@ -910,6 +1291,10 @@ fn dry_run_leaves_selected_target_views_in_place() {
 
     assert_eq!(outcome.removed_live_views, 1);
     assert!(old.join("artifact").exists());
+    assert_eq!(
+        std::fs::read_link(old_workspace.join("target")).unwrap(),
+        old
+    );
     assert!(view_record_path(&config.target.root, &old_workspace).exists());
 }
 
@@ -917,6 +1302,9 @@ fn dry_run_leaves_selected_target_views_in_place() {
 fn age_view(root: &Path, workspace_root: &Path, updated_secs: u64) {
     let path = view_record_path(root, workspace_root);
     let mut record: ViewRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // Backdate Cargo's directory activity too: an old record alone no
+    // longer means an unused view.
+    date_profile_writes(&view_dir(root, workspace_root), updated_secs);
     record.updated_secs = updated_secs;
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 }
@@ -936,7 +1324,7 @@ fn a_budget_smaller_than_one_target_directory_collects_it() {
 
     assert_eq!(outcome.removed_views, 1);
     assert_eq!(outcome.remaining_bytes, 0);
-    assert!(!managed.exists());
+    assert!(!has_outputs(&managed));
 }
 
 #[test]
@@ -968,8 +1356,8 @@ fn an_over_budget_sweep_collects_even_the_most_recently_used_view() {
     let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
 
     assert_eq!(outcome.removed_live_views, 2);
-    assert!(!old.exists(), "the older view is collected");
-    assert!(!new.exists(), "the newest inactive view is collected");
+    assert!(!has_outputs(&old), "the older view is collected");
+    assert!(!has_outputs(&new), "the newest inactive view is collected");
 }
 
 #[test]
@@ -1012,7 +1400,7 @@ fn an_abandoned_checkout_is_collected_even_as_the_newest_view() {
     let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
 
     assert_eq!(outcome.removed_stale_views, 1);
-    assert!(!managed.exists());
+    assert!(!has_outputs(&managed));
 }
 
 #[test]
@@ -1176,6 +1564,7 @@ fn a_view_a_build_is_compiling_in_is_kept() {
     std::fs::create_dir_all(old.join("debug")).unwrap();
     let mut cargo = fslock::LockFile::open(&old.join("debug/.cargo-lock")).unwrap();
     assert!(cargo.try_lock().unwrap());
+    date_profile_writes(&old, 1);
 
     let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
 
@@ -1191,7 +1580,7 @@ fn a_view_a_build_is_compiling_in_is_kept() {
     let outcome = collect(&config.target.root, Some(10), None, false).unwrap();
 
     assert_eq!(outcome.removed_live_views, 1);
-    assert!(!old.exists());
+    assert!(!has_outputs(&old));
 }
 
 #[test]
@@ -1227,10 +1616,13 @@ fn a_view_claimed_since_the_selection_is_kept() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
         now_secs(),
+        |_| {},
+        |_| {},
         move || {
             let mut record: ViewRecord =
                 serde_json::from_slice(&std::fs::read(&refreshed).unwrap()).unwrap();
@@ -1244,6 +1636,47 @@ fn a_view_claimed_since_the_selection_is_kept() {
 
     assert_eq!(outcome.kept_active_views, 1);
     assert!(old.exists());
+}
+
+#[test]
+fn a_view_whose_checkout_came_back_since_the_selection_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    std::fs::write(view.join("artifact"), b"x").unwrap();
+    // Last built long ago, so no recent claim keeps it.
+    let path = view_record_path(&config.target.root, &workspace);
+    let mut record: ViewRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record.updated_secs = 1;
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let elsewhere = directory.path().join("elsewhere");
+    std::fs::rename(&workspace, &elsewhere).unwrap();
+
+    let outcome = collect_with(
+        &config.target.root,
+        None,
+        None,
+        None,
+        &Precedence::default(),
+        RunningPrograms::Spare,
+        false,
+        now_secs(),
+        |_| {},
+        |_| {},
+        || std::fs::rename(&elsewhere, &workspace).unwrap(),
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    assert_eq!(outcome.kept_active_views, 1);
+    assert_eq!(outcome.removed_views, 0);
+    assert!(view.join("artifact").exists());
+
+    // Gone for good, it is collected.
+    std::fs::remove_dir_all(&workspace).unwrap();
+    let outcome = collect(&config.target.root, None, None, false).unwrap();
+    assert_eq!(outcome.removed_views, 1);
 }
 
 #[test]
@@ -1280,10 +1713,13 @@ fn a_checkout_recreated_since_the_selection_is_kept() {
         &config.target.root,
         None,
         None,
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
         now_secs(),
+        |_| {},
+        |_| {},
         move || {
             // The clone's build: Cargo holds its lock in the same view.
             std::fs::create_dir_all(rebuilt.join("debug")).unwrap();
@@ -1310,6 +1746,7 @@ fn a_view_refreshed_within_the_last_seconds_is_kept() {
     let config = test_config(directory.path(), true);
     let workspace = checkout(directory.path(), "fresh");
     let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    std::fs::write(view.join("artifact"), b"fresh").unwrap();
     let record_path = view_record_path(&config.target.root, &workspace);
     let mut record: ViewRecord =
         serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
@@ -1324,10 +1761,13 @@ fn a_view_refreshed_within_the_last_seconds_is_kept() {
         &config.target.root,
         None,
         Some(Duration::ZERO),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
         now,
+        |_| {},
+        |_| {},
         || {},
         |_| {},
         || {},
@@ -1362,10 +1802,13 @@ fn a_record_rewritten_during_the_removal_is_kept() {
         &config.target.root,
         None,
         None,
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
         now_secs(),
+        |_| {},
+        |_| {},
         || {},
         |_| {},
         move || {
@@ -1464,6 +1907,7 @@ fn a_kept_most_recent_target_does_not_spare_an_older_one() {
         &config.target.root,
         Some(1),
         None,
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1472,7 +1916,7 @@ fn a_kept_most_recent_target_does_not_spare_an_older_one() {
 
     assert_eq!(outcome.removed_views, 3);
     assert_eq!(outcome.remaining_bytes, 1);
-    assert!(!oldest.1.exists() && !agent.1.exists() && !human.1.exists());
+    assert!(!has_outputs(&oldest.1) && !has_outputs(&agent.1) && !has_outputs(&human.1));
     assert!(newest.1.exists());
 }
 
@@ -1509,6 +1953,7 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
         &config.target.root,
         Some(21),
         None,
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1516,7 +1961,10 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
     .unwrap();
 
     assert_eq!(outcome.removed_views, 1);
-    assert!(!agent.1.exists(), "evict-first goes before an older target");
+    assert!(
+        !has_outputs(&agent.1),
+        "evict-first goes before an older target"
+    );
     assert!(human.1.exists());
     assert!(kept.1.exists());
     assert!(newest.1.exists());
@@ -1526,15 +1974,16 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
         &config.target.root,
         Some(0),
         None,
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
     )
     .unwrap();
     assert_eq!(outcome.removed_views, 2);
-    assert!(!human.1.exists());
+    assert!(!has_outputs(&human.1));
     assert!(kept.1.exists(), "a kept target is never collected for size");
-    assert!(!newest.1.exists());
+    assert!(!has_outputs(&newest.1));
 }
 
 #[test]
@@ -1551,6 +2000,7 @@ fn the_most_recent_target_is_collected_when_it_is_evict_first() {
         &config.target.root,
         Some(0),
         None,
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1558,9 +2008,9 @@ fn the_most_recent_target_is_collected_when_it_is_evict_first() {
     .unwrap();
 
     assert_eq!(outcome.removed_views, 4);
-    assert!(!agent.1.exists());
-    assert!(!human.1.exists());
-    assert!(!newest.1.exists());
+    assert!(!has_outputs(&agent.1));
+    assert!(!has_outputs(&human.1));
+    assert!(!has_outputs(&newest.1));
 }
 
 #[test]
@@ -1579,6 +2029,7 @@ fn a_kept_target_outlives_its_age_but_not_its_checkout() {
         &config.target.root,
         None,
         Some(Duration::from_secs(60)),
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1588,11 +2039,12 @@ fn a_kept_target_outlives_its_age_but_not_its_checkout() {
     assert_eq!(outcome.removed_views, 3, "every other target has expired");
     assert!(kept.1.exists());
     assert!(unit.exists(), "nor are a kept target's units pruned");
-    assert!(!agent.1.exists() && !human.1.exists() && !newest.1.exists());
+    assert!(!has_outputs(&agent.1) && !has_outputs(&human.1) && !has_outputs(&newest.1));
 
     std::fs::remove_dir_all(&kept.0).unwrap();
     let outcome = collect_by(
         &config.target.root,
+        None,
         None,
         None,
         &precedence,
@@ -1692,7 +2144,7 @@ fn views_sharing_a_seeded_link_count_it_once() {
     assert_eq!(outcome.released_bytes, 5);
     assert_eq!(outcome.deleted_files, 2);
     assert_eq!(outcome.remaining_bytes, 110);
-    assert!(!first.exists());
+    assert!(!has_outputs(&first));
 
     let outcome = collect(&config.target.root, Some(0), None, false).unwrap();
     assert_eq!(outcome.removed_bytes, 110, "the last link takes the file");
@@ -1742,7 +2194,7 @@ fn a_view_linked_to_the_store_is_removed_without_releasing_the_link() {
         "the store still holds the object"
     );
     assert_eq!(outcome.deleted_files, 2);
-    assert!(!view.exists());
+    assert!(!has_outputs(&view));
     assert!(object.exists());
 }
 
@@ -1848,10 +2300,13 @@ fn a_file_written_after_the_measure_is_not_credited() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
         now_secs(),
+        |_| {},
+        |_| {},
         || {},
         |reserved| {
             if reserved == stale {
@@ -1862,7 +2317,7 @@ fn a_file_written_after_the_measure_is_not_credited() {
     )
     .unwrap();
 
-    assert!(!stale.exists());
+    assert!(!has_outputs(&stale));
     assert!(kept.exists());
     assert_eq!(outcome.removed_views, 1);
     assert_eq!(outcome.removed_bytes, 5);
@@ -1978,7 +2433,7 @@ fn a_program_run_from_a_target_since_its_build_counts_as_use() {
 
     assert_eq!(outcome.removed_live_views, 1);
     assert!(program.exists(), "the target whose program ran is kept");
-    assert!(!built.exists(), "the one only built goes first");
+    assert!(!has_outputs(&built), "the one only built goes first");
 
     let outcome = collect(
         &config.target.root,
@@ -2022,7 +2477,68 @@ fn reading_a_file_that_is_not_a_program_is_not_use() {
     .unwrap();
 
     assert_eq!(outcome.removed_live_views, 1);
-    assert!(!view.exists());
+    assert!(!has_outputs(&view));
+}
+
+#[test]
+fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.lock"),
+        "[[package]]\nname = \"dep\"\nversion = \"2.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(view.join("debug")).unwrap();
+    std::fs::write(view.join("debug/.cargo-lock"), b"").unwrap();
+    let unit = view.join("debug/build/dep/old");
+    std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+    std::fs::create_dir_all(unit.join("out")).unwrap();
+    std::fs::write(unit.join("fingerprint/lib-dep"), "0100000000000000").unwrap();
+    std::fs::write(
+        unit.join("out/dep.d"),
+        "out: /cargo/registry/src/index/dep-1.0.0/src/lib.rs\n",
+    )
+    .unwrap();
+    let three_days_ago = filetime::FileTime::from_system_time(
+        SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+    );
+    for path in [unit.join("fingerprint/lib-dep"), unit.join("fingerprint")] {
+        crate::filetime_compat::set_file_times(path, three_days_ago, three_days_ago).unwrap();
+    }
+    let sweep = || {
+        collect_by(
+            &config.target.root,
+            None,
+            None,
+            EarlyRemoval {
+                max_executable_builds: None,
+                outdated_dependencies: true,
+            },
+            &Precedence::default(),
+            RunningPrograms::Spare,
+            false,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(sweep().removed_units, 0, "no build has succeeded yet");
+
+    let lockfile = crate::target_outdated::lockfile_digest(&workspace).unwrap();
+    finish_managed(
+        &config,
+        &workspace,
+        &workspace.join("target"),
+        Some(&lockfile),
+    );
+    assert_eq!(sweep().removed_units, 0, "the lockfile was only just built");
+
+    crate::filetime_compat::set_file_mtime(view.join(".mbx-built-lockfile"), three_days_ago)
+        .unwrap();
+    assert_eq!(sweep().removed_units, 1);
+    assert!(!unit.exists());
 }
 
 #[test]
@@ -2111,5 +2627,554 @@ fn a_run_of_a_program_shared_with_other_targets_is_not_use() {
     .unwrap();
 
     assert_eq!(outcome.removed_live_views, 1);
+    assert!(!has_outputs(&view));
+}
+
+/// Timestamp/link fixtures contain no running programs. Avoid repeatedly
+/// walking the real host process table while exercising their GC policy.
+fn collect_inactive(
+    root: &Path,
+    max_bytes: Option<u64>,
+    max_age: Option<Duration>,
+    dry_run: bool,
+) -> Result<CollectionOutcome> {
+    collect_by(
+        root,
+        max_bytes,
+        max_age,
+        None,
+        &Precedence::default(),
+        RunningPrograms::Ignore,
+        dry_run,
+    )
+}
+
+fn date_profile_writes(view: &Path, secs: u64) {
+    for profile in [
+        "debug",
+        "release",
+        "x86_64-unknown-linux-gnu/debug",
+        "rust-analyzer/host/debug",
+        "rust-analyzer",
+        "rust-analyzer/debug",
+    ] {
+        for child in ["", "deps", "build", ".fingerprint", "incremental"] {
+            let path = view.join(profile).join(child);
+            if !path.is_dir() {
+                continue;
+            }
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(secs as i64, 0))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn plain_cargo_directory_writes_count_for_age_and_budget() {
+    for profile in [
+        "debug",
+        "x86_64-unknown-linux-gnu/debug",
+        "rust-analyzer/host/debug",
+        "rust-analyzer/debug",
+    ] {
+        for child in ["", "deps", "build", ".fingerprint", "incremental"] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = test_config(directory.path(), true);
+            let workspace = checkout(directory.path(), "written");
+            let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+            if profile == "rust-analyzer/debug" {
+                std::fs::create_dir(view.join("rust-analyzer")).unwrap();
+                std::fs::write(view.join("rust-analyzer/.cargo-lock"), b"").unwrap();
+            }
+            let profile = view.join(profile);
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
+            for name in ["deps", "build", ".fingerprint", "incremental"] {
+                std::fs::create_dir(profile.join(name)).unwrap();
+            }
+            // A real build also uses its fingerprints. Keep these current
+            // without changing any of the sampled parent-directory times.
+            let fingerprint = profile.join(".fingerprint/current/lib-current");
+            std::fs::create_dir_all(fingerprint.parent().unwrap()).unwrap();
+            std::fs::write(&fingerprint, b"current").unwrap();
+            age_view(&config.target.root, &workspace, 1);
+            filetime::set_file_atime(&fingerprint, filetime::FileTime::now()).unwrap();
+            // Create through the workspace link, as plain Cargo does. Only
+            // the immediate parent directory's mtime changes.
+            let relative = profile.strip_prefix(&view).unwrap();
+            std::fs::write(
+                workspace
+                    .join("target")
+                    .join(relative)
+                    .join(child)
+                    .join("output"),
+                b"written",
+            )
+            .unwrap();
+            let outcome = collect_inactive(
+                &config.target.root,
+                None,
+                Some(Duration::from_secs(60)),
+                false,
+            )
+            .unwrap();
+            assert_eq!(outcome.removed_views, 0, "{profile:?}/{child}");
+            assert!(profile.join(child).join("output").exists());
+
+            let other_workspace = checkout(directory.path(), "unwritten");
+            let other = place(
+                &config,
+                &other_workspace,
+                &other_workspace.join("target"),
+                false,
+            )
+            .unwrap();
+            std::fs::write(other.join("artifact"), b"older").unwrap();
+            age_view(&config.target.root, &other_workspace, 2);
+            let bytes = tree_bytes(&view);
+            let outcome = collect_inactive(&config.target.root, Some(bytes), None, false).unwrap();
+            assert_eq!(outcome.removed_views, 1);
+            assert!(view.exists());
+            assert!(std::fs::read_dir(&other).unwrap().next().is_none());
+
+            age_view(&config.target.root, &workspace, 1);
+            let outcome = collect_inactive(
+                &config.target.root,
+                None,
+                Some(Duration::from_secs(60)),
+                false,
+            )
+            .unwrap();
+            assert_eq!(outcome.removed_views, 1);
+            assert!(std::fs::read_dir(&view).unwrap().next().is_none());
+            assert!(workspace.join("target").is_dir());
+        }
+    }
+}
+
+#[test]
+fn plain_cargo_writes_after_selection_keep_a_recorded_view() {
+    for budget in [false, true] {
+        for existing_profile in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = test_config(directory.path(), true);
+            let workspace = checkout(directory.path(), "project");
+            let target = workspace.join("target");
+            let view = place(&config, &workspace, &target, false).unwrap();
+            std::fs::write(view.join("artifact"), b"old").unwrap();
+            if existing_profile {
+                std::fs::create_dir_all(view.join("debug/deps")).unwrap();
+                std::fs::write(view.join("debug/.cargo-lock"), b"").unwrap();
+            }
+            age_view(&config.target.root, &workspace, 1);
+            let future = UNIX_EPOCH + Duration::new(now_secs() + 60, 1);
+            if budget && existing_profile {
+                filetime::set_file_mtime(
+                    view.join("debug/deps"),
+                    filetime::FileTime::from_system_time(future),
+                )
+                .unwrap();
+            }
+            let record = std::fs::read(view.with_extension("json")).unwrap();
+            let outcome = collect_with(
+                &config.target.root,
+                budget.then_some(0),
+                (!budget).then_some(Duration::from_secs(60)),
+                None,
+                &Precedence::default(),
+                RunningPrograms::Ignore,
+                false,
+                now_secs(),
+                |_| {},
+                |_| {},
+                || {},
+                |_| {
+                    // A plain Cargo build completes after selection: it has
+                    // no view lease and releases its Cargo lock before the
+                    // collector checks. Its JSON record stays unchanged.
+                    std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+                    let mut lock =
+                        fslock::LockFile::open(&target.join("debug/.cargo-lock")).unwrap();
+                    assert!(lock.try_lock().unwrap());
+                    std::fs::write(target.join("debug/deps/new-output"), b"new").unwrap();
+                    if budget && existing_profile {
+                        filetime::set_file_mtime(
+                            target.join("debug/deps"),
+                            filetime::FileTime::from_system_time(
+                                future + Duration::from_millis(100),
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    drop(lock);
+                },
+                || {},
+            )
+            .unwrap();
+            assert_eq!(outcome.removed_views, 0);
+            assert_eq!(outcome.kept_active_views, 1);
+            assert!(target.join("debug/deps/new-output").exists());
+            assert_eq!(std::fs::read(view.with_extension("json")).unwrap(), record);
+        }
+    }
+}
+
+#[test]
+fn plain_cargo_writes_while_acquiring_locks_are_not_absorbed_by_pruning() {
+    for prune_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(directory.path(), true);
+        let workspace = checkout(directory.path(), "project");
+        let target = workspace.join("target");
+        let view = place(&config, &workspace, &target, false).unwrap();
+        std::fs::create_dir_all(view.join("debug/deps")).unwrap();
+        std::fs::write(view.join("debug/.cargo-lock"), b"").unwrap();
+        std::fs::write(view.join("artifact"), b"old").unwrap();
+        // A recent record permits unit pruning. Otherwise the hook fires
+        // only at retirement, testing a build finishing during lock probing.
+        age_view(
+            &config.target.root,
+            &workspace,
+            if prune_first { now_secs() - 30 } else { 1 },
+        );
+        let future = UNIX_EPOCH + Duration::from_secs(now_secs() + 600);
+        // This directory hides normal-clock writes from a maximum-only
+        // comparison. Size pressure can still select the future-dated view.
+        std::fs::create_dir(view.join("debug/incremental")).unwrap();
+        filetime::set_file_mtime(
+            view.join("debug/incremental"),
+            filetime::FileTime::from_system_time(future),
+        )
+        .unwrap();
+        let mut calls = 0;
+        let outcome = collect_with(
+            &config.target.root,
+            Some(0),
+            Some(Duration::from_secs(60)),
+            None,
+            &Precedence::default(),
+            RunningPrograms::Ignore,
+            false,
+            now_secs(),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    let mut lock =
+                        fslock::LockFile::open(&target.join("debug/.cargo-lock")).unwrap();
+                    assert!(lock.try_lock().unwrap());
+                    std::fs::write(target.join("debug/deps/new-output"), b"new").unwrap();
+                    std::fs::create_dir_all(target.join("debug/.fingerprint/fresh")).unwrap();
+                    std::fs::write(target.join("debug/.fingerprint/fresh/lib-project"), b"hash")
+                        .unwrap();
+                    drop(lock);
+                }
+            },
+            |_| {},
+            || {},
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        assert_eq!(outcome.removed_views, 0);
+        assert_eq!(outcome.kept_active_views, 1);
+        assert!(target.join("debug/deps/new-output").exists());
+        if prune_first
+            && crate::target_units::access_times_tracked(&views_root(&config.target.root))
+        {
+            assert_eq!(calls, 2, "build activity survived the pruning snapshot");
+        }
+    }
+}
+
+#[test]
+fn a_new_profile_after_the_pruning_snapshot_keeps_the_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    if !crate::target_units::access_times_tracked(&views_root(&config.target.root)) {
+        return; // Unit pruning is disabled on this filesystem.
+    }
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let view = place(&config, &workspace, &target, false).unwrap();
+    std::fs::create_dir(view.join("debug")).unwrap();
+    std::fs::write(view.join("debug/.cargo-lock"), b"").unwrap();
+    std::fs::write(view.join("artifact"), b"old").unwrap();
+    age_view(&config.target.root, &workspace, now_secs() - 30);
+    let outcome = collect_with(
+        &config.target.root,
+        Some(0),
+        Some(Duration::from_secs(60)),
+        None,
+        &Precedence::default(),
+        RunningPrograms::Ignore,
+        false,
+        now_secs(),
+        |_| {},
+        |_| {
+            // Cargo's earlier lock scan covered debug only. A complete plain
+            // Cargo build now creates a profile the scan never locked.
+            std::fs::create_dir_all(target.join("release/deps")).unwrap();
+            std::fs::create_dir_all(target.join("release/.fingerprint/fresh")).unwrap();
+            let mut lock = fslock::LockFile::open(&target.join("release/.cargo-lock")).unwrap();
+            assert!(lock.try_lock().unwrap());
+            std::fs::write(target.join("release/deps/output"), b"new").unwrap();
+            std::fs::write(
+                target.join("release/.fingerprint/fresh/lib-project"),
+                b"hash",
+            )
+            .unwrap();
+            // These units look stale to pruning, but their new profile was
+            // not in the acquired lock set and must be left untouched.
+            let old = filetime::FileTime::from_system_time(
+                SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60),
+            );
+            filetime::set_file_times(
+                target.join("release/.fingerprint/fresh/lib-project"),
+                old,
+                old,
+            )
+            .unwrap();
+            filetime::set_file_times(target.join("release/.fingerprint/fresh"), old, old).unwrap();
+            drop(lock);
+        },
+        || {},
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    assert_eq!(outcome.removed_units, 0, "unlocked profiles are not pruned");
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(outcome.kept_active_views, 1);
+    assert!(target.join("release/deps/output").exists());
+}
+
+#[test]
+fn collected_targets_leave_stable_reusable_placeholders() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let view = place(&config, &workspace, &target, false).unwrap();
+    std::fs::write(view.join("old"), b"old").unwrap();
+    age_view(&config.target.root, &workspace, 1);
+    let collect = || {
+        collect_inactive(
+            &config.target.root,
+            None,
+            Some(Duration::from_secs(60)),
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(collect().removed_views, 1);
+    assert!(target.is_dir());
+    assert!(std::fs::read_dir(&view).unwrap().next().is_none());
+    let modified = std::fs::metadata(&view).unwrap().modified().unwrap();
+    for _ in 0..2 {
+        let outcome = collect();
+        assert_eq!(outcome.removed_views, 0);
+        assert_eq!(outcome.remaining_views, 0);
+        assert_eq!(stats(&config.target.root).unwrap().views, 0);
+        assert_eq!(
+            std::fs::metadata(&view).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+    std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+    std::fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+    std::fs::write(target.join("debug/deps/new"), b"new").unwrap();
+    std::fs::create_dir_all(target.join("debug/.fingerprint/current")).unwrap();
+    std::fs::write(
+        target.join("debug/.fingerprint/current/lib-current"),
+        b"hash",
+    )
+    .unwrap();
+    assert_eq!(collect().removed_views, 0);
+    assert_eq!(stats(&config.target.root).unwrap().views, 1);
+    assert_eq!(
+        std::fs::read(target.join("debug/deps/new")).unwrap(),
+        b"new"
+    );
+    age_view(&config.target.root, &workspace, 1);
+    assert_eq!(collect().removed_views, 1);
+    std::fs::remove_dir_all(&workspace).unwrap();
+    assert_eq!(collect().removed_views, 1);
     assert!(!view.exists());
+}
+
+// Collection may leave an empty placeholder; old outputs must be gone.
+fn has_outputs(path: &std::path::Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+#[test]
+fn a_failed_placeholder_still_allows_reclaiming_the_old_view() {
+    for kind in [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let view = root.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        std::fs::write(view.join("artifact"), b"reclaim").unwrap();
+        let aside =
+            retire_with_placeholder(&view, true, |_| Err(std::io::Error::from(kind))).unwrap();
+        assert!(!view.exists());
+        assert_eq!(std::fs::read(aside.join("artifact")).unwrap(), b"reclaim");
+        std::fs::remove_dir_all(aside).unwrap();
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_view_removed_by_clean_is_not_recreated() {
+    let root = tempfile::tempdir().unwrap();
+    let view = root.path().join("cleaned");
+    let error = retire_with_placeholder(&view, true, |_| {
+        panic!("a missing view must not allocate a placeholder")
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(!view.exists());
+}
+
+#[test]
+fn plain_cargo_doc_writes_keep_an_old_view() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let workspace = checkout(root.path(), "docs");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    std::fs::create_dir(view.join("doc")).unwrap();
+    age_view(&config.target.root, &workspace, 1);
+    std::fs::write(workspace.join("target/doc/index.html"), b"docs").unwrap();
+    let outcome = collect_inactive(
+        &config.target.root,
+        None,
+        Some(Duration::from_secs(60)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(std::fs::read(view.join("doc/index.html")).unwrap(), b"docs");
+}
+
+#[test]
+fn placeholder_retry_respects_a_record_removed_by_clean() {
+    for cleaned in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = test_config(root.path(), true);
+        let workspace = checkout(root.path(), "retry");
+        let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+        let record = view_record_path(&config.target.root, &workspace);
+        let aside = retire_view(&view).unwrap();
+        std::fs::remove_dir_all(aside).unwrap();
+        if cleaned {
+            std::fs::remove_file(&record).unwrap();
+        }
+        retry_placeholder(&view, &record);
+        assert_eq!(view.is_dir(), !cleaned);
+    }
+}
+
+#[test]
+fn plain_cargo_writes_allow_pruning_with_an_expired_record() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let workspace = checkout(root.path(), "pruning");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    if !crate::target_units::access_times_tracked(&view) {
+        return;
+    }
+    let profile = view.join("debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let stale = profile.join("build/widget/0000000000000001");
+    let fresh = profile.join("build/widget/0000000000000002");
+    for unit in [&stale, &fresh] {
+        std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        std::fs::write(unit.join("fingerprint/lib-widget"), b"hash").unwrap();
+        std::fs::write(unit.join("output"), b"artifact").unwrap();
+    }
+    let old = filetime::FileTime::from_unix_time(1, 0);
+    filetime::set_file_times(stale.join("fingerprint/lib-widget"), old, old).unwrap();
+    filetime::set_file_times(stale.join("fingerprint"), old, old).unwrap();
+    age_view(&config.target.root, &workspace, 1);
+    std::fs::write(profile.join("build/plain-cargo-output"), b"written").unwrap();
+    let outcome = collect_inactive(
+        &config.target.root,
+        None,
+        Some(Duration::from_secs(60)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(outcome.removed_units, 1);
+    assert!(!stale.exists());
+    assert!(fresh.join("output").is_file());
+    assert_eq!(
+        read_view_record(&view_record_path(&config.target.root, &workspace))
+            .unwrap()
+            .updated_secs,
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_removes_replaced_test_binaries_from_a_target_in_use() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let workspace = checkout(root.path(), "superseded");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    if !crate::target_units::access_times_tracked(&view) {
+        return;
+    }
+    let profile = view.join("debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let replaced = profile.join("build/widget/0000000000000001");
+    let newest = profile.join("build/widget/0000000000000002");
+    for unit in [&replaced, &newest] {
+        std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        std::fs::create_dir_all(unit.join("out")).unwrap();
+        std::fs::write(unit.join("fingerprint/test-lib-widget"), b"hash").unwrap();
+        std::fs::write(unit.join("fingerprint/test-lib-widget.json"), b"{}").unwrap();
+        let binary = unit.join("out/widget");
+        std::fs::write(&binary, b"binary").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let week_ago = filetime::FileTime::from_unix_time(now_secs() as i64 - 7 * 86_400, 0);
+    for path in [
+        replaced.join("fingerprint/test-lib-widget"),
+        replaced.join("fingerprint/test-lib-widget.json"),
+        replaced.join("fingerprint"),
+    ] {
+        crate::filetime_compat::set_file_times(path, week_ago, week_ago).unwrap();
+    }
+
+    let collect = |max_executable_builds| {
+        collect_by(
+            &config.target.root,
+            None,
+            None,
+            max_executable_builds,
+            &Precedence::default(),
+            RunningPrograms::Ignore,
+            false,
+        )
+        .unwrap()
+    };
+    let outcome = collect(None);
+    assert_eq!(outcome.removed_units, 0, "no limit keeps every build");
+    assert!(replaced.is_dir());
+
+    let outcome = collect(Some(1));
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(outcome.removed_units, 1);
+    assert!(!replaced.exists());
+    assert!(newest.join("out/widget").is_file());
 }

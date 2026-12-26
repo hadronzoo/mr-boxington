@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-const AGENT_FIXTURE: &str = include_str!("fixtures/agent-protocol-v13.jsonl");
+const AGENT_FIXTURE: &str = include_str!("fixtures/agent-protocol-v16.jsonl");
 
 fn digest() -> CacheDigest {
     CacheDigest {
@@ -27,6 +27,7 @@ fn restore() -> RestoreStats {
         copied_output_files: 16,
         duration_ns: 11,
         avoided_compiler_duration_ns: 10,
+        avoided_compiler_cpu_ns: 22,
         output_files: 12,
         output_bytes: 13,
         reflinked_output_bytes: 15,
@@ -157,6 +158,7 @@ fn requests() -> Vec<(&'static str, AgentRequest)> {
             AgentRequest::StoreBlob {
                 digest: digest(),
                 source: PathBuf::from("cache/blob"),
+                link: true,
             },
         ),
         (
@@ -477,7 +479,7 @@ fn assert_fixture<T: Serialize>(expected: &mut BTreeMap<&str, &str>, name: &str,
 }
 
 #[test]
-fn agent_protocol_v13_shapes_match_the_conformance_fixture() {
+fn agent_protocol_v16_shapes_match_the_conformance_fixture() {
     let mut expected = fixture();
     for line in AGENT_FIXTURE.lines() {
         let (name, json) = line
@@ -555,7 +557,7 @@ fn agent_protocol_v13_shapes_match_the_conformance_fixture() {
 
 #[test]
 fn protocol_constants_match_the_contract() {
-    assert_eq!(AGENT_PROTOCOL_VERSION, 13);
+    assert_eq!(AGENT_PROTOCOL_VERSION, 16);
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(
         ACTION_RESULT_MEDIA_TYPE,

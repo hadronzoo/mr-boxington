@@ -8,9 +8,10 @@ installs or reuses mbx and configures caching for the job. Its `backend` input
 chooses where the cache lives:
 
 - `github`, the default, uses GitHub Actions cache. Start here.
-- `remote` points mbx at a [cache server](#cache-server) or an
-  [S3-compatible bucket](#s3-compatible-bucket). Use it when you need object
-  sharing across runners.
+- `remote` points mbx at a [cache server](#cache-server), an
+  [S3-compatible bucket](#s3-compatible-bucket), or an
+  [OCI registry](#oci-registry). Use it when you need object sharing across
+  runners.
 - `local` keeps mbx's cache directory on the runner and never restores or
   saves it, which suits persistent runners.
 
@@ -57,6 +58,95 @@ the restored target directory, or the action's own cache restore and save; the
 action reports its restore and save results separately. Set `MBX_SUMMARY` to
 `short`, `full`, or `off` to override the default. See
 [Build summaries](/configuration#build-summaries).
+
+## Explain misses against the default branch {#explain-misses}
+
+`mbx explain --last` compares a build with earlier recordings of the same
+compilations, and a fresh runner has none. To compare a pull request's build
+with the one your default branch recorded, keep the default branch's
+[session history](/tui#recording) in a cache entry of its own and pass it to
+`--against`. Pull requests can read that entry, and session files record each
+Cargo command as it ran, so keep secrets out of Cargo command lines; see
+[Compare with another build](/cache-results#compare-builds).
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+  - uses: jdx/mr-boxington-action@v1
+  - uses: actions/cache/restore@v6
+    id: baseline
+    with:
+      path: ${{ runner.temp }}/mbx-sessions
+      key: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ github.run_id }}
+      restore-keys: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/
+  - run: mbx test --workspace
+  - run: mbx explain --last --against "$RUNNER_TEMP/mbx-sessions"
+    continue-on-error: true
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      steps.baseline.outputs.cache-matched-key != ''
+  - name: Add this build's sessions to the baseline
+    id: sessions
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    shell: bash
+    run: |
+      shopt -s nullglob
+      mkdir -p "$RUNNER_TEMP/mbx-sessions"
+      for file in "$(mbx cache dir)"/sessions/v1/*.jsonl; do
+        cp "$file" "$RUNNER_TEMP/mbx-sessions/"
+      done
+      # Keep the newest 64 builds; session IDs sort in the order builds ran.
+      files=("$RUNNER_TEMP/mbx-sessions"/*.jsonl)
+      for ((i = 0; i < ${#files[@]} - 64; i++)); do rm -f "${files[i]}"; done
+      echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
+  - uses: actions/cache/save@v6
+    if: steps.sessions.outputs.count > 0
+    continue-on-error: true
+    with:
+      path: ${{ runner.temp }}/mbx-sessions
+      key: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ github.sha }}
+```
+
+Pull requests can restore cache entries saved on the default branch. A cache
+entry matches only a step that lists the same path, so every step uses
+`mbx-sessions`. The restore key matches no saved entry, so the prefix picks the
+newest one, and the explain step compares each crate with the newest recording
+of it in the default branch's saved builds: a changed toolchain, flag, feature,
+environment variable, source file, or dependency artifact. Workspace crates
+that CI compiles with [shared incremental state](/incremental) skip the lookup
+by design and are not listed. The step only reads, and `continue-on-error`
+keeps it from failing the job, whatever the baseline holds. See [Compare with another build](/cache-results#compare-builds) for the
+report.
+
+On the default branch, the job restores the previous entry and adds its own
+builds before saving. A crate that Cargo reused from a restored target
+directory has no compilation in the new build, and the older builds still
+record it. The step keeps the newest 64 builds, and if neither the restored
+entry nor this job holds a session file, nothing is saved.
+
+Each commit saves under its own key. Rerunning a job for a commit that already
+saved leaves that entry alone, and `continue-on-error` keeps the refused save
+from failing the rerun. An older commit's rerun saves only when its first run
+did not, which is the one way it can become the newest entry. Two runs on the
+default branch that overlap restore the same entry, and the one that saves
+last drops the builds only the other recorded; the next run records them
+again for whatever it compiles. A job-level `concurrency` group on the default
+branch would serialize the runs, but GitHub then cancels a waiting run when a
+newer one queues, so a push can go untested.
+
+The key names the workflow, the OS, and the job, separated by `/`, which a job
+ID cannot contain, so the prefix for a job named `test` does not also match the
+entries of `test-msrv`. Replace `ci` with a label of your own for each workflow
+file that uses the recipe, such as the file's name without `.yml`. Use letters,
+digits, `-`, or `_`: cache keys cannot contain a comma and ignore case. A
+workflow's display name is neither unique nor safe in a key. In a matrix whose variants share all three, such as
+two toolchains on one OS, add the matrix values to the `key` and
+`restore-keys` of both cache steps. Otherwise the variants share one baseline,
+and a pull request is compared with another variant's build:
+
+```yaml
+restore-keys: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ matrix.toolchain }}/
+```
 
 ## GitHub Actions cache
 
@@ -220,6 +310,41 @@ mbx still refuses to publish from a pull request. A bucket has no server to
 authorize anything, so make IAM agree: scope the role's trust policy to the
 branches allowed to assume it, and give pull request jobs a role that can only
 read. See [Who may publish](/remote-cache#who-may-publish).
+
+A fork pull request cannot assume the role. If the bucket is public, skip the
+credentials step for forks and set `MBX_REMOTE_S3_ANONYMOUS` so that they read it
+without credentials. See [Public buckets](/remote-cache#public-buckets).
+
+## OCI registry
+
+A registry needs nothing running. For `ghcr.io`, export `GITHUB_TOKEN`
+into the job and grant `packages: write` so later `mbx` steps can publish. For
+any other registry, set `MBX_REMOTE_TOKEN` instead.
+The action's `github-token` input installs mbx; it is not exported to those
+steps. A public package can be read without a token, so a fork pull request
+can restore it.
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+steps:
+  - uses: actions/checkout@v7
+  - uses: jdx/mr-boxington-action@v1
+    with:
+      backend: remote
+      remote-url: oci://ghcr.io/acme/app-cache
+      namespace: acme/backend
+  - run: mbx build --workspace --all-features
+```
+
+The first push creates a private package. Make it public before jobs that have
+no token should restore from it. mbx still refuses to publish from a pull
+request. See [Configure an OCI registry](/remote-cache#configure-an-oci-registry).
 
 ## Parallel Cargo steps
 
@@ -408,7 +533,12 @@ empty, mbx restores the fingerprints,
 [dep-info](/how-it-works#prediction-and-dep-info), build-script state, and
 target layout alongside the closure. Large compiler outputs stay in the store
 and are reflinked or copied into that layout rather than stored twice. Import
-leaves a non-empty target directory untouched.
+leaves a non-empty target directory untouched. State built with
+[flags for the native processor](/limits#native-code-stays-with-its-processor)
+is restored only on the same processor, and
+[crates that depend on `sqlx`](/limits#sqlx-query-macros) are left out of it.
+Bundles exported by earlier mbx releases restore their cached results but no
+scheduler state.
 
 A post phase exports the deduplicated closure of every receipt in this job:
 
@@ -421,6 +551,11 @@ Without `--group`, export covers only this checkout's last build. Add
 archives a directory itself, as `actions/cache` does; a tar inside that archive
 means every byte is written twice on restore. `jdx/mr-boxington-action` uses
 the directory form with mbx 1.12 or newer.
+
+Results a job recorded for its group stay in the store until the export, even
+when the disk is short of `gc.min_free_size`. That protection covers a build
+while it runs and lasts six hours after it finishes. See
+[When the disk runs low](/managed-targets#when-the-disk-runs-low).
 
 A post step should skip saving when no completed build was recorded, which
 export reports as `no completed mbx builds are recorded for export group`, or

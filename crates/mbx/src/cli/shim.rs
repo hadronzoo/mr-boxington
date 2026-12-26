@@ -11,14 +11,34 @@ const CARGO_SHIM_MODE_ENV: &str = "MBX_CARGO_SHIM_MODE";
 const CARGO_SHIM_PATH_ENV: &str = "MBX_CARGO_SHIM_PATH";
 pub(super) const CARGO_SHIM_DEPTH_ENV: &str = "MBX_CARGO_SHIM_DEPTH";
 pub(super) const CARGO_SHIM_CHAIN_ENV: &str = "MBX_CARGO_SHIM_CHAIN";
-/// Build scripts and Cargo subcommands legitimately reach the shim again, so a
+/// Build scripts and Cargo subcommands legitimately reach mbx again, so a
 /// repeat is not proof of a cycle. A real wrapper loop never stops, so a depth
 /// far beyond any plausible nesting is.
 const MAX_CARGO_SHIM_DEPTH: usize = 12;
-const CARGO_SHIM_NOTE_ENV: &str = "MBX_CARGO_SHIM_NOTE";
-/// Whether this process chose the loop note path, and so removes the note.
-static OWNS_LOOP_NOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MAX_CARGO_LOOP_RETRIES: usize = 128;
+pub(super) const CARGO_SHIM_NOTE_ENV: &str = "MBX_CARGO_SHIM_NOTE";
+const CARGO_SHIM_PROBES_ENV: &str = "MBX_CARGO_SHIM_PROBES";
+pub(super) const CARGO_GUARD_ENV: [&str; 4] = [
+    CARGO_SHIM_DEPTH_ENV,
+    CARGO_SHIM_CHAIN_ENV,
+    CARGO_SHIM_NOTE_ENV,
+    CARGO_SHIM_PROBES_ENV,
+];
 static PATH_BEFORE_SHIM_EXCLUSION: OnceLock<OsString> = OnceLock::new();
+
+/// The outermost Cargo selection owns the invocation's retry counter and
+/// fallback diagnosis, independently of individual metadata probes.
+pub(super) struct CargoSelection {
+    note: Option<PathBuf>,
+}
+
+impl Drop for CargoSelection {
+    fn drop(&mut self) {
+        if let Some(path) = &self.note {
+            remove_loop_note(path);
+        }
+    }
+}
 
 /// Whether this process was installed under Cargo's name by `mbx setup`.
 pub fn is_cargo_shim() -> bool {
@@ -50,17 +70,6 @@ fn is_cargo_shim_path(path: &OsStr) -> bool {
 
 /// Run an invocation received through the persistent Cargo shim.
 pub fn run_cargo_shim() -> Result<ExitCode> {
-    let result = run_cargo_shim_inner();
-    // Passthrough and early exits never read the note a loop may have left.
-    if OWNS_LOOP_NOTE.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some(path) = std::env::var_os(CARGO_SHIM_NOTE_ENV)
-    {
-        let _ = std::fs::remove_file(path);
-    }
-    result
-}
-
-fn run_cargo_shim_inner() -> Result<ExitCode> {
     let reported_shim = std::env::var_os(CARGO_SHIM_PATH_ENV)
         .map(PathBuf::from)
         .or_else(|| {
@@ -104,7 +113,7 @@ fn run_cargo_shim_inner() -> Result<ExitCode> {
         blaze_shim = Some(shim);
         real_cargo
     };
-    record_cargo_selection(&real_cargo, configured_cargo.as_deref())?;
+    let _selection = record_cargo_selection(&real_cargo, configured_cargo.as_deref())?;
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if mbx_disabled() {
         return run_real_cargo(&real_cargo, &arguments);
@@ -154,16 +163,13 @@ fn run_cargo_shim_inner() -> Result<ExitCode> {
         target_dir_env.as_deref(),
     ) {
         Ok(roots) => roots,
-        Err(reason) => match failed_probe(&real_cargo, &arguments, target_dir_env.as_deref()) {
+        Err(reason) => match failed_probe(&real_cargo, &arguments, target_dir_env.as_deref())? {
             FailedProbe::Roots(roots) => *roots,
             FailedProbe::Passthrough => return run_real_cargo(&real_cargo, &arguments),
             FailedProbe::Reject(retry_reason) => {
-                let reason = retry_reason.unwrap_or(reason);
-                let hint = take_loop_note()
-                    .map(|hint| format!(" ({hint})"))
-                    .unwrap_or_default();
+                let reason = probe_failure_reason(reason, retry_reason);
                 eyre::bail!(
-                    "could not verify Cargo build storage: metadata probing failed{hint}; run cargo metadata --no-deps --format-version 1 with the same manifest and configuration options to diagnose it: {reason}"
+                    "could not verify Cargo build storage: metadata probing failed; run cargo metadata --no-deps --format-version 1 with the same manifest and configuration options to diagnose it: {reason}"
                 )
             }
         },
@@ -177,11 +183,25 @@ fn run_cargo_shim_inner() -> Result<ExitCode> {
     super::cargo::run_with_roots(&config, &settings, &string_arguments, roots)
 }
 
-/// Fail promptly when the "real" Cargo this shim selected leads back into an
-/// mbx shim, as a custom wrapper script that execs mbx does. Each shim entry
+/// Fail promptly when the "real" Cargo mbx selected leads back into mbx,
+/// as a custom wrapper script that execs mbx does. Each Cargo entry
 /// exports its depth and the Cargo it selected so the next one can see them.
-fn record_cargo_selection(real_cargo: &OsStr, configured: Option<&OsStr>) -> Result<()> {
+fn record_cargo_selection(
+    real_cargo: &OsStr,
+    configured: Option<&OsStr>,
+) -> Result<CargoSelection> {
+    let owns_note = std::env::var_os(CARGO_SHIM_NOTE_ENV).is_none();
     let depth = std::env::var(CARGO_SHIM_DEPTH_ENV).ok();
+    let inherited_depth = depth
+        .as_deref()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if inherited_depth > 0 {
+        // Establish writable shared state before another Cargo child can run.
+        // Its budget activates only once a depth limit is actually reached.
+        charge_loop_retry(inherited_depth >= MAX_CARGO_SHIM_DEPTH)
+            .wrap_err("could not maintain Cargo recursion guard state")?;
+    }
     let chain = std::env::var_os(CARGO_SHIM_CHAIN_ENV);
     let (depth, chain) =
         match next_cargo_selection(depth.as_deref(), chain.as_deref(), real_cargo, configured) {
@@ -197,48 +217,213 @@ fn record_cargo_selection(real_cargo: &OsStr, configured: Option<&OsStr>) -> Res
     if let Some(chain) = chain {
         unsafe { std::env::set_var(CARGO_SHIM_CHAIN_ENV, chain) };
     }
-    if std::env::var_os(CARGO_SHIM_NOTE_ENV).is_none() {
-        unsafe { std::env::set_var(CARGO_SHIM_NOTE_ENV, loop_note_path()) };
-        OWNS_LOOP_NOTE.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    Ok(())
+    let note = owns_note.then(|| {
+        let path = loop_note_path();
+        unsafe { std::env::set_var(CARGO_SHIM_NOTE_ENV, &path) };
+        // Only the owner creates the counter. Direct Cargo queries can run
+        // even if this fails, but a nested entry must open the existing state
+        // successfully before it can spawn another child.
+        let _ = initialize_loop_retries(&path);
+        path
+    });
+    Ok(CargoSelection { note })
 }
 
 /// Where a re-entered shim leaves its diagnosis for the outermost one. The
 /// roots probe discards its child's stderr, and asking a rejected Cargo to run
 /// again just to read the answer would launch it when nothing was verified.
 fn loop_note_path() -> PathBuf {
-    mbx_cache_cargo::cache_root()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("cargo-shim-loop-{}", std::process::id()))
+    // Passthrough commands must not touch configured cache storage, which may
+    // be unavailable. The note is ephemeral coordination between children.
+    let root = std::env::temp_dir();
+    // A wrapper may change directories before re-entering mbx.
+    let root = std::path::absolute(&root).unwrap_or_else(|_| std::env::temp_dir());
+    root
+        // Containers sharing the cache can have identical process IDs. The
+        // inherited random name identifies this selection tree across them.
+        .join(format!(
+            "cargo-shim-loop-{}-{:032x}",
+            std::process::id(),
+            rand::random::<u128>()
+        ))
+}
+
+fn read_loop_note_at(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|note| note.contains("re-entered its Cargo shim"))
 }
 
 fn leave_loop_note(message: &str) {
-    let Some(path) = std::env::var_os(CARGO_SHIM_NOTE_ENV) else {
-        return;
-    };
-    if let Some(parent) = Path::new(&path).parent() {
+    let mut paths = cargo_chain(std::env::var_os(CARGO_SHIM_PROBES_ENV).as_deref());
+    if let Some(path) = std::env::var_os(CARGO_SHIM_NOTE_ENV) {
+        paths.push(PathBuf::from(path));
+    }
+    for path in paths {
+        write_loop_note(&path, message);
+    }
+}
+
+fn write_loop_note(path: &Path, message: &str) {
+    if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // `create_new` neither follows a planted link nor replaces a note.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
         let _ = std::io::Write::write_all(&mut file, message.as_bytes());
     }
 }
 
-fn take_loop_note() -> Option<String> {
-    let path = PathBuf::from(std::env::var_os(CARGO_SHIM_NOTE_ENV)?);
-    let note = std::fs::read_to_string(&path).ok();
-    let _ = std::fs::remove_file(&path);
-    note.and_then(|note| {
-        note.lines()
-            .find(|line| line.contains("re-entered its Cargo shim"))
-            .map(|line| line.trim().to_string())
-    })
+/// Each roots probe owns its diagnosis. Children report to every active
+/// ancestor probe, while a successful or unrelated sibling only drops its own
+/// note. The invocation-wide retry counter is independent of these notes.
+pub(super) struct CargoProbe {
+    previous: Option<OsString>,
+    note: PathBuf,
+}
+
+#[derive(Debug)]
+struct ProbeLoop(String);
+
+impl std::fmt::Display for ProbeLoop {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProbeLoop {}
+
+impl CargoProbe {
+    pub(super) fn new() -> Result<Self> {
+        let previous = std::env::var_os(CARGO_SHIM_PROBES_ENV);
+        let mut probes = cargo_chain(previous.as_deref());
+        let note = loop_note_path();
+        probes.push(note.clone());
+        let encoded =
+            serde_json::to_string(&probes.iter().map(|p| p.as_os_str()).collect::<Vec<_>>())?;
+        // CLI probing is single-threaded, before a cache session starts.
+        unsafe { std::env::set_var(CARGO_SHIM_PROBES_ENV, encoded) };
+        Ok(Self { previous, note })
+    }
+
+    pub(super) fn finish<T>(self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(error) => Err(read_loop_note_at(&self.note)
+                .map_or(error, |note| eyre::Report::new(ProbeLoop(note)))),
+            result => result,
+        }
+    }
+}
+
+impl Drop for CargoProbe {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.previous {
+                Some(previous) => std::env::set_var(CARGO_SHIM_PROBES_ENV, previous),
+                None => std::env::remove_var(CARGO_SHIM_PROBES_ENV),
+            }
+        }
+        let _ = std::fs::remove_file(&self.note);
+    }
+}
+
+fn retry_counter_path(note: &Path) -> PathBuf {
+    let mut path = note.as_os_str().to_owned();
+    path.push(".retries");
+    PathBuf::from(path)
+}
+
+fn remove_loop_note(note: &Path) {
+    let _ = std::fs::remove_file(note);
+    let _ = std::fs::remove_file(retry_counter_path(note));
+}
+
+/// Nested entries verify shared state is writable. Once a loop is detected,
+/// the counter bounds siblings even when a wrapper changes PATH every time.
+fn charge_loop_retry(activate: bool) -> Result<()> {
+    let Some(note) = std::env::var_os(CARGO_SHIM_NOTE_ENV) else {
+        return Ok(());
+    };
+    charge_loop_retry_at(Path::new(&note), activate)
+}
+
+fn initialize_loop_retries(note: &Path) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(retry_counter_path(note))?
+        .write_all(&0_u64.to_le_bytes())?;
+    Ok(())
+}
+
+fn charge_loop_retry_at(note: &Path, activate: bool) -> Result<()> {
+    use std::io::{Read, Seek, Write};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(retry_counter_path(note))?;
+    file.lock()?;
+    let mut bytes = [0; 8];
+    let state = match file.metadata()?.len() {
+        8 => {
+            file.read_exact(&mut bytes)?;
+            u64::from_le_bytes(bytes)
+        }
+        _ => eyre::bail!("invalid Cargo recursion guard state"),
+    };
+    let active = activate || state & (1 << 63) != 0;
+    let count = (state & !(1 << 63)) as usize;
+    if count >= MAX_CARGO_LOOP_RETRIES {
+        let diagnosis = read_loop_note_at(note).unwrap_or_default();
+        eyre::bail!(
+            "mbx re-entered its Cargo shim too many times: stopped after {count} retries in a failed invocation tree. {diagnosis}"
+        );
+    }
+    file.rewind()?;
+    // Always rewrite the fixed-size state, including inactive state, so an
+    // unwritable/full temporary filesystem fails before spawning a child.
+    let state = if active {
+        (1 << 63) | (count + 1) as u64
+    } else {
+        0
+    };
+    file.write_all(&state.to_le_bytes())?;
+    Ok(())
+}
+
+/// The Cargo paths inherited from earlier selections in this invocation tree.
+fn cargo_chain(chain: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(chain) = chain else {
+        return Vec::new();
+    };
+    if let Some(value) = chain.to_str()
+        && let Ok(paths) = serde_json::from_str::<Vec<OsString>>(value)
+    {
+        return paths.into_iter().map(PathBuf::from).collect();
+    }
+    // Accept diagnostic history from an older launcher in the same tree.
+    chain
+        .to_string_lossy()
+        .split('\n')
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// The depth and chain to export, given those this shim inherited.
@@ -251,18 +436,7 @@ fn next_cargo_selection(
     let depth = depth
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
-    // Diagnostic history, not a search path: a Cargo path may contain the PATH
-    // separator, so entries are newline-separated and kept as display text.
-    let mut selected = chain
-        .map(|chain| {
-            chain
-                .to_string_lossy()
-                .split('\n')
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut selected = cargo_chain(chain);
     selected.push(PathBuf::from(real_cargo));
     if depth >= MAX_CARGO_SHIM_DEPTH {
         let source = if configured == Some(real_cargo) {
@@ -280,11 +454,14 @@ fn next_cargo_selection(
             Path::new(real_cargo).display()
         );
     }
-    let chain = selected
-        .iter()
-        .map(|path| path.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // OsString serialization preserves non-UTF-8 bytes and newline-containing
+    // paths, while the error above still presents a human-readable chain.
+    let chain = serde_json::to_string(
+        &selected
+            .iter()
+            .map(|path| path.as_os_str())
+            .collect::<Vec<_>>(),
+    )?;
     Ok((depth + 1, Some(OsString::from(chain))))
 }
 
@@ -304,7 +481,7 @@ fn drop_dangling_managed_link(real_cargo: &OsStr, arguments: &[OsString]) {
     };
     if roots.target_dir != roots.workspace_root.join("target")
         || !std::fs::symlink_metadata(&roots.target_dir)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            .is_ok_and(|metadata| crate::target::is_directory_link(&roots.target_dir, &metadata))
     {
         return;
     }
@@ -381,10 +558,7 @@ fn enclosing_session(session_socket: Option<&OsStr>, exec_session: Option<&OsStr
 }
 
 pub(super) fn cargo_proxy_passthrough(arguments: &[OsString]) -> bool {
-    let cargo_arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
-        .collect::<Vec<_>>();
+    let cargo_arguments = mbx_cache_cargo::cargo_arguments(arguments);
     let command = super::launch::cargo_subcommand(arguments);
     if cargo_arguments.iter().any(|argument| {
         matches!(argument.to_str(), Some("-V" | "--help" | "-h"))
@@ -449,6 +623,19 @@ pub(super) enum FailedProbe {
     Reject(Option<eyre::Report>),
 }
 
+pub(super) fn probe_failure_reason(
+    original: eyre::Report,
+    retry: Option<eyre::Report>,
+) -> eyre::Report {
+    match retry {
+        Some(retry) if original.is::<ProbeLoop>() => {
+            eyre::eyre!("{original:#}\nExpanded alias metadata also failed: {retry:#}")
+        }
+        Some(retry) => retry,
+        None => original,
+    }
+}
+
 /// Decide what a failed roots probe leaves the caller able to do.
 ///
 /// Resolve once, then use the same arguments for root recovery and the
@@ -457,7 +644,7 @@ pub(super) fn failed_probe(
     cargo: &OsStr,
     arguments: &[OsString],
     target_dir_env: Option<&OsStr>,
-) -> FailedProbe {
+) -> Result<FailedProbe> {
     // An alias can name a manifest that the command line does not, so expand
     // it before reading the invocation: `i = "install --path /project"`
     // compiles a local package from a directory that has none of its own.
@@ -471,16 +658,19 @@ pub(super) fn failed_probe(
         && resolved.arguments != arguments
         && let Ok(expanded) = super::strings(&resolved.arguments)
     {
+        // A different manifest gives this probe a distinct invocation key.
+        // Preserve failures from earlier probes so recovery cannot restart
+        // their loops; the cumulative depth limit still applies.
         match super::cargo::cargo_roots_reported(cargo, &expanded, target_dir_env) {
-            Ok(roots) => return FailedProbe::Roots(Box::new(roots)),
+            Ok(roots) => return Ok(FailedProbe::Roots(Box::new(roots))),
             Err(reason) => retry_reason = Some(reason),
         }
     }
     if metadata_failure_passthrough(invocation.as_ref()) {
         note_uncached_passthrough(invocation.as_ref());
-        return FailedProbe::Passthrough;
+        return Ok(FailedProbe::Passthrough);
     }
-    FailedProbe::Reject(retry_reason)
+    Ok(FailedProbe::Reject(retry_reason))
 }
 
 /// Say that a command is running without a cache session. An external
@@ -556,65 +746,261 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Explicit commands need the same recursion guard as shim entries: a custom
+/// Cargo wrapper on PATH or in CARGO can exec `mbx` without entering shim mode.
+pub(super) fn prepare_explicit_cargo() -> Result<CargoSelection> {
+    let configured = std::env::var_os("CARGO");
+    prepare_explicit_cargo_environment()?;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    record_cargo_selection(&cargo, configured.as_deref())
+}
+
 /// Keep explicit `mbx build`-style commands from rediscovering a persistent
-/// Cargo shim or mise command wrapper on PATH.
-pub(super) fn prepare_explicit_cargo() -> Result<()> {
+/// Cargo shim, mise command wrapper, or a mise Cargo shim that proxies back to
+/// mbx on PATH.
+fn prepare_explicit_cargo_environment() -> Result<()> {
     let standalone_shim = super::setup_install_dir()
         .map(|directory| directory.join(if cfg!(windows) { "cargo.exe" } else { "cargo" }))
         .filter(|shim| shim.is_file());
-    let Some(path) = std::env::var_os("PATH") else {
-        return Ok(());
+    let original = std::env::var_os("PATH");
+    let configured = std::env::var_os("CARGO");
+    let scan = match &original {
+        Some(path) => path_without_cargo_proxies(path, standalone_shim.as_deref())?,
+        None => CargoProxyScan {
+            path: OsString::new(),
+            first_proxy: None,
+            first_mise_shim: None,
+        },
     };
-    let (path, proxy) = path_without_cargo_proxies(&path, standalone_shim.as_deref())?;
+    let configured_is_mise_shim = configured
+        .as_deref()
+        .map(Path::new)
+        .is_some_and(|candidate| {
+            !is_mise_command_wrapper_path(candidate) && is_mise_cargo_proxy_path(candidate)
+        });
+    let (proxy, skip_mise_shims) = if let Some(proxy) = scan.first_proxy {
+        // Only skip `mise/shims/cargo` when mise's active configuration maps
+        // `wrappers.cargo` to mbx — a non-mbx command wrapper or plain
+        // mise-managed Rust toolchain must not have its shim skipped.
+        let skip = (scan.first_mise_shim.is_some() || configured_is_mise_shim)
+            && mise_cargo_wrapper_configured_in_env();
+        (Some(proxy), skip)
+    } else if let Some(mise_shim) = scan.first_mise_shim
+        && mise_cargo_wrapper_configured_in_env()
+    {
+        (Some(mise_shim), true)
+    } else {
+        (None, false)
+    };
     let Some(proxy) = proxy else {
+        // No shim to step around. When nothing on PATH is Cargo, still start
+        // rustup's instead of failing to spawn `cargo`.
+        if configured.is_none()
+            && !original.as_deref().is_some_and(path_has_cargo)
+            && let Some(cargo) =
+                explicit_rustup_cargo(None, standalone_shim.as_deref(), rustup_cargo().as_deref())
+        {
+            // SAFETY: CLI dispatch is single-threaded here, before the cache
+            // session or any child process has started.
+            unsafe { std::env::set_var("CARGO", cargo) };
+        }
         return Ok(());
     };
     let cargo = resolve_explicit_cargo(
         &proxy,
         standalone_shim.as_deref(),
-        std::env::var_os("CARGO").as_deref(),
-        &path,
+        configured.as_deref(),
+        &scan.path,
+        rustup_cargo().as_deref(),
+        skip_mise_shims,
     )?;
     PATH_BEFORE_SHIM_EXCLUSION.get_or_init(|| std::env::var_os("PATH").unwrap_or_default());
     // SAFETY: CLI dispatch is single-threaded here, before the cache session
     // or any child process has started.
     unsafe {
-        std::env::set_var("PATH", path);
+        std::env::set_var("PATH", scan.path);
         std::env::set_var("CARGO", cargo);
     }
     Ok(())
 }
 
+struct CargoProxyScan {
+    path: OsString,
+    first_proxy: Option<PathBuf>,
+    first_mise_shim: Option<PathBuf>,
+}
+
 fn path_without_cargo_proxies(
     path: &OsStr,
     standalone_shim: Option<&Path>,
-) -> Result<(OsString, Option<PathBuf>)> {
+) -> Result<CargoProxyScan> {
     let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     let mut first_proxy = None;
+    let mut first_mise_shim = None;
     let directories = std::env::split_paths(path).filter(|directory| {
         let candidate = directory.join(name);
-        let is_standalone = standalone_shim.is_some_and(|shim| same_path(&candidate, shim));
-        let is_proxy =
-            candidate.is_file() && (is_standalone || is_mise_command_wrapper_path(&candidate));
-        if is_proxy {
-            first_proxy.get_or_insert(candidate);
+        // Without an installed shim, only mise wrapper/shim paths need a
+        // filesystem probe. PATH can include slow mounts even after the real
+        // Cargo.
+        if is_mise_command_wrapper_path(&candidate) {
+            if candidate.is_file() {
+                first_proxy.get_or_insert(candidate);
+                return false;
+            }
+            return true;
         }
-        !is_proxy
+        if standalone_shim.is_some_and(|shim| candidate.is_file() && same_path(&candidate, shim)) {
+            first_proxy.get_or_insert(candidate);
+            return false;
+        }
+        // Keep mise's shims directory on child PATH because it also serves
+        // unrelated tools, but record a `cargo` shim there so explicit Cargo
+        // resolution can skip it when mise wraps Cargo to mbx.
+        if first_mise_shim.is_none() && is_mise_shim_path(&candidate) && candidate.is_file() {
+            first_mise_shim = Some(candidate);
+        }
+        true
     });
-    Ok((std::env::join_paths(directories)?, first_proxy))
+    Ok(CargoProxyScan {
+        path: std::env::join_paths(directories)?,
+        first_proxy,
+        first_mise_shim,
+    })
 }
 
-/// Resolve Cargo for an explicit command without accepting its standalone shim.
+/// Whether mise's active configuration on disk maps `wrappers.cargo` to mbx.
+///
+/// Consulted only when a `mise/shims/cargo` entry is encountered, so
+/// mise-managed Rust shims and non-mbx cargo wrappers continue to resolve
+/// through mise.
+fn mise_cargo_wrapper_configured_in_env() -> bool {
+    let cwd = std::env::current_dir().ok();
+    let home = dirs::home_dir();
+    let files = mise_config_files_in(cwd.as_deref(), home.as_deref(), |name| {
+        std::env::var_os(name)
+    });
+    super::setup::mise_wrapper_is_configured_in_files(files.iter().map(PathBuf::as_path))
+}
+
+/// Candidate mise configuration files from lowest to highest precedence.
+fn mise_config_files_in(
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mise_envs: Vec<String> = env_get("MISE_ENV")
+        .and_then(|value| value.into_string().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|env| !env.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut global_overrides = Vec::new();
+    if let Some(global) = env_get("MISE_GLOBAL_CONFIG_FILE").filter(|value| !value.is_empty()) {
+        files.push(PathBuf::from(global));
+    } else {
+        let global_dir = env_get("MISE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env_get("XDG_CONFIG_HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|dir| PathBuf::from(dir).join("mise"))
+            })
+            .or_else(|| home.map(|home| home.join(".config").join("mise")));
+        if let Some(global_dir) = global_dir {
+            files.push(global_dir.join("config.toml"));
+            if let Ok(entries) = std::fs::read_dir(global_dir.join("conf.d")) {
+                let mut conf_d: Vec<PathBuf> = entries
+                    .filter_map(std::result::Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+                    .collect();
+                conf_d.sort();
+                files.extend(conf_d);
+            }
+            for env in &mise_envs {
+                files.push(global_dir.join(format!("config.{env}.toml")));
+            }
+            files.push(global_dir.join("config.local.toml"));
+            for env in &mise_envs {
+                files.push(global_dir.join(format!("config.{env}.local.toml")));
+            }
+            global_overrides.push(global_dir.join("config.override.toml"));
+            for env in &mise_envs {
+                global_overrides.push(global_dir.join(format!("config.{env}.override.toml")));
+            }
+        }
+    }
+    if let Some(cwd) = cwd {
+        let default_name =
+            env_get("MISE_DEFAULT_CONFIG_FILENAME").filter(|value| !value.is_empty());
+        let ancestors: Vec<&Path> = cwd.ancestors().collect();
+        for directory in ancestors.into_iter().rev() {
+            files.push(directory.join(".mise").join("config.toml"));
+            files.push(directory.join("mise.toml"));
+            files.push(directory.join(".mise.toml"));
+            if let Some(name) = &default_name {
+                files.push(directory.join(name));
+            }
+            for env in &mise_envs {
+                files.push(directory.join(".mise").join(format!("config.{env}.toml")));
+                files.push(directory.join(format!("mise.{env}.toml")));
+                files.push(directory.join(format!(".mise.{env}.toml")));
+            }
+            files.push(directory.join(".mise").join("config.local.toml"));
+            files.push(directory.join("mise.local.toml"));
+            files.push(directory.join(".mise.local.toml"));
+            for env in &mise_envs {
+                files.push(
+                    directory
+                        .join(".mise")
+                        .join(format!("config.{env}.local.toml")),
+                );
+                files.push(directory.join(format!("mise.{env}.local.toml")));
+                files.push(directory.join(format!(".mise.{env}.local.toml")));
+            }
+            files.push(directory.join(".mise").join("config.override.toml"));
+            files.push(directory.join("mise.override.toml"));
+            files.push(directory.join(".mise.override.toml"));
+            for env in &mise_envs {
+                files.push(
+                    directory
+                        .join(".mise")
+                        .join(format!("config.{env}.override.toml")),
+                );
+                files.push(directory.join(format!("mise.{env}.override.toml")));
+                files.push(directory.join(format!(".mise.{env}.override.toml")));
+            }
+        }
+    }
+    // Global override files outrank project configs in mise.
+    files.extend(global_overrides);
+    if let Some(explicit) = env_get("MISE_CONFIG_FILE").filter(|value| !value.is_empty()) {
+        files.push(PathBuf::from(explicit));
+    }
+    files
+}
+
+/// Resolve Cargo for an explicit command without accepting its standalone shim
+/// or a mise Cargo proxy.
 fn resolve_explicit_cargo(
     proxy: &Path,
     standalone_shim: Option<&Path>,
     configured: Option<&OsStr>,
     path: &OsStr,
+    rustup: Option<&Path>,
+    skip_mise_shims: bool,
 ) -> Result<OsString> {
     if let Some(configured) = configured.map(Path::new).filter(|candidate| {
         candidate.is_absolute()
             && candidate.is_file()
             && !is_mise_command_wrapper_path(candidate)
+            && !(skip_mise_shims && is_mise_cargo_proxy_path(candidate))
             && standalone_shim.is_none_or(|shim| !same_path(candidate, shim))
     }) {
         return Ok(configured.as_os_str().to_owned());
@@ -622,13 +1008,83 @@ fn resolve_explicit_cargo(
     let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     for directory in std::env::split_paths(path) {
         let candidate = directory.join(name);
-        if candidate.is_file() {
+        if candidate.is_file() && !(skip_mise_shims && is_mise_cargo_proxy_path(&candidate)) {
             return Ok(candidate.into_os_string());
         }
     }
+    if let Some(cargo) = explicit_rustup_cargo(Some(proxy), standalone_shim, rustup) {
+        return Ok(cargo);
+    }
+    missing_real_cargo(proxy, rustup)
+}
+
+fn path_has_cargo(path: &OsStr) -> bool {
+    let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    std::env::split_paths(path).any(|directory| directory.join(name).is_file())
+}
+
+/// Rustup's Cargo for an explicit command, unless it is a shim or mise proxy.
+fn explicit_rustup_cargo(
+    proxy: Option<&Path>,
+    standalone_shim: Option<&Path>,
+    rustup: Option<&Path>,
+) -> Option<OsString> {
+    rustup
+        .filter(|candidate| {
+            candidate.is_file()
+                && !is_mise_cargo_proxy_path(candidate)
+                && [proxy, standalone_shim]
+                    .into_iter()
+                    .flatten()
+                    .all(|shim| !same_path(candidate, shim))
+        })
+        .map(|candidate| candidate.as_os_str().to_owned())
+}
+
+/// Rustup's Cargo for the running shim, unless it is that shim, sits beside
+/// it, or is a mise proxy.
+fn shim_rustup_cargo(current: &Path, rustup: Option<&Path>) -> Option<OsString> {
+    let current_dir = current.parent();
+    rustup
+        .filter(|candidate| {
+            candidate.is_file()
+                && !is_mise_cargo_proxy_path(candidate)
+                && !same_path(candidate, current)
+                && current_dir.is_none_or(|current_dir| {
+                    candidate
+                        .parent()
+                        .is_some_and(|parent| !same_path(parent, current_dir))
+                })
+        })
+        .map(|candidate| candidate.as_os_str().to_owned())
+}
+
+/// Rustup's default Cargo. A non-interactive login, such as a command over
+/// ssh, often starts without `~/.cargo/bin` on PATH even though Rust is
+/// installed there.
+fn rustup_cargo() -> Option<PathBuf> {
+    rustup_cargo_in(
+        std::env::var_os("CARGO_HOME").as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn rustup_cargo_in(cargo_home: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    let cargo_home = match cargo_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home?.join(".cargo"),
+    };
+    let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    Some(cargo_home.join("bin").join(name)).filter(|candidate| candidate.is_absolute())
+}
+
+fn missing_real_cargo(excluded: &Path, rustup: Option<&Path>) -> Result<OsString> {
+    let checked = rustup.map_or_else(String::new, |candidate| {
+        format!(" or at {}", candidate.display())
+    });
     eyre::bail!(
-        "could not find the real Cargo after excluding {}",
-        proxy.display()
+        "could not find the real Cargo on PATH{checked} after excluding {}. Add the directory holding Cargo to PATH, or set CARGO to its absolute path",
+        excluded.display()
     )
 }
 
@@ -655,9 +1111,29 @@ fn path_without_shim(shim: &Path, path: &OsStr) -> Result<OsString> {
     let Some(shim_dir) = shim.parent() else {
         return Ok(path.to_owned());
     };
-    std::env::join_paths(
-        std::env::split_paths(path).filter(|directory| !same_path(directory, shim_dir)),
-    )
+    // Canonicalizing each PATH component crosses the mount boundary repeatedly
+    // on WSL. Only an alias of the shim directory can have the same file ID.
+    #[cfg(unix)]
+    let shim_metadata = shim_dir.metadata().ok();
+    std::env::join_paths(crate::util::filter_paths(
+        std::env::split_paths(path),
+        |directory| {
+            if directory == shim_dir {
+                return false;
+            }
+            #[cfg(unix)]
+            if let Some(shim) = &shim_metadata {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(entry) = directory.metadata() else {
+                    return true;
+                };
+                if (entry.dev(), entry.ino()) != (shim.dev(), shim.ino()) {
+                    return true;
+                }
+            }
+            !same_path(directory, shim_dir)
+        },
+    ))
     .map_err(Into::into)
 }
 
@@ -675,8 +1151,16 @@ fn resolve_real_cargo(current: &Path) -> Result<OsString> {
     if let Some(cargo) = configured_real_cargo(current, configured.as_deref()) {
         return Ok(cargo);
     }
-    let path = std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("PATH is not set"))?;
-    resolve_real_cargo_from(current, None, &path)
+    let rustup = rustup_cargo();
+    let Some(path) = std::env::var_os("PATH") else {
+        // Nothing to search: an empty PATH entry would mean the working
+        // directory, so only rustup's Cargo is a candidate.
+        return match shim_rustup_cargo(current, rustup.as_deref()) {
+            Some(cargo) => Ok(cargo),
+            None => missing_real_cargo(current, rustup.as_deref()),
+        };
+    };
+    resolve_real_cargo_from(current, None, &path, rustup.as_deref())
 }
 
 fn configured_real_cargo(current: &Path, configured: Option<&OsStr>) -> Option<OsString> {
@@ -753,6 +1237,7 @@ fn resolve_real_cargo_from(
     current: &Path,
     configured: Option<&OsStr>,
     path: &OsStr,
+    rustup: Option<&Path>,
 ) -> Result<OsString> {
     let current_dir = current.parent();
     if let Some(cargo) = configured_real_cargo(current, configured) {
@@ -760,18 +1245,18 @@ fn resolve_real_cargo_from(
     }
     let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     for directory in std::env::split_paths(path) {
-        if current_dir.is_some_and(|current_dir| same_path(&directory, current_dir)) {
-            continue;
-        }
         let candidate = directory.join(name);
-        if candidate.is_file() && !is_mise_cargo_proxy_path(&candidate) {
+        if candidate.is_file()
+            && current_dir.is_none_or(|current_dir| !same_path(&directory, current_dir))
+            && !is_mise_cargo_proxy_path(&candidate)
+        {
             return Ok(candidate.into_os_string());
         }
     }
-    eyre::bail!(
-        "could not find the real Cargo after excluding {}",
-        current.display()
-    )
+    if let Some(cargo) = shim_rustup_cargo(current, rustup) {
+        return Ok(cargo);
+    }
+    missing_real_cargo(current, rustup)
 }
 
 fn run_real_cargo(cargo: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
@@ -787,6 +1272,37 @@ fn run_real_cargo(cargo: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_selections_with_the_same_pid_have_distinct_loop_notes() {
+        assert_ne!(loop_note_path(), loop_note_path());
+    }
+
+    #[test]
+    fn a_missing_or_truncated_counter_cannot_restart_a_failed_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note");
+        initialize_loop_retries(&note).unwrap();
+        for _ in 0..MAX_CARGO_LOOP_RETRIES {
+            charge_loop_retry_at(&note, true).unwrap();
+        }
+        assert!(charge_loop_retry_at(&note, true).is_err());
+        let counter = retry_counter_path(&note);
+        std::fs::remove_file(&counter).unwrap();
+        assert!(charge_loop_retry_at(&note, false).is_err());
+        assert!(!counter.exists(), "a missing counter must not be recreated");
+        std::fs::write(&counter, b"").unwrap();
+        assert!(charge_loop_retry_at(&note, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_chain_preserves_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let cargo = OsString::from_vec(b"/tool-\xff/cargo".to_vec());
+        let (_, chain) = next_cargo_selection(None, None, &cargo, None).unwrap();
+        assert_eq!(cargo_chain(chain.as_deref()), vec![PathBuf::from(cargo)]);
+    }
 
     #[test]
     fn repeated_cargo_shim_entry_fails_with_the_selected_cargo() {
@@ -805,7 +1321,10 @@ mod tests {
         let (depth, chain) =
             next_cargo_selection(Some("2"), None, OsStr::new("/usr/bin/cargo"), None).unwrap();
         assert_eq!(depth, 3);
-        assert_eq!(chain.as_deref(), Some(OsStr::new("/usr/bin/cargo")));
+        assert_eq!(
+            cargo_chain(chain.as_deref()),
+            vec![PathBuf::from("/usr/bin/cargo")]
+        );
     }
 
     #[test]
@@ -990,7 +1509,7 @@ mod tests {
         let path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
 
         assert_eq!(
-            resolve_real_cargo_from(&shim, Some(shim.as_os_str()), &path).unwrap(),
+            resolve_real_cargo_from(&shim, Some(shim.as_os_str()), &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1014,7 +1533,7 @@ mod tests {
         assert_eq!(active, shim);
         let path = path_without_shim(&active, &path).unwrap();
         assert_eq!(
-            resolve_real_cargo_from(&active, None, &path).unwrap(),
+            resolve_real_cargo_from(&active, None, &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1038,7 +1557,7 @@ mod tests {
         assert_eq!(active, shim);
         let path = path_without_shim(&active, &path).unwrap();
         assert_eq!(
-            resolve_real_cargo_from(&active, None, &path).unwrap(),
+            resolve_real_cargo_from(&active, None, &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1093,7 +1612,7 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_real_cargo_from(&shim, Some(mise_shim.as_os_str()), &path).unwrap(),
+            resolve_real_cargo_from(&shim, Some(mise_shim.as_os_str()), &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1116,7 +1635,25 @@ mod tests {
     }
 
     #[test]
-    fn explicit_cargo_excludes_mise_wrapper_from_child_path() {
+    fn explicit_cargo_without_a_shim_still_excludes_late_mise_wrappers() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        let empty = directory.path().join("empty/command-wrappers/bin");
+        let wrapper = directory.path().join("mise/command-wrappers/bin");
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        for dir in [&real, &wrapper] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(name), b"cargo").unwrap();
+        }
+        let path = std::env::join_paths([&real, &empty, &wrapper]).unwrap();
+        let scan = path_without_cargo_proxies(&path, None).unwrap();
+        assert_eq!(scan.path, std::env::join_paths([real, empty]).unwrap());
+        assert_eq!(scan.first_proxy, Some(wrapper.join(name)));
+        assert_eq!(scan.first_mise_shim, None);
+    }
+
+    #[test]
+    fn explicit_cargo_excludes_mise_wrapper_from_child_path_and_skips_wrapping_mise_shim() {
         let directory = tempfile::tempdir().unwrap();
         let wrapper_dir = directory.path().join("command-wrappers/bin");
         let shim_dir = directory.path().join("mbx/bin");
@@ -1146,17 +1683,127 @@ mod tests {
         ])
         .unwrap();
 
-        let (path, proxy) = path_without_cargo_proxies(&path, Some(&shim)).unwrap();
+        let scan = path_without_cargo_proxies(&path, Some(&shim)).unwrap();
 
-        assert_eq!(proxy, Some(wrapper.clone()));
+        assert_eq!(scan.first_proxy, Some(wrapper.clone()));
+        assert_eq!(scan.first_mise_shim, Some(mise_shim.clone()));
+        // Keep mise/shims on PATH so unrelated mise-shimmed tools keep working.
         assert_eq!(
-            std::env::split_paths(&path).collect::<Vec<_>>(),
+            std::env::split_paths(&scan.path).collect::<Vec<_>>(),
             vec![mise_shims_dir, tool_dir, real_dir]
         );
+        // When mise wraps cargo to mbx, skip mise/shims/cargo to avoid a double-hop.
         assert_eq!(
-            resolve_explicit_cargo(&wrapper, Some(&shim), Some(shim.as_os_str()), &path).unwrap(),
+            resolve_explicit_cargo(
+                &wrapper,
+                Some(&shim),
+                Some(shim.as_os_str()),
+                &scan.path,
+                None,
+                true,
+            )
+            .unwrap(),
+            real.clone().into_os_string()
+        );
+        // Also reject CARGO=mise/shims/cargo when mise wraps cargo.
+        assert_eq!(
+            resolve_explicit_cargo(
+                &wrapper,
+                Some(&shim),
+                Some(mise_shim.as_os_str()),
+                &scan.path,
+                None,
+                true,
+            )
+            .unwrap(),
+            real.into_os_string()
+        );
+    }
+
+    #[test]
+    fn explicit_cargo_keeps_mise_shim_when_mise_does_not_wrap_cargo() {
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("mbx/bin");
+        let mise_shims_dir = directory.path().join("mise/shims");
+        let system_dir = directory.path().join("system/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&mise_shims_dir).unwrap();
+        std::fs::create_dir_all(&system_dir).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let shim = shim_dir.join(name);
+        let mise_shim = mise_shims_dir.join(name);
+        let system_cargo = system_dir.join(name);
+        std::fs::write(&shim, b"mbx shim").unwrap();
+        std::fs::write(&mise_shim, b"mise rust shim").unwrap();
+        std::fs::write(&system_cargo, b"system cargo").unwrap();
+
+        // Both with another cargo later on PATH and when mise/shims/cargo is
+        // the only cargo on PATH, mise-managed Rust must not be skipped.
+        let path_with_system =
+            std::env::join_paths([&shim_dir, &mise_shims_dir, &system_dir]).unwrap();
+        let scan = path_without_cargo_proxies(&path_with_system, Some(&shim)).unwrap();
+        assert_eq!(scan.first_mise_shim, Some(mise_shim.clone()));
+        assert_eq!(
+            resolve_explicit_cargo(&shim, Some(&shim), None, &scan.path, None, false).unwrap(),
+            mise_shim.clone().into_os_string()
+        );
+
+        let path_only_mise = std::env::join_paths([&shim_dir, &mise_shims_dir]).unwrap();
+        let scan = path_without_cargo_proxies(&path_only_mise, Some(&shim)).unwrap();
+        assert_eq!(
+            resolve_explicit_cargo(&shim, Some(&shim), None, &scan.path, None, false).unwrap(),
+            mise_shim.clone().into_os_string()
+        );
+        assert_eq!(
+            resolve_explicit_cargo(
+                &shim,
+                Some(&shim),
+                Some(mise_shim.as_os_str()),
+                &scan.path,
+                None,
+                false,
+            )
+            .unwrap(),
             mise_shim.into_os_string()
         );
+    }
+
+    #[test]
+    fn mise_config_file_discovery_tracks_wrapper_precedence() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let global_dir = home.join(".config/mise");
+        let project = directory.path().join("workspace/sub");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        // No wrapper configured anywhere -> false.
+        let files = mise_config_files_in(Some(&project), Some(&home), |_| None);
+        assert!(!super::super::setup::mise_wrapper_is_configured_in_files(
+            files.iter().map(PathBuf::as_path)
+        ));
+
+        // Global config enables the mbx wrapper -> true.
+        std::fs::write(
+            global_dir.join("config.toml"),
+            "wrappers = { cargo = { command = \"mbx\", env = { MBX_CARGO_SHIM_MODE = \"1\" } } }\n",
+        )
+        .unwrap();
+        let files = mise_config_files_in(Some(&project), Some(&home), |_| None);
+        assert!(super::super::setup::mise_wrapper_is_configured_in_files(
+            files.iter().map(PathBuf::as_path)
+        ));
+
+        // Project mise.toml overrides wrappers.cargo to another command -> false.
+        std::fs::write(
+            directory.path().join("workspace/mise.toml"),
+            "[wrappers.cargo]\ncommand = \"other\"\n",
+        )
+        .unwrap();
+        let files = mise_config_files_in(Some(&project), Some(&home), |_| None);
+        assert!(!super::super::setup::mise_wrapper_is_configured_in_files(
+            files.iter().map(PathBuf::as_path)
+        ));
     }
 
     #[cfg(unix)]
@@ -1177,10 +1824,133 @@ mod tests {
         std::fs::write(&real, b"real").unwrap();
         let path = std::env::join_paths([&shim_link, &real_dir]).unwrap();
 
+        let missing = directory.path().join("missing");
+        let mixed = std::env::join_paths([&shim_link, &missing, &shim_dir, &real_dir]).unwrap();
         assert_eq!(
-            resolve_real_cargo_from(&shim, None, &path).unwrap(),
+            std::env::split_paths(&path_without_shim(&shim, &mixed).unwrap()).collect::<Vec<_>>(),
+            [missing, real_dir]
+        );
+        assert_eq!(
+            resolve_real_cargo_from(&shim, None, &path, None).unwrap(),
             real.into_os_string()
         );
+    }
+
+    #[test]
+    fn cargo_resolution_falls_back_to_rustup_when_path_has_only_the_shim() {
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("shim");
+        let rustup_dir = directory.path().join("cargo-home/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&rustup_dir).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let shim = shim_dir.join(name);
+        let rustup = rustup_dir.join(name);
+        std::fs::write(&shim, b"shim").unwrap();
+        std::fs::write(&rustup, b"real").unwrap();
+        let path = path_without_shim(&shim, &std::env::join_paths([&shim_dir]).unwrap()).unwrap();
+
+        assert_eq!(
+            resolve_real_cargo_from(&shim, None, &path, Some(&rustup)).unwrap(),
+            rustup.clone().into_os_string()
+        );
+        assert_eq!(
+            resolve_explicit_cargo(&shim, Some(&shim), None, &path, Some(&rustup), false).unwrap(),
+            rustup.into_os_string()
+        );
+    }
+
+    #[test]
+    fn rustup_fallback_never_selects_the_shim() {
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("cargo-home/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let shim = shim_dir.join(name);
+        std::fs::write(&shim, b"shim").unwrap();
+        let path = std::env::join_paths([directory.path().join("empty")]).unwrap();
+
+        let error = resolve_real_cargo_from(&shim, None, &path, Some(&shim))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("set CARGO"), "{error}");
+        assert!(error.contains(&shim.display().to_string()), "{error}");
+        assert!(
+            resolve_explicit_cargo(&shim, Some(&shim), None, &path, Some(&shim), false).is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustup_fallback_rejects_a_link_to_the_active_shim() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("shim");
+        let rustup_dir = directory.path().join("cargo-home/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&rustup_dir).unwrap();
+        let shim = shim_dir.join("cargo");
+        let rustup = rustup_dir.join("cargo");
+        std::fs::write(&shim, b"shim").unwrap();
+        symlink(&shim, &rustup).unwrap();
+        let path = std::env::join_paths([directory.path().join("empty")]).unwrap();
+
+        assert_eq!(shim_rustup_cargo(&shim, Some(&rustup)), None);
+        assert!(resolve_real_cargo_from(&shim, None, &path, Some(&rustup)).is_err());
+        assert_eq!(
+            explicit_rustup_cargo(Some(&shim), None, Some(&rustup)),
+            None
+        );
+    }
+
+    #[test]
+    fn rustup_fallback_rejects_a_mise_shim() {
+        let directory = tempfile::tempdir().unwrap();
+        let shims = directory.path().join("mise/shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let mise_shim = shims.join(name);
+        std::fs::write(&mise_shim, b"mise").unwrap();
+        let shim = directory.path().join("shim").join(name);
+
+        assert_eq!(explicit_rustup_cargo(None, None, Some(&mise_shim)), None);
+        assert_eq!(shim_rustup_cargo(&shim, Some(&mise_shim)), None);
+    }
+
+    #[test]
+    fn path_has_cargo_finds_only_an_existing_cargo() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = directory.path().join("empty");
+        let tools = directory.path().join("tools");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        assert!(!path_has_cargo(
+            &std::env::join_paths([&empty, &tools]).unwrap()
+        ));
+        std::fs::write(tools.join(name), b"real").unwrap();
+        assert!(path_has_cargo(
+            &std::env::join_paths([&empty, &tools]).unwrap()
+        ));
+    }
+
+    #[test]
+    fn rustup_cargo_prefers_cargo_home_over_the_home_directory() {
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let cargo_home = directory.path().join("cargo-home");
+        assert_eq!(
+            rustup_cargo_in(Some(cargo_home.as_os_str()), Some(&home)),
+            Some(cargo_home.join("bin").join(name))
+        );
+        assert_eq!(
+            rustup_cargo_in(Some(OsStr::new("")), Some(&home)),
+            Some(home.join(".cargo/bin").join(name))
+        );
+        assert_eq!(rustup_cargo_in(None, None), None);
+        assert_eq!(rustup_cargo_in(Some(OsStr::new("relative")), None), None);
     }
 
     #[test]

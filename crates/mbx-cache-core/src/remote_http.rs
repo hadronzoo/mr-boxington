@@ -4,6 +4,9 @@
 //! implements the full v1 protocol, including the negotiated blob-pack and
 //! batched-lookup extensions that only a protocol server offers.
 
+use crate::reachability::Reachability;
+use crate::stall::StallBudget;
+use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
     ActionPromiseCompletion, ActionPromiseJoin, ActionPromiseState, BLOB_MEDIA_TYPE,
@@ -14,8 +17,9 @@ use crate::{
     MAX_ACTION_RESULT_BYTES, MAX_REMOTE_BLOB_BYTES, MAX_REMOTE_JSON_BYTES,
     MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
     PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
-    RemoteActionResult, RemoteBlobPack, RemoteCacheConfig, TASK_ACTION_MANIFEST_MEDIA_TYPE,
-    is_transient, parse_strong_etag, quoted_etag, read_bounded_json, read_json_within, retry_async,
+    RemoteActionResult, RemoteBlobAbsent, RemoteBlobPack, RemoteCacheConfig,
+    TASK_ACTION_MANIFEST_MEDIA_TYPE, parse_strong_etag, quoted_etag, read_bounded_json,
+    read_json_idle, read_json_within, retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{Result, bail, eyre};
@@ -28,11 +32,11 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use url::{Host, Url};
@@ -140,13 +144,18 @@ const MAX_UPLOAD_BLOB_PACK_BYTES: u64 = 64 * 1024 * 1024;
 /// `Default` is also the answer for a server with no capabilities endpoint:
 /// no blob packs and no compression, which is exactly how every request
 /// behaved before either feature existed.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct NegotiatedCapabilities {
     blob_packs: Option<BlobPackLimits>,
     blob_pack_uploads: Option<BlobPackLimits>,
     action_batches: Option<usize>,
     zstd_uploads: bool,
     action_promises: bool,
+    /// The newest action descriptor schema the server accepts, per action kind.
+    ///
+    /// Empty when the server advertises none, which says nothing about what it
+    /// accepts rather than that it accepts nothing.
+    action_schemas: Arc<BTreeMap<String, u8>>,
 }
 
 #[derive(Serialize)]
@@ -172,6 +181,10 @@ pub(crate) struct HttpRemoteCache {
     base_url: Url,
     namespace: String,
     client: reqwest::Client,
+    /// The client for blob uploads, whose bodies may take longer to send than
+    /// the read timeout of `client` allows.
+    upload_client: reqwest::Client,
+    upload_idle_timeout: Duration,
     credential: RemoteCacheCredential,
     download_timeout: Duration,
     retries: i64,
@@ -180,6 +193,9 @@ pub(crate) struct HttpRemoteCache {
     blob_pack_uploads_disabled: AtomicBool,
     action_batches_disabled: AtomicBool,
     action_promises_disabled: AtomicBool,
+    /// Action kinds whose uploads this session skipped because the server
+    /// accepts only an older descriptor schema, so each is reported once.
+    outdated_action_kinds: Mutex<BTreeSet<String>>,
     /// Wall clock this session may lose to reads that fail before it stops
     /// asking.
     ///
@@ -192,52 +208,8 @@ pub(crate) struct HttpRemoteCache {
     /// The same bound for uploads, charged per failed attempt rather than per
     /// object so concurrent uploads stop retrying together.
     write_stall: StallBudget,
-}
-
-/// Wall clock a session may lose to failed requests of one kind before it
-/// stops making them.
-struct StallBudget {
-    budget: Duration,
-    lost_nanos: AtomicU64,
-    abandoned: AtomicBool,
-}
-
-impl StallBudget {
-    fn new() -> Self {
-        Self {
-            // Zero keeps asking no matter how long the remote takes to fail.
-            budget: Duration::ZERO,
-            lost_nanos: AtomicU64::new(0),
-            abandoned: AtomicBool::new(false),
-        }
-    }
-
-    fn abandoned(&self) -> bool {
-        self.abandoned.load(Ordering::Relaxed)
-    }
-
-    /// Charge a failure's elapsed time. Crossing the budget abandons the kind
-    /// of request for the rest of the session and says so once.
-    fn charge(&self, elapsed: Duration, what: &str) {
-        if self.budget.is_zero() {
-            return;
-        }
-        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let total = self
-            .lost_nanos
-            .fetch_add(nanos, Ordering::Relaxed)
-            .saturating_add(nanos);
-        if Duration::from_nanos(total) < self.budget {
-            return;
-        }
-        if !self.abandoned.swap(true, Ordering::Relaxed) {
-            warn!(
-                "remote cache {what} gave up after losing {:?} to failed requests, over the {:?} budget; skipping them for the rest of this session",
-                Duration::from_nanos(total),
-                self.budget
-            );
-        }
-    }
+    /// Whether the server has been accepting connections.
+    reachability: Reachability,
 }
 
 impl HttpRemoteCache {
@@ -253,15 +225,30 @@ impl HttpRemoteCache {
                 .is_some_and(|audience| !audience.trim().is_empty());
         validate_remote_url(&config.base_url, authenticated)?;
         let client = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
+        let upload_client = reqwest::Client::builder()
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let credential = remote_credential(&config, client.clone())?;
+        let base_url = normalized_base_url(config.base_url);
         Ok(Self {
-            base_url: normalized_base_url(config.base_url),
+            reachability: Reachability::new(client.clone(), base_url.clone()),
+            base_url,
             namespace: config.namespace,
             client,
+            upload_client,
+            upload_idle_timeout: config.read_timeout,
             credential,
             download_timeout: config.download_timeout,
             retries: config.retries,
@@ -270,19 +257,20 @@ impl HttpRemoteCache {
             blob_pack_uploads_disabled: AtomicBool::new(false),
             action_batches_disabled: AtomicBool::new(false),
             action_promises_disabled: AtomicBool::new(false),
-            read_stall: StallBudget::new(),
-            write_stall: StallBudget::new(),
+            outdated_action_kinds: Mutex::new(BTreeSet::new()),
+            read_stall: StallBudget::new("reads"),
+            write_stall: StallBudget::new("uploads"),
         })
     }
 
     /// Set the budget from [`RemoteCacheClient::with_read_stall_budget`].
     pub(crate) fn set_read_stall_budget(&mut self, budget: Duration) {
-        self.read_stall.budget = budget;
+        self.read_stall.set_budget(budget);
     }
 
     /// Set the budget from [`RemoteCacheClient::with_write_stall_budget`].
     pub(crate) fn set_write_stall_budget(&mut self, budget: Duration) {
-        self.write_stall.budget = budget;
+        self.write_stall.set_budget(budget);
     }
 
     /// Whether this session has given up on reading from the remote.
@@ -295,12 +283,22 @@ impl HttpRemoteCache {
         self.write_stall.abandoned()
     }
 
+    /// Whether requests are being skipped because the server is unreachable.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        self.reachability.is_unreachable()
+    }
+
+    /// Send a request to the cache server, unless it is unreachable.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.reachability.send(request).await
+    }
+
     /// Charge a failed read against the session's stall budget.
     ///
     /// Only failures are charged: a slow read that returns an object paid for
     /// itself, while a slow read that returns nothing is pure loss.
     fn charge_read_stall(&self, elapsed: Duration) {
-        self.read_stall.charge(elapsed, "reads");
+        self.read_stall.charge(elapsed);
     }
 
     /// Negotiated capabilities, asked for on behalf of an upload.
@@ -317,38 +315,82 @@ impl HttpRemoteCache {
         self.capabilities
             .get_or_try_init(|| self.write_attempt(self.fetch_capabilities(true)))
             .await
-            .copied()
+            .cloned()
     }
 
-    /// Run one upload attempt against the write budget.
+    /// Negotiated capabilities for an upload that can be sent without them.
     ///
-    /// Only transient failures (timeouts, refused connections, 5xx) are
-    /// charged: a 4xx says the request was wrong, not that the server is
-    /// unhealthy. Charging each attempt, instead of each finished upload, lets
-    /// every in-flight upload stop at its next retry once the budget is spent,
-    /// so a down server costs about one timeout rather than one per upload.
-    async fn write_attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
-        if self.writes_abandoned() {
-            bail!("remote cache uploads were abandoned for this session");
-        }
-        let started_at = Instant::now();
-        let result = attempt.await;
-        if let Err(error) = &result
-            && is_transient(error)
-        {
-            self.write_stall.charge(started_at.elapsed(), "uploads");
-            // The charge that spends the budget ends the retries too, rather
-            // than leaving `retry_async` to back off and find out next attempt.
-            if self.writes_abandoned() {
-                bail!("remote cache uploads were abandoned for this session");
+    /// `None` when they could not be read, which leaves the upload to go ahead
+    /// on what every server takes. The exception is a lookup whose own failed
+    /// connection showed the remote to be unreachable. The upload would be
+    /// refused unsent, and returning the failure in its place is what lets
+    /// the lookup be counted as a request that was sent, apart from the upload
+    /// that was not.
+    async fn capabilities_for_upload(&self) -> Result<Option<NegotiatedCapabilities>> {
+        match self.upload_capabilities().await {
+            Ok(capabilities) => Ok(Some(capabilities)),
+            Err(error) if crate::reachability::failed_as_unreachable(&error) => {
+                Err(crate::reachability::unsent_after(error))
             }
+            Err(_) => Ok(None),
         }
-        result
+    }
+
+    /// Run one upload attempt against the write budget. See
+    /// [`StallBudget::attempt`].
+    async fn write_attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
+        self.write_stall.attempt(attempt).await
     }
 
     pub(crate) async fn check_connection(&self) -> Result<()> {
         self.fetch_capabilities(false).await?;
         Ok(())
+    }
+
+    /// The newest action descriptor schema the server accepts, per action kind.
+    ///
+    /// Empty when the server advertises none.
+    pub(crate) async fn action_schemas(&self) -> Result<BTreeMap<String, u8>> {
+        Ok(self
+            .negotiated_capabilities()
+            .await?
+            .action_schemas
+            .as_ref()
+            .clone())
+    }
+
+    /// Whether the server accepts `kind` actions described with `schema`.
+    ///
+    /// The server rejects a descriptor newer than it understands, so sending
+    /// one only fails. A refusal is reported once per kind for the session,
+    /// naming both schemas, so a client that outpaced its server says so
+    /// rather than silently missing the cache. A server that advertises
+    /// nothing for `kind`, or whose capabilities cannot be read, is given the
+    /// upload and left to answer for itself.
+    ///
+    /// An error is the upload not being sent, because asking is what showed
+    /// the remote to be unreachable.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> Result<bool> {
+        let Some(capabilities) = self.capabilities_for_upload().await? else {
+            return Ok(true);
+        };
+        let Some(&accepted) = capabilities.action_schemas.get(kind) else {
+            return Ok(true);
+        };
+        if schema <= accepted {
+            return Ok(true);
+        }
+        if self
+            .outdated_action_kinds
+            .lock()
+            .unwrap()
+            .insert(kind.to_owned())
+        {
+            warn!(
+                "remote cache {kind} uploads skipped: this mbx writes {kind} action schema {schema}, but the server accepts at most schema {accepted}; upgrade the cache server to share {kind} results"
+            );
+        }
+        Ok(false)
     }
 
     fn action_result_endpoint(&self, action: &CacheDigest) -> Result<Url> {
@@ -422,8 +464,21 @@ impl HttpRemoteCache {
         url: Url,
         media_type: &'static str,
     ) -> Result<reqwest::RequestBuilder> {
-        let request = self
-            .client
+        self.request_from(&self.client, method, url, media_type)
+            .await
+    }
+
+    async fn request_from(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        url: Url,
+        media_type: &'static str,
+    ) -> Result<reqwest::RequestBuilder> {
+        // Before the credential: a request that will not be sent has no use
+        // for a token, and must not wait for one to be read or renewed.
+        self.reachability.check()?;
+        let request = client
             .request(method, url)
             .header(PROTOCOL_HEADER, u16::from(PROTOCOL_VERSION))
             .header(NAMESPACE_HEADER, &self.namespace)
@@ -443,16 +498,15 @@ impl HttpRemoteCache {
         self.capabilities
             .get_or_try_init(|| self.fetch_capabilities(true))
             .await
-            .copied()
+            .cloned()
     }
 
     async fn fetch_capabilities(&self, allow_missing: bool) -> Result<NegotiatedCapabilities> {
         let url = self.capabilities_endpoint()?;
-        let response = self
+        let request = self
             .request(reqwest::Method::GET, url, "application/json")
-            .await?
-            .send()
             .await?;
+        let response = self.send(request).await?;
         if allow_missing
             && matches!(
                 response.status(),
@@ -523,6 +577,13 @@ impl HttpRemoteCache {
             action_batches,
             zstd_uploads,
             action_promises: capabilities.features.action_promises,
+            action_schemas: Arc::new(
+                capabilities
+                    .action_kinds
+                    .iter()
+                    .map(|(kind, capability)| (kind.clone(), capability.action_schema))
+                    .collect(),
+            ),
         })
     }
 
@@ -542,13 +603,12 @@ impl HttpRemoteCache {
         };
         join.validate()?;
         let body = serde_json::to_vec(&join)?;
-        let response = self
+        let request = self
             .request(reqwest::Method::POST, url, ACTION_PROMISE_MEDIA_TYPE)
             .await?
             .header(CONTENT_TYPE, ACTION_PROMISE_MEDIA_TYPE)
-            .body(body)
-            .send()
-            .await?;
+            .body(body);
+        let response = self.send(request).await?;
         if matches!(
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -588,13 +648,12 @@ impl HttpRemoteCache {
         }
         let url = self.action_promise_endpoint(invocation)?;
         let body = serde_json::to_vec(completion)?;
-        let response = self
+        let request = self
             .request(reqwest::Method::PUT, url, ACTION_PROMISE_MEDIA_TYPE)
             .await?
             .header(CONTENT_TYPE, ACTION_PROMISE_MEDIA_TYPE)
-            .body(body)
-            .send()
-            .await?;
+            .body(body);
+        let response = self.send(request).await?;
         if matches!(
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -673,13 +732,12 @@ impl HttpRemoteCache {
         let body = serde_json::to_vec(&DigestList { digests })?;
         let download_timeout = blob_pack_download_timeout(self.download_timeout, digests);
         let download = retry_async("POST", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::POST, url.clone(), BLOB_PACK_MEDIA_TYPE)
                 .await?
                 .header(CONTENT_TYPE, DIGEST_LIST_MEDIA_TYPE)
-                .body(body.clone())
-                .send()
-                .await?;
+                .body(body.clone());
+            let response = self.send(request).await?;
             if matches!(
                 response.status(),
                 StatusCode::NOT_FOUND
@@ -726,11 +784,10 @@ impl HttpRemoteCache {
     ) -> Result<Option<RemoteActionResult>> {
         let url = self.action_result_endpoint(action)?;
         let result = retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::GET, url.clone(), ACTION_RESULT_MEDIA_TYPE)
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -786,7 +843,7 @@ impl HttpRemoteCache {
         let body = serde_json::to_vec(&DigestList { digests: actions })?;
         let bound = MAX_ACTION_RESULT_BYTES.saturating_mul(actions.len() as u64);
         let batch = retry_async("POST", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(
                     reqwest::Method::POST,
                     url.clone(),
@@ -794,9 +851,8 @@ impl HttpRemoteCache {
                 )
                 .await?
                 .header(CONTENT_TYPE, DIGEST_LIST_MEDIA_TYPE)
-                .body(body.clone())
-                .send()
-                .await?;
+                .body(body.clone());
+            let response = self.send(request).await?;
             if matches!(
                 response.status(),
                 StatusCode::NOT_FOUND
@@ -840,14 +896,13 @@ impl HttpRemoteCache {
         let body = serde_json::to_vec(result)?;
         retry_async("PUT", &url, self.retries, || {
             self.write_attempt(async {
-                let response = self
+                let request = self
                     .request(reqwest::Method::PUT, url.clone(), ACTION_RESULT_MEDIA_TYPE)
                     .await?
                     .header(CONTENT_TYPE, ACTION_RESULT_MEDIA_TYPE)
                     .header(IF_NONE_MATCH, "*")
-                    .body(body.clone())
-                    .send()
-                    .await?;
+                    .body(body.clone());
+                let response = self.send(request).await?;
                 if !matches!(
                     response.status(),
                     StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
@@ -866,15 +921,14 @@ impl HttpRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let url = self.action_manifest_endpoint(key)?;
         retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(
                     reqwest::Method::GET,
                     url.clone(),
                     TASK_ACTION_MANIFEST_MEDIA_TYPE,
                 )
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -911,7 +965,7 @@ impl HttpRemoteCache {
                 } else {
                     request.header(IF_NONE_MATCH, "*")
                 };
-                let response = request.send().await?;
+                let response = self.send(request).await?;
                 if response.status() == StatusCode::PRECONDITION_FAILED {
                     return Ok(ManifestPutOutcome::PreconditionFailed);
                 }
@@ -937,11 +991,10 @@ impl HttpRemoteCache {
         }
         let url = self.blob_endpoint(digest)?;
         retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::GET, url.clone(), media_type)
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             let mut response = error_for_status_with_body(response).await?;
             // Stop reading as soon as the response outgrows the digest it claims
             // to satisfy. A server that streams more than it promised must not be
@@ -967,9 +1020,7 @@ impl HttpRemoteCache {
         staging_dir: &Path,
     ) -> Result<tempfile::NamedTempFile> {
         digest.validate()?;
-        if self.reads_abandoned() {
-            bail!("remote cache reads were abandoned for this session");
-        }
+        self.read_stall.check()?;
         if digest.size > MAX_REMOTE_BLOB_BYTES {
             bail!(
                 "remote cache blob declared {} bytes, over the {} byte limit",
@@ -979,12 +1030,15 @@ impl HttpRemoteCache {
         }
         let url = self.blob_endpoint(digest)?;
         let download = retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::GET, url.clone(), BLOB_MEDIA_TYPE)
-                .await?
-                .send()
                 .await?;
-            let mut response = error_for_status_with_body(response).await?;
+            let response = self.send(request).await?;
+            let absent = response.status() == StatusCode::NOT_FOUND;
+            let mut response = match error_for_status_with_body(response).await {
+                Err(error) if absent => return Err(error.wrap_err(RemoteBlobAbsent)),
+                response => response?,
+            };
             fs::create_dir_all(staging_dir)?;
             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
             let mut output = tokio::fs::File::from_std(temporary.reopen()?);
@@ -1068,15 +1122,15 @@ impl HttpRemoteCache {
             + payload_bytes
             + BLOB_PACK_HEADER_BYTES * uploads.len() as u64;
         let compress = self
-            .upload_capabilities()
-            .await
-            .map(|capabilities| capabilities.zstd_uploads)
-            .unwrap_or(false);
+            .capabilities_for_upload()
+            .await?
+            .is_some_and(|capabilities| capabilities.zstd_uploads);
         let url = self.blob_pack_upload_endpoint()?;
         retry_async("POST", &url, self.retries, || {
             self.write_attempt(async {
                 let request = self
-                    .request(
+                    .request_from(
+                        &self.upload_client,
                         reqwest::Method::POST,
                         url.clone(),
                         BLOB_PACK_RECEIPT_MEDIA_TYPE,
@@ -1088,21 +1142,20 @@ impl HttpRemoteCache {
                 // Each attempt reads the sources again, so the pack is rebuilt here
                 // rather than buffered once and held in memory.
                 let stream = blob_pack_stream(blob_pack_members(uploads)?);
+                let timer = UploadTimer::new(self.upload_idle_timeout);
                 let request = if compress {
                     let encoder = async_compression::tokio::bufread::ZstdEncoder::new(
                         tokio::io::BufReader::new(tokio_util::io::StreamReader::new(stream)),
                     );
                     request
                         .header(CONTENT_ENCODING, "zstd")
-                        .body(reqwest::Body::wrap_stream(
-                            tokio_util::io::ReaderStream::new(encoder),
-                        ))
+                        .body(timer.stream(tokio_util::io::ReaderStream::new(encoder)))
                 } else {
                     request
                         .header(CONTENT_LENGTH, framed_bytes)
-                        .body(reqwest::Body::wrap_stream(stream))
+                        .body(timer.stream(stream))
                 };
-                let response = request.send().await?;
+                let response = timer.bound(self.send(request)).await?;
                 if matches!(
                     response.status(),
                     StatusCode::NOT_FOUND
@@ -1113,9 +1166,13 @@ impl HttpRemoteCache {
                         .store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                let bytes = read_bounded_json(
-                    error_for_status_with_body(response).await?,
+                let response =
+                    error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
+                let bytes = read_json_idle(
+                    response,
                     "blob pack receipt",
+                    MAX_REMOTE_JSON_BYTES,
+                    self.upload_idle_timeout,
                 )
                 .await?;
                 Ok(Some(serde_json::from_slice::<BlobPackReceipt>(&bytes)?))
@@ -1129,17 +1186,22 @@ impl HttpRemoteCache {
         // A failed negotiation downgrades to identity rather than failing the
         // upload: compression is an economy, not a requirement.
         let compress = self
-            .upload_capabilities()
-            .await
-            .map(|capabilities| capabilities.zstd_uploads)
-            .unwrap_or(false);
+            .capabilities_for_upload()
+            .await?
+            .is_some_and(|capabilities| capabilities.zstd_uploads);
         retry_async("PUT", &url, self.retries, || {
             self.write_attempt(async {
                 let request = self
-                    .request(reqwest::Method::PUT, url.clone(), BLOB_MEDIA_TYPE)
+                    .request_from(
+                        &self.upload_client,
+                        reqwest::Method::PUT,
+                        url.clone(),
+                        BLOB_MEDIA_TYPE,
+                    )
                     .await?
                     .header(CONTENT_TYPE, BLOB_MEDIA_TYPE)
                     .header(IF_NONE_MATCH, "*");
+                let timer = UploadTimer::new(self.upload_idle_timeout);
                 let request = if compress {
                     // Compressed and therefore chunked: the length of the encoded
                     // stream is not known up front, and the digest already tells
@@ -1158,32 +1220,30 @@ impl HttpRemoteCache {
                     );
                     request
                         .header(CONTENT_ENCODING, "zstd")
-                        .body(reqwest::Body::wrap_stream(
-                            tokio_util::io::ReaderStream::new(encoder),
-                        ))
+                        .body(timer.stream(tokio_util::io::ReaderStream::new(encoder)))
                 } else {
                     let (length, body) = match &upload.source {
                         BlobSource::Bytes(bytes) => {
-                            (bytes.len() as u64, reqwest::Body::from(bytes.clone()))
+                            (bytes.len() as u64, timer.bytes(bytes.clone().into()))
                         }
                         BlobSource::File(file) => {
                             let file = tokio::fs::File::open(file.path()).await?;
                             let length = file.metadata().await?.len();
                             let stream = tokio_util::io::ReaderStream::new(file);
-                            (length, reqwest::Body::wrap_stream(stream))
+                            (length, timer.stream(stream))
                         }
                         BlobSource::Path(path) => {
                             let file = tokio::fs::File::open(path).await?;
                             let length = file.metadata().await?.len();
                             let stream = tokio_util::io::ReaderStream::new(file);
-                            (length, reqwest::Body::wrap_stream(stream))
+                            (length, timer.stream(stream))
                         }
                     };
                     request.header(CONTENT_LENGTH, length).body(body)
                 };
-                let response = request.send().await?;
+                let response = timer.bound(self.send(request)).await?;
                 if response.status() != StatusCode::PRECONDITION_FAILED {
-                    error_for_status_with_body(response).await?;
+                    error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
                 }
                 Ok(())
             })
@@ -1194,7 +1254,16 @@ impl HttpRemoteCache {
 
 /// Preserve a failed request's status for retry classification while adding a
 /// bounded, log-safe version of the server's explanation to the error.
-async fn error_for_status_with_body(mut response: reqwest::Response) -> Result<reqwest::Response> {
+async fn error_for_status_with_body(response: reqwest::Response) -> Result<reqwest::Response> {
+    error_for_status_with_body_within(response, Duration::MAX).await
+}
+
+/// [`error_for_status_with_body`] for a client without a read timeout: gives up
+/// on an error body that sends nothing for `idle`.
+async fn error_for_status_with_body_within(
+    mut response: reqwest::Response,
+    idle: Duration,
+) -> Result<reqwest::Response> {
     let Err(status_error) = response.error_for_status_ref() else {
         return Ok(response);
     };
@@ -1203,9 +1272,8 @@ async fn error_for_status_with_body(mut response: reqwest::Response) -> Result<r
     loop {
         // This body is only diagnostic. If reading it fails, keep the HTTP
         // status as the authoritative error and any detail already received.
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) | Err(_) => break,
+        let Some(chunk) = diagnostic_chunk(&mut response, idle).await else {
+            break;
         };
         let remaining = MAX_REMOTE_ERROR_BYTES.saturating_sub(body.len());
         if chunk.len() > remaining {

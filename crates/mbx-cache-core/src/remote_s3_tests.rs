@@ -23,7 +23,9 @@ fn config(server: &mockito::ServerGuard) -> S3RemoteCacheConfig {
         endpoint: Some(server.url().parse().unwrap()),
         force_path_style: None,
         conditional_writes: S3ConditionalWrites::Auto,
-        credentials: credentials(),
+        compression: S3Compression::None,
+        compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
+        credentials: Some(credentials()),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
         download_timeout: Duration::from_secs(1),
@@ -448,14 +450,18 @@ async fn a_store_that_does_not_implement_something_else_is_not_retried_forever()
         .await;
     let mut settings = config(&server);
     settings.retries = 3;
+    let store = S3RemoteCache::new(settings).unwrap();
 
-    let error = S3RemoteCache::new(settings)
-        .unwrap()
-        .put_action_manifest(&key, b"{}", None)
+    assert_eq!(
+        store.put_action_manifest(&key, b"{}", None).await.unwrap(),
+        ManifestPutOutcome::ConditionsUnsupported
+    );
+    let error = store
+        .put_action_manifest_unconditionally(&key, || async { Ok(b"{}".to_vec()) })
         .await
         .unwrap_err();
 
-    // One conditional attempt, one unconditional retry, and no more.
+    // One conditional attempt, one unconditional write, and no more.
     refusals.assert_async().await;
     assert!(error.to_string().contains("failed to update"));
 }
@@ -476,24 +482,111 @@ async fn a_store_without_conditional_writes_is_used_without_them() {
         .mock("PUT", manifest_path(&key).as_str())
         .match_header("if-none-match", mockito::Matcher::Missing)
         .with_status(200)
-        .expect(2)
+        .expect(1)
         .create_async()
         .await;
     let store = test_store(&server);
 
+    // Nothing is written on the refusal, so the caller can re-read the
+    // manifest before it overwrites it.
     assert_eq!(
         store.put_action_manifest(&key, b"{}", None).await.unwrap(),
-        ManifestPutOutcome::Stored
+        ManifestPutOutcome::ConditionsUnsupported
     );
+    assert!(store.manifest_writes_are_conditional());
+    store
+        .put_action_manifest_unconditionally(&key, || async { Ok(b"{}".to_vec()) })
+        .await
+        .unwrap();
+    assert!(!store.manifest_writes_are_conditional());
     // Having learned it once, the store stops asking for the rest of the
-    // session rather than spending a refused round trip on every write.
+    // session rather than spending a refused round trip on every write, and
+    // hands each later write back to be re-read and sent unconditionally.
     assert_eq!(
         store.put_action_manifest(&key, b"{}", None).await.unwrap(),
-        ManifestPutOutcome::Stored
+        ManifestPutOutcome::ConditionsUnsupported
     );
 
     refused.assert_async().await;
     unconditional.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_manifest_write_queued_behind_the_fallback_is_not_sent_stale() {
+    let mut server = mockito::Server::new_async().await;
+    let key = CacheDigest::blake3(b"a task");
+    server
+        .mock("PUT", manifest_path(&key).as_str())
+        .match_header("if-none-match", "*")
+        .with_status(501)
+        .with_body(s3_error_body("NotImplemented"))
+        .create_async()
+        .await;
+    let unconditional = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("if-match", mockito::Matcher::Missing)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let store = test_store(&server);
+    store.put_action_manifest(&key, b"{}", None).await.unwrap();
+    store
+        .put_action_manifest_unconditionally(&key, || async { Ok(b"{}".to_vec()) })
+        .await
+        .unwrap();
+
+    // A write that checked before the fallback and only now gets to send must
+    // go back to its caller to be re-read, not go out with its old bytes.
+    assert_eq!(
+        store
+            .put_action_manifest(&key, b"{}", Some("etag"))
+            .await
+            .unwrap(),
+        ManifestPutOutcome::ConditionsUnsupported
+    );
+    unconditional.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_unconditional_manifest_retry_rebuilds_its_bytes() {
+    let mut server = mockito::Server::new_async().await;
+    let key = CacheDigest::blake3(b"a task");
+    let busy = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .match_body("first")
+        .with_status(503)
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let stored = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .match_body("second")
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let store = test_store_with(&server, Duration::from_secs(1), 1);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    // Another writer can publish during the retry delay, so each attempt asks
+    // for fresh bytes rather than resending the first attempt's.
+    store
+        .put_action_manifest_unconditionally(&key, || async {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(if attempt == 0 {
+                b"first".to_vec()
+            } else {
+                b"second".to_vec()
+            })
+        })
+        .await
+        .unwrap();
+
+    busy.assert_async().await;
+    stored.assert_async().await;
 }
 
 #[tokio::test]
@@ -513,7 +606,16 @@ async fn conditionals_stay_on_when_dropping_them_does_not_help() {
         .await;
     let store = test_store(&server);
 
-    assert!(store.put_action_manifest(&key, b"{}", None).await.is_err());
+    assert_eq!(
+        store.put_action_manifest(&key, b"{}", None).await.unwrap(),
+        ManifestPutOutcome::ConditionsUnsupported
+    );
+    assert!(
+        store
+            .put_action_manifest_unconditionally(&key, || async { Ok(b"{}".to_vec()) })
+            .await
+            .is_err()
+    );
 
     assert!(store.conditionals_enabled());
 }
@@ -580,6 +682,55 @@ async fn a_reachable_bucket_passes_the_connection_probe() {
     test_store(&server).check_connection().await.unwrap();
 
     request.assert_async().await;
+}
+
+#[tokio::test]
+async fn connection_probe_waits_for_retry_after_before_retrying() {
+    let mut server = mockito::Server::new_async().await;
+    let path = "/cache-bucket/acme/v1/connectivity-probe";
+    let throttled = server
+        .mock("GET", path)
+        .with_status(503)
+        .with_body(s3_error_body("SlowDown"))
+        .with_header("Retry-After", "1")
+        .expect(1)
+        .create_async()
+        .await;
+    let reachable = server
+        .mock("GET", path)
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = test_store_with(&server, Duration::from_secs(1), 1);
+    let start = Instant::now();
+    store.check_connection().await.unwrap();
+
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    throttled.assert_async().await;
+    reachable.assert_async().await;
+}
+
+#[test]
+fn retry_after_accepts_http_dates_and_ignores_invalid_values() {
+    let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:50:00 GMT").unwrap();
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:51:00 GMT", now),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(parse_retry_after("60", now), Some(Duration::from_secs(60)));
+
+    for value in [
+        "",
+        "-1",
+        "+1",
+        "1.5",
+        "soon",
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+    ] {
+        assert_eq!(parse_retry_after(value, now), None, "{value}");
+    }
 }
 
 #[tokio::test]
@@ -690,7 +841,7 @@ async fn temporary_credentials_send_their_session_token() {
         .create_async()
         .await;
     let mut settings = config(&server);
-    settings.credentials.session_token = Some("session-token".into());
+    settings.credentials.as_mut().unwrap().session_token = Some("session-token".into());
 
     S3RemoteCache::new(settings)
         .unwrap()
@@ -761,7 +912,9 @@ fn buckets_are_addressed_by_host_on_aws_and_by_path_elsewhere() {
                 endpoint: None,
                 force_path_style: None,
                 conditional_writes: S3ConditionalWrites::Auto,
-                credentials: credentials(),
+                compression: S3Compression::None,
+                compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
+                credentials: Some(credentials()),
                 connect_timeout: Duration::from_secs(1),
                 read_timeout: Duration::from_secs(1),
                 download_timeout: Duration::from_secs(1),
@@ -975,7 +1128,7 @@ fn signed_with(access_key_id: &str) -> mockito::Matcher {
 
 /// The instance role credentials the store currently signs with.
 async fn signing_key(store: &S3RemoteCache) -> String {
-    store.credentials.current().await.access_key_id
+    store.credentials.current().await.unwrap().access_key_id
 }
 
 /// Wait for something a background renewal does, which no request waits for.
@@ -1302,4 +1455,1420 @@ async fn renewal_resumes_once_the_backoff_ends() {
     role.state.lock().unwrap().retry_at = Some(Instant::now());
     signing_key(&store).await;
     eventually(async || signing_key(&store).await == "ASIARENEWED").await;
+}
+
+#[tokio::test]
+async fn a_failed_manifest_refresh_is_not_retried_again() {
+    let mut server = mockito::Server::new_async().await;
+    let key = CacheDigest::blake3(b"a task");
+    let never = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let store = test_store_with(&server, Duration::from_secs(1), 3);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+    // The refresh retries its own read. A failure that survives that must not
+    // start the read over once per remaining PUT retry.
+    let error = store
+        .put_action_manifest_unconditionally(&key, || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(eyre::Report::new(TransientRequest::Other(
+                "refresh timed out",
+            )))
+        })
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("refresh timed out"));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    never.assert_async().await;
+    assert!(store.conditionals_enabled());
+}
+
+/// A store whose endpoint is not running.
+fn refusing_store(retries: i64) -> S3RemoteCache {
+    S3RemoteCache::new(S3RemoteCacheConfig {
+        bucket: "cache-bucket".into(),
+        prefix: String::new(),
+        namespace: "acme".into(),
+        region: "us-east-1".into(),
+        endpoint: Some(crate::reachability::tests::refusing_url()),
+        force_path_style: None,
+        conditional_writes: S3ConditionalWrites::Auto,
+        compression: S3Compression::None,
+        compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
+        credentials: Some(credentials()),
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        download_timeout: Duration::from_secs(1),
+        retries,
+    })
+    .unwrap()
+}
+
+/// The S3 side of `a_cache_server_whose_connections_hang_stops_being_asked`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_endpoint_whose_connections_hang_stops_being_asked() {
+    let timeout = Duration::from_millis(300);
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        bucket: "cache-bucket".into(),
+        prefix: String::new(),
+        namespace: "acme".into(),
+        region: "us-east-1".into(),
+        endpoint: Some(crate::reachability::tests::hanging_url().await),
+        force_path_style: None,
+        conditional_writes: S3ConditionalWrites::Auto,
+        compression: S3Compression::None,
+        compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
+        credentials: Some(credentials()),
+        connect_timeout: timeout,
+        read_timeout: timeout,
+        download_timeout: Duration::from_secs(1),
+        retries: 0,
+    })
+    .unwrap();
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    for _ in 0..2 {
+        let error = store.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+    }
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(store.is_unreachable());
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_connections_stops_being_asked() {
+    let store = refusing_store(0);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    // Without retries each lookup is one connection. Two refusals are still
+    // two failed requests; the third is an outage.
+    for _ in 0..2 {
+        let error = store.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+        assert!(!store.is_unreachable());
+    }
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(store.is_unreachable());
+
+    // From here every kind of request is turned away before it is sent.
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    let error = store
+        .put_blob(&BlobUpload {
+            digest: action.clone(),
+            source: BlobSource::Bytes(b"an action nobody can serve".to_vec()),
+        })
+        .await
+        .unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    let error = store.check_connection().await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+}
+
+#[tokio::test]
+async fn one_lookup_s_retries_are_enough_to_find_the_outage() {
+    // The first request of a build meets a dead endpoint with its retries
+    // still to spend. The third refused connection ends them.
+    let store = refusing_store(5);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    let error = store.get_action_result(&action).await.unwrap_err();
+
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(store.is_unreachable());
+}
+
+#[tokio::test]
+async fn a_store_that_answers_with_misses_and_errors_stays_reachable() {
+    let mut server = mockito::Server::new_async().await;
+    let missing = CacheDigest::blake3(b"a miss");
+    let failing = CacheDigest::blake3(b"a server error");
+    let path = |action: &CacheDigest| {
+        format!(
+            "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+            action.hash, action.size
+        )
+    };
+    server
+        .mock("GET", path(&missing).as_str())
+        .with_status(404)
+        .with_body(s3_error_body("NoSuchKey"))
+        .create_async()
+        .await;
+    server
+        .mock("GET", path(&failing).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("SlowDown"))
+        .create_async()
+        .await;
+    let store = test_store(&server);
+
+    for _ in 0..5 {
+        assert!(store.get_action_result(&missing).await.unwrap().is_none());
+        assert!(store.get_action_result(&failing).await.is_err());
+    }
+
+    assert!(!store.is_unreachable());
+}
+
+#[tokio::test]
+async fn a_skipped_request_does_not_renew_its_credentials() {
+    let mut metadata = mockito::Server::new_async().await;
+    let lookup = metadata
+        .mock("PUT", "/latest/api/token")
+        .expect(0)
+        .create_async()
+        .await;
+    let store = refusing_store(0).with_instance_role(
+        InstanceRoleCredentials::new(metadata.url().parse().unwrap()).unwrap(),
+        SystemTime::now() + Duration::from_secs(3_600),
+    );
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+    for _ in 0..3 {
+        assert!(store.get_action_result(&action).await.is_err());
+    }
+    assert!(store.is_unreachable());
+
+    // The credentials run out during the outage. A request that is not going
+    // to be sent has no use for new ones.
+    {
+        let CredentialSource::InstanceRole(role) = &store.credentials else {
+            unreachable!()
+        };
+        role.state.lock().unwrap().expires_at = SystemTime::now();
+    }
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+
+    lookup.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
+    let mockito = mockito::Server::new_async().await;
+    let read_timeout = Duration::from_secs(2);
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(crate::upload_timer::test_server::upload_server(
+            crate::upload_timer::test_server::OnUpload::Pace(Duration::from_millis(100)),
+        )),
+        read_timeout,
+        ..config(&mockito)
+    })
+    .unwrap();
+    let payload = vec![7; 48 * 1024 * 1024];
+    let started_at = Instant::now();
+
+    store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap();
+
+    assert!(started_at.elapsed() > read_timeout);
+}
+
+#[tokio::test]
+async fn a_bucket_rejection_whose_body_stalls_keeps_its_status() {
+    let mockito = mockito::Server::new_async().await;
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(crate::upload_timer::test_server::upload_server(
+            crate::upload_timer::test_server::OnUpload::RejectWithoutBody,
+        )),
+        ..config(&mockito)
+    })
+    .unwrap();
+    let payload = b"refused".to_vec();
+
+    let error = store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap_err();
+
+    assert!(!is_transient(&error), "{error:?}");
+    assert!(error.to_string().contains("403"), "{error:?}");
+}
+
+#[tokio::test]
+async fn stops_reading_once_failed_reads_exhaust_the_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"unavailable blob");
+    // `expect(1)` is the assertion: the second read must not reach the store.
+    // Without a stall budget every object pays the download deadline again, so
+    // a store that keeps failing can outlast the build it is meant to speed up.
+    let request = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_read_stall_budget(Duration::from_nanos(1));
+    let staging = tempfile::tempdir().unwrap();
+
+    let _ = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect_err("the first read fails against a 503");
+    let error = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect_err("the second read is abandoned rather than attempted");
+
+    assert!(
+        error.to_string().contains("reads were abandoned"),
+        "{error}"
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let first = CacheDigest::blake3(b"first upload");
+    let second = CacheDigest::blake3(b"second upload");
+    // `expect(1)` is the assertion: once the first upload has spent the budget
+    // the second must not reach the store.
+    let request = server
+        .mock("PUT", blob_path(&first).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+    let upload = |digest: &CacheDigest, bytes: &[u8]| BlobUpload {
+        digest: digest.clone(),
+        source: BlobSource::Bytes(bytes.to_vec()),
+    };
+
+    let _ = store
+        .put_blob(&upload(&first, b"first upload"))
+        .await
+        .expect_err("the first upload fails against a 503");
+    assert!(store.writes_abandoned());
+    let error = store
+        .put_blob(&upload(&second, b"second upload"))
+        .await
+        .expect_err("the second upload is abandoned rather than attempted");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    // Action results and manifests are uploads too, and stop with the blobs.
+    let action = RemoteActionResult {
+        action: CacheDigest::blake3(b"action"),
+        metadata: None,
+        output_root: None,
+        version: 1,
+    };
+    let error = store
+        .put_action_result(&action)
+        .await
+        .expect_err("the action result is abandoned rather than attempted");
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn rejected_uploads_do_not_spend_the_upload_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"rejected upload");
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(403)
+        .with_body(s3_error_body("AccessDenied"))
+        .expect(2)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+    let upload = BlobUpload {
+        digest: digest.clone(),
+        source: BlobSource::Bytes(b"rejected upload".to_vec()),
+    };
+
+    for _ in 0..2 {
+        let _ = store
+            .put_blob(&upload)
+            .await
+            .expect_err("a 403 fails the upload");
+    }
+
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn conflicting_writes_do_not_spend_the_upload_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"contended object";
+    let digest = CacheDigest::blake3(contents);
+    // Another writer winning the race on a shared bucket says nothing about the
+    // store's health, so the retry must still be sent under a spent-at-once
+    // budget.
+    let conflict = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(409)
+        .with_body(s3_error_body("ConditionalRequestConflict"))
+        .expect(1)
+        .create_async()
+        .await;
+    let stored = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 1);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    assert!(!store.writes_abandoned());
+    conflict.assert_async().await;
+    stored.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_requested_wait_longer_than_the_upload_budget_spends_it_at_once() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"throttled upload");
+    // The retry loop honours `Retry-After`, so without charging the wait a
+    // store asking for an hour would hold the build open for that hour on
+    // every upload, however little the failed attempts themselves took.
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 3);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"throttled upload".to_vec()),
+        }),
+    )
+    .await
+    .expect("the upload gives up instead of sleeping out the requested wait")
+    .expect_err("the upload is abandoned");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    assert!(store.writes_abandoned());
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_requested_wait_with_no_retry_left_does_not_spend_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"last attempt");
+    // With no retry left the wait is never slept out, so one quick refusal
+    // must not stop every later upload in the build.
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 0);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"last attempt".to_vec()),
+        })
+        .await
+        .expect_err("the upload fails against a 503");
+
+    assert!(!error.to_string().contains("abandoned"), "{error}");
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let key = CacheDigest::blake3(b"refreshed manifest");
+    let request = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_millis(200));
+
+    // The refresh is a read that may itself wait on retries. Only the PUT
+    // after it is an upload, so a slow refresh followed by a quick failure
+    // must leave the budget unspent.
+    let error = store
+        .put_action_manifest_unconditionally(&key, || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(b"{}".to_vec())
+        })
+        .await
+        .expect_err("the PUT fails against a 503");
+
+    assert!(!error.to_string().contains("abandoned"), "{error}");
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}
+
+/// A blob the store already holds, last written `age` before the store's clock.
+/// Returns the digest and the refused create-only write and `HEAD` mocks.
+async fn held_blob(
+    server: &mut mockito::ServerGuard,
+    contents: &[u8],
+    age: Duration,
+) -> (CacheDigest, mockito::Mock, mockito::Mock) {
+    let digest = CacheDigest::blake3(contents);
+    let now = SystemTime::now();
+    let create = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", "*")
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .expect(1)
+        .create_async()
+        .await;
+    let head = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("date", &httpdate::fmt_http_date(now))
+        .with_header("last-modified", &httpdate::fmt_http_date(now - age))
+        .expect(1)
+        .create_async()
+        .await;
+    (digest, create, head)
+}
+
+#[tokio::test]
+async fn an_old_blob_the_store_holds_is_written_again() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"shared by many results";
+    let (digest, create, head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_body(contents.to_vec())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    create.assert_async().await;
+    head.assert_async().await;
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_old_blob_backed_by_a_file_is_written_again_from_it() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = vec![b'r'; 128 * 1024];
+    let (digest, _create, _head) = held_blob(&mut server, &contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("content-length", contents.len().to_string().as_str())
+        .match_body(contents.clone())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("blob");
+    fs::write(&path, &contents).unwrap();
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_recently_written_blob_is_left_alone() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"written a moment ago";
+    let (digest, _create, head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE / 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    head.assert_async().await;
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_refused_rewrite_leaves_the_blob_stored() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"may only be written once";
+    let (digest, _create, _head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .with_status(403)
+        .with_body(s3_error_body("AccessDenied"))
+        .expect(1)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_download_of_an_expired_blob_says_it_is_absent() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"expired");
+    server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(404)
+        .with_body(s3_error_body("NoSuchKey"))
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = test_store(&server)
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.downcast_ref::<RemoteBlobAbsent>().is_some(),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_the_store_cannot_answer_is_charged_to_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"held by a struggling bucket";
+    let digest = CacheDigest::blake3(contents);
+    server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .create_async()
+        .await;
+    server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(503)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    assert!(store.writes_abandoned());
+}
+
+#[tokio::test]
+async fn a_record_another_build_already_replaced_is_left_alone() {
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"contended action");
+    let record = |metadata: &[u8]| RemoteActionResult {
+        action: action.clone(),
+        metadata: Some(CacheDigest::blake3(metadata)),
+        output_root: None,
+        version: 1,
+    };
+    let path = format!(
+        "/cache-bucket/acme/v1/action-results/{}/{}/{}",
+        action.algorithm, action.hash, action.size
+    );
+    server
+        .mock("GET", path.as_str())
+        .with_status(200)
+        .with_header("etag", "\"repaired\"")
+        .with_body(serde_json::to_vec(&record(b"already repaired")).unwrap())
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", path.as_str())
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .replace_action_result(&record(b"rebuilt"), &[record(b"broken")])
+        .await
+        .unwrap();
+
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_damaged_local_copy_never_overwrites_a_stored_blob() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"as it was published";
+    let (digest, _create, _head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("blob");
+    fs::write(&path, b"as it is damaged now").unwrap();
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"gone between two requests";
+    let digest = CacheDigest::blake3(contents);
+    let found = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .expect(1)
+        .create_async()
+        .await;
+    let refused = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", "*")
+        .with_status(503)
+        .expect(1)
+        .create_async()
+        .await;
+    server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+
+    let upload = BlobUpload {
+        digest,
+        source: BlobSource::Bytes(contents.to_vec()),
+    };
+    assert!(test_store(&server).put_blob(&upload).await.is_err());
+
+    found.assert_async().await;
+    refused.assert_async().await;
+}
+
+/// Match a zstd upload by what it decodes to, not by its exact bytes.
+///
+/// Streaming a file through the zstd encoder does not always frame its blocks
+/// the same way: depending on how the reads of the file are split, the last
+/// block of data is sometimes followed by an empty final block. Both are valid
+/// frames of the same contents, so a test that compares compressed bytes fails
+/// at random. The request must still declare the length it sends, and the body
+/// must actually be compressed.
+fn zstd_body_decoding_to(contents: Vec<u8>) -> impl Fn(&mockito::Request) -> bool + Send + Sync {
+    move |request| {
+        let Ok(body) = request.body() else {
+            return false;
+        };
+        let declared = request
+            .header("content-length")
+            .first()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        declared == Some(body.len())
+            && body.len() < contents.len()
+            && zstd::decode_all(body.as_slice()).is_ok_and(|decoded| decoded == contents)
+    }
+}
+
+fn zstd_store(server: &mockito::ServerGuard, level: i32) -> S3RemoteCache {
+    S3RemoteCache::new(S3RemoteCacheConfig {
+        compression: S3Compression::Zstd,
+        compression_level: level,
+        ..config(server)
+    })
+    .unwrap()
+}
+
+#[test]
+fn s3_compression_level_is_validated_on_construction() {
+    let server = mockito::Server::new();
+    for invalid in [0, -1, 23, 100] {
+        let error = match S3RemoteCache::new(S3RemoteCacheConfig {
+            compression: S3Compression::Zstd,
+            compression_level: invalid,
+            ..config(&server)
+        }) {
+            Ok(_) => panic!("expected level {invalid} to be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("compression level"),
+            "unexpected error for level {invalid}: {error:#}"
+        );
+    }
+    for valid in [1, 3, 22] {
+        assert!(
+            S3RemoteCache::new(S3RemoteCacheConfig {
+                compression: S3Compression::Zstd,
+                compression_level: valid,
+                ..config(&server)
+            })
+            .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
+async fn zstd_blob_bytes_and_file_round_trip_with_content_encoding_zstd() {
+    let mut server = mockito::Server::new_async().await;
+    // Highly compressible payload so we can verify wire compression.
+    let contents: Vec<u8> = b"reproducible rust object bytes\n".repeat(256);
+    let digest = CacheDigest::blake3(&contents);
+    let expected_compressed = compress_zstd_bytes(&contents, 1).await.unwrap();
+    assert!(expected_compressed.len() < contents.len() / 2);
+    assert_eq!(
+        zstd::decode_all(expected_compressed.as_slice()).unwrap(),
+        contents
+    );
+
+    // 1. Upload in-memory bytes with zstd compression enabled.
+    let put_bytes = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_compressed.len().to_string()),
+        )
+        .match_header("if-none-match", "*")
+        .match_body(expected_compressed.clone())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = zstd_store(&server, 1);
+    store
+        .put_blob(&BlobUpload {
+            digest: digest.clone(),
+            source: BlobSource::Bytes(contents.clone()),
+        })
+        .await
+        .unwrap();
+    put_bytes.assert_async().await;
+    drop(put_bytes);
+
+    // 2. Upload from file path with zstd compression enabled (streamed unsigned payload).
+    let file_contents: Vec<u8> = b"streamed rust rlib artifact bytes\n".repeat(256);
+    let file_digest = CacheDigest::blake3(&file_contents);
+    let file_dir = tempfile::tempdir().unwrap();
+    let file_path = file_dir.path().join("artifact.rlib");
+    std::fs::write(&file_path, &file_contents).unwrap();
+    let (mut compressed_file, compressed_len, verified) =
+        compress_zstd_file(&file_path, &file_digest, 1)
+            .await
+            .unwrap();
+    assert!(verified);
+    let mut expected_file_compressed = Vec::new();
+    std::io::Seek::seek(&mut compressed_file, std::io::SeekFrom::Start(0)).unwrap();
+    std::io::Read::read_to_end(&mut compressed_file, &mut expected_file_compressed).unwrap();
+    assert_eq!(expected_file_compressed.len() as u64, compressed_len);
+    assert!(expected_file_compressed.len() < file_contents.len() / 2);
+    assert_eq!(
+        zstd::decode_all(expected_file_compressed.as_slice()).unwrap(),
+        file_contents
+    );
+    let put_file = server
+        .mock("PUT", blob_path(&file_digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_request(zstd_body_decoding_to(file_contents.clone()))
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    store
+        .put_blob(&BlobUpload {
+            digest: file_digest.clone(),
+            source: BlobSource::Path(file_path),
+        })
+        .await
+        .unwrap();
+    put_file.assert_async().await;
+
+    // 3. Download via get_blob and get_blob_file with Content-Encoding: zstd (case-insensitive).
+    let get_bytes = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "ZSTD")
+        .with_body(expected_compressed.clone())
+        .expect(1)
+        .create_async()
+        .await;
+    let downloaded = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap();
+    assert_eq!(downloaded, contents);
+    get_bytes.assert_async().await;
+
+    let get_file = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(expected_compressed)
+        .expect(1)
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+    let downloaded_file = store.get_blob_file(&digest, staging.path()).await.unwrap();
+    assert_eq!(std::fs::read(downloaded_file.path()).unwrap(), contents);
+    get_file.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_and_uncompressed_clients_are_mutually_backward_compatible() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"shared build artifact across mixed clients\n".repeat(64);
+    let digest = CacheDigest::blake3(&contents);
+    let compressed = zstd::encode_all(contents.as_slice(), 3).unwrap();
+
+    // A client with zstd enabled reads an uncompressed blob (no Content-Encoding).
+    let raw_get = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_body(contents.clone())
+        .expect(2)
+        .create_async()
+        .await;
+    let zstd_client = zstd_store(&server, 3);
+    assert_eq!(
+        zstd_client
+            .get_blob(&digest, "application/octet-stream")
+            .await
+            .unwrap(),
+        contents
+    );
+    let staging = tempfile::tempdir().unwrap();
+    let file = zstd_client
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap(), contents);
+    raw_get.assert_async().await;
+
+    // A client with compression=none reads a zstd-compressed blob (Content-Encoding: zstd).
+    let zstd_get = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(compressed)
+        .expect(2)
+        .create_async()
+        .await;
+    let plain_client = test_store(&server);
+    assert_eq!(
+        plain_client
+            .get_blob(&digest, "application/octet-stream")
+            .await
+            .unwrap(),
+        contents
+    );
+    let file = plain_client
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap(), contents);
+    zstd_get.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_bomb_expanding_past_digest_size_is_rejected() {
+    let mut server = mockito::Server::new_async().await;
+    let expected = b"tiny blob";
+    let digest = CacheDigest::blake3(expected);
+    // Compress 256 KiB of zeroes into a few dozen bytes; claims to be `digest` (9 bytes).
+    let bomb = zstd::encode_all(vec![0u8; 256 * 1024].as_slice(), 1).unwrap();
+    assert!(bomb.len() < 1024);
+
+    let mock = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(bomb)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let store = test_store(&server);
+    let bytes_err = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap_err();
+    assert!(
+        bytes_err
+            .to_string()
+            .contains("exceeded the size of its digest"),
+        "{bytes_err:#}"
+    );
+
+    let staging = tempfile::tempdir().unwrap();
+    let file_err = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(
+        file_err
+            .to_string()
+            .contains("exceeded the size of its digest"),
+        "{file_err:#}"
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_renewal_overwrite_keeps_content_encoding_and_compressed_body() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"old blob needing lifecycle renewal\n".repeat(64);
+    let digest = CacheDigest::blake3(&contents);
+    let compressed = compress_zstd_bytes(&contents, 1).await.unwrap();
+    assert_eq!(zstd::decode_all(compressed.as_slice()).unwrap(), contents);
+
+    let create = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", "*")
+        .match_header("content-encoding", "zstd")
+        .match_body(compressed.clone())
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .expect(1)
+        .create_async()
+        .await;
+    let head = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+        .with_header("date", "Tue, 02 Jan 2024 00:00:00 GMT")
+        .expect(1)
+        .create_async()
+        .await;
+    let overwrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("content-encoding", "zstd")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(compressed.len().to_string()),
+        )
+        .match_body(compressed)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    zstd_store(&server, 1)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents),
+        })
+        .await
+        .unwrap();
+
+    create.assert_async().await;
+    head.assert_async().await;
+    overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_damaged_local_file_never_overwrites_a_stored_blob_on_renewal() {
+    let mut server = mockito::Server::new_async().await;
+    let original = b"original healthy artifact bytes\n".repeat(64);
+    let (digest, _create, _head) = held_blob(&mut server, &original, BLOB_RENEWAL_AGE * 2).await;
+    let overwrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.rlib");
+    std::fs::write(&path, b"corrupted local artifact bytes\n".repeat(64)).unwrap();
+
+    zstd_store(&server, 1)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_staging_file_is_anonymous_and_invisible_to_directory_walks() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("artifact.rlib");
+    let contents = b"private staging check\n".repeat(32);
+    let digest = CacheDigest::blake3(&contents);
+    std::fs::write(&source_path, &contents).unwrap();
+
+    let (staged, length, verified) = compress_zstd_file(&source_path, &digest, 1).await.unwrap();
+    assert!(verified);
+    assert!(length > 0);
+    // No staging entry may appear in the source directory while the file is
+    // open, so concurrent CAS garbage collection can never walk or delete it.
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("artifact.rlib")]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let staged_meta = staged.metadata().unwrap();
+        let source_meta = std::fs::metadata(&source_path).unwrap();
+        assert_eq!(
+            staged_meta.permissions().mode() & 0o777,
+            0o600,
+            "staging file must be private (0600)"
+        );
+        assert_eq!(staged_meta.nlink(), 0, "staging file must be unlinked");
+        assert_eq!(
+            staged_meta.dev(),
+            source_meta.dev(),
+            "staging file must live on the source filesystem"
+        );
+    }
+    drop(staged);
+}
+
+#[tokio::test]
+async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"retried zstd file upload payload\n".repeat(128);
+    let digest = CacheDigest::blake3(&contents);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("artifact.rlib");
+    std::fs::write(&path, &contents).unwrap();
+
+    // The retry has to resend the very frame the first attempt sent, from the
+    // start of the staged file, so the first body is kept to compare.
+    let first_body = Arc::new(std::sync::OnceLock::<Vec<u8>>::new());
+    let first_matches = zstd_body_decoding_to(contents.clone());
+    let recorded = Arc::clone(&first_body);
+    let retry_matches = zstd_body_decoding_to(contents.clone());
+    let first_attempt = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_request(move |request| {
+            if !first_matches(request) {
+                return false;
+            }
+            if let Ok(body) = request.body() {
+                let _ = recorded.set(body.clone());
+            }
+            true
+        })
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let retry_attempt = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_request(move |request| {
+            retry_matches(request)
+                && request
+                    .body()
+                    .is_ok_and(|body| first_body.get() == Some(body))
+        })
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        compression: S3Compression::Zstd,
+        compression_level: 1,
+        retries: 1,
+        ..config(&server)
+    })
+    .unwrap();
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    first_attempt.assert_async().await;
+    retry_attempt.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_stream_padded_with_excessive_skippable_frames_is_rejected() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"tiny blob";
+    let digest = CacheDigest::blake3(contents);
+
+    // Build a valid zstd stream whose decompressed output is only 9 bytes
+    // (never exceeding `digest.size`), preceded by a 128 KiB zstd skippable
+    // frame so total compressed wire bytes exceed `max_compressed_bytes(9)`.
+    let padding_len: u32 = 128 * 1024;
+    let mut padded = Vec::with_capacity(8 + padding_len as usize + 64);
+    padded.extend_from_slice(&0x184D_2A50u32.to_le_bytes()); // zstd skippable frame magic
+    padded.extend_from_slice(&padding_len.to_le_bytes());
+    padded.resize(8 + padding_len as usize, 0);
+    padded.extend_from_slice(&zstd::encode_all(contents.as_slice(), 1).unwrap());
+    assert!(padded.len() as u64 > max_compressed_bytes(digest.size));
+
+    let mock = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(padded)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let store = test_store(&server);
+    let bytes_err = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{bytes_err:#}").contains("compressed input limit"),
+        "{bytes_err:#}"
+    );
+
+    let staging = tempfile::tempdir().unwrap();
+    let file_err = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{file_err:#}").contains("compressed input limit"),
+        "{file_err:#}"
+    );
+    mock.assert_async().await;
+}
+
+fn anonymous_store(server: &mockito::ServerGuard) -> S3RemoteCache {
+    S3RemoteCache::new(S3RemoteCacheConfig {
+        credentials: None,
+        ..config(server)
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_anonymous_store_reads_with_unsigned_requests() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"a cached object file";
+    let digest = CacheDigest::blake3(contents);
+    let request = server
+        .mock("GET", blob_path(&digest).as_str())
+        .match_header("authorization", mockito::Matcher::Missing)
+        .match_header("x-amz-content-sha256", mockito::Matcher::Missing)
+        .match_header("x-amz-date", mockito::Matcher::Missing)
+        .match_header("x-amz-security-token", mockito::Matcher::Missing)
+        .with_body(contents)
+        .expect(1)
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+
+    let file = anonymous_store(&server)
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap();
+
+    assert_eq!(fs::read(file.path()).unwrap(), contents);
+    request.assert_async().await;
+}
+
+/// What a public bucket holds is not trusted more for being public.
+#[tokio::test]
+async fn an_anonymous_store_verifies_what_it_reads() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"what was asked for");
+    server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_body(b"something else!!!!")
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = anonymous_store(&server)
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("failed digest verification"));
+}
+
+#[tokio::test]
+async fn an_anonymous_store_never_sends_a_write() {
+    let mut server = mockito::Server::new_async().await;
+    // A bucket that would take the write, which is why the client refuses it.
+    let accepted = server
+        .mock("PUT", mockito::Matcher::Any)
+        .with_status(200)
+        .expect(0)
+        .create_async()
+        .await;
+    let store = anonymous_store(&server);
+    let contents = b"a compiled object";
+    let digest = CacheDigest::blake3(contents);
+    let action = CacheDigest::blake3(b"an action");
+
+    let refusals = [
+        store
+            .put_blob(&BlobUpload {
+                digest: digest.clone(),
+                source: BlobSource::Bytes(contents.to_vec()),
+            })
+            .await
+            .unwrap_err(),
+        store
+            .put_action_manifest(&action, b"{}", None)
+            .await
+            .map(drop)
+            .unwrap_err(),
+        store
+            .put_action_manifest_unconditionally(&action, || async { Ok(b"{}".to_vec()) })
+            .await
+            .unwrap_err(),
+    ];
+
+    for refusal in refusals {
+        assert!(format!("{refusal:#}").contains("read-only"), "{refusal:#}");
+    }
+    accepted.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_object_missing_from_a_public_bucket_is_a_miss() {
+    // 404 where everyone may list the bucket, 403 where they may not.
+    for (status, code) in [(404, "NoSuchKey"), (403, "AccessDenied")] {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(status)
+            .with_body(s3_error_body(code))
+            .create_async()
+            .await;
+        let store = anonymous_store(&server);
+        let action = CacheDigest::blake3(b"an action nobody has built");
+
+        assert!(store.get_action_result(&action).await.unwrap().is_none());
+        assert!(store.get_action_manifest(&action).await.unwrap().is_none());
+        store.check_connection().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_takes_no_unsigned_requests_says_so() {
+    for (status, code) in [(400, "InvalidArgument"), (401, "Unauthorized")] {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(status)
+            .with_body(s3_error_body(code))
+            .create_async()
+            .await;
+        let store = anonymous_store(&server);
+        let action = CacheDigest::blake3(b"an action");
+
+        for error in [
+            store.check_connection().await.unwrap_err(),
+            store.get_action_result(&action).await.unwrap_err(),
+        ] {
+            let error = format!("{error:#}");
+            assert!(error.contains("without credentials"), "{error}");
+            assert!(error.contains(code), "{error}");
+        }
+    }
 }

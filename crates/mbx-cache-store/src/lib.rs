@@ -10,15 +10,19 @@
 //! session streams are bounded by age and count because they are history
 //! rather than cache content.
 
+pub mod checkout_reads;
 mod events;
 #[cfg(test)]
 mod filetime_compat;
+mod locked;
+mod volume;
 
 use eyre::{Context, Result};
+use locked::LockedPackages;
 use mbx_cache_core::{
     ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
-    RemoteActionResult, RustcMetadata, TaskActionManifest, is_task_identity,
-    merge_task_action_predictions, task_manifest_actions,
+    RemoteActionResult, TaskActionManifest, is_task_identity, merge_task_action_predictions,
+    read_task_manifest, task_manifest_actions, task_manifest_exists, write_task_manifest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub use volume::{checkout_volume, recorded_checkout_is_live};
 
 const CAS_DIR: &str = "cas/v1";
 const ACTION_RESULTS_DIR: &str = "action-results/v1";
@@ -37,11 +42,13 @@ const CHECKOUT_RECORD_VERSION: u8 = 1;
 const BUILD_RECEIPTS_DIR: &str = "build-receipts/v1";
 const BUILD_RECEIPT_VERSION: u8 = 1;
 const IMPORT_STAGING_DIR: &str = "import-staging";
+const REMOTE_STAGING_DIR: &str = "remote";
 const EXPORT_MANIFEST: &str = "mbx-cache-export-v1.json";
 const EXPORT_VERSION: u8 = 2;
 const LEGACY_EXPORT_VERSION: u8 = 1;
 
 const IMPORT_STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const REMOTE_STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const SESSION_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How long an unclaimed task manifest or its lock must sit untouched before a
@@ -204,6 +211,9 @@ struct BuildReceipt {
     /// The restored record whose predictions this receipt carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored: Option<String>,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
     predictions: Vec<ActionPrediction>,
 }
 
@@ -231,6 +241,7 @@ pub fn record_build_receipt(
     if let Some(group) = group {
         validate_export_group(group)?;
     }
+    let volume = checkout_volume(store, workspace_root);
     // A build that used exactly what the last one did leaves that receipt
     // standing. Only its timestamp would change, and the export it feeds
     // wants the prediction set, not the hour. A group receipt is per run and
@@ -240,10 +251,21 @@ pub fn record_build_receipt(
             latest.identity == identity
                 && latest.workspace_root == workspace_root
                 && latest.group.is_none()
+                && latest.volume == volume
                 && latest.predictions == predictions
         })
     {
-        return Ok(());
+        // The receipt stands, but its file dates the last build for pruning.
+        // One this process may not touch (another user's, in a shared cache)
+        // is written again below instead, which replaces the file.
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(latest_receipt_path(store, workspace_root))
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
     let mut lock = lock_receipts(store, workspace_root)?;
     lock.lock()?;
@@ -256,18 +278,23 @@ pub fn record_build_receipt(
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos().try_into().unwrap_or(u64::MAX))
         .unwrap_or_default();
-    let receipt = BuildReceipt {
+    let mut receipt = BuildReceipt {
         version: BUILD_RECEIPT_VERSION,
         workspace_root: workspace_root.to_path_buf(),
         identity: identity.to_owned(),
         completed_nanos,
         group: group.map(str::to_owned),
         restored,
+        volume,
         predictions,
     };
     let bytes = serde_json::to_vec(&receipt)?;
     write_atomic(&latest_receipt_path(store, workspace_root), &bytes)?;
     if let Some(group) = group {
+        // Nothing asks whether a group receipt's checkout is live, and an older
+        // mbx, which refuses the field, may be the one to export or protect it.
+        receipt.volume = None;
+        let bytes = serde_json::to_vec(&receipt)?;
         write_atomic(&group_receipt_path(store, group, run), &bytes)?;
     }
     Ok(())
@@ -799,6 +826,76 @@ fn write_tar_export(
     Ok(std::fs::metadata(archive)?.len())
 }
 
+/// Refuse to replace a destination that holds anything but a bundle.
+///
+/// Every name in it has to be one an export writes. Contents are not read, and
+/// a part of a bundle, as an interrupted cache restore leaves it, still counts:
+/// refusing it would stop a CI job from ever saving a good one over it.
+///
+/// `found` is where the contents are now, and `destination` is what the caller
+/// asked to replace.
+fn require_replaceable(found: &Path, destination: &Path) -> Result<()> {
+    let context = || format!("failed to replace {}", destination.display());
+    let metadata = match std::fs::symlink_metadata(found) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).wrap_err_with(context),
+    };
+    if !metadata.is_dir() {
+        eyre::bail!(
+            "{} exists and is not a directory; remove it or export somewhere else",
+            destination.display()
+        );
+    }
+    let mut pending = vec![found.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).wrap_err_with(context)? {
+            let entry = entry.wrap_err_with(context)?;
+            let kind = entry.file_type().wrap_err_with(context)?;
+            let path = entry.path();
+            if kind.is_dir() && is_bundle_directory(path.strip_prefix(found)?) {
+                pending.push(path);
+            } else if !(kind.is_file() && is_bundle_file(found, &path)) {
+                eyre::bail!(
+                    "{} holds {}, which is not part of a cache bundle; \
+                     empty the directory or export somewhere else",
+                    destination.display(),
+                    path.strip_prefix(found)?.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_bundle_file(bundle: &Path, path: &Path) -> bool {
+    path == bundle.join(EXPORT_MANIFEST)
+        || addressed_digest(bundle, path, false).is_some()
+        || addressed_digest(bundle, path, true).is_some()
+}
+
+/// Whether an export has a directory at `relative`: `cas` or `action-results`,
+/// then `v1`, the digest algorithm, and the first two digits of the hash.
+fn is_bundle_directory(relative: &Path) -> bool {
+    let known: [fn(&str) -> bool; 4] = [
+        |name| matches!(name, "cas" | "action-results"),
+        |name| name == "v1",
+        |name| matches!(name, "blake3" | "sha256"),
+        |name| {
+            name.len() == 2
+                && name
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        },
+    ];
+    let names = relative.components().collect::<Vec<_>>();
+    names.len() <= known.len()
+        && names
+            .iter()
+            .zip(known)
+            .all(|(name, known)| name.as_os_str().to_str().is_some_and(known))
+}
+
 /// Write the export as a directory, published atomically by rename.
 ///
 /// Built beside the destination and moved into place, so an interrupted export
@@ -811,6 +908,9 @@ fn write_directory_export(
     manifest: &[u8],
     members: &[&PathBuf],
 ) -> Result<u64> {
+    // Without a trailing slash, which would make a link stand for its target.
+    let destination = &destination.components().collect::<PathBuf>();
+    require_replaceable(destination, destination)?;
     let staging = tempfile::Builder::new()
         .prefix(".mbx-export-")
         .tempdir_in(parent)?;
@@ -822,7 +922,15 @@ fn write_directory_export(
         std::fs::create_dir_all(target.parent().expect("export member has a parent"))?;
         bytes += std::fs::copy(path, &target)?;
     }
-    let staged = staging.keep();
+    publish_directory(staging.path(), destination, parent)?;
+    // Published under another name, so there is nothing left to clean up.
+    let _ = staging.keep();
+    Ok(bytes)
+}
+
+/// Move a finished bundle into place, over an earlier one if there is one.
+/// On failure the destination is left as it was.
+fn publish_directory(staged: &Path, destination: &Path, parent: &Path) -> Result<()> {
     // `rename` will not replace a populated directory, so an existing bundle
     // has to move out of the way first. Move it aside rather than deleting it:
     // if publication then fails, deleting first would have left no bundle at
@@ -843,8 +951,18 @@ fn write_directory_export(
                 .wrap_err_with(|| format!("failed to replace {}", destination.display()));
         }
     };
-    if let Err(error) = std::fs::rename(&staged, destination) {
-        let _ = std::fs::remove_dir_all(&staged);
+    // Copying the bundle takes a while, and something may have been written to
+    // the destination since it was checked. Look again at what was moved aside,
+    // which is what gets deleted.
+    let published = match &retired {
+        Some((_, moved)) => require_replaceable(moved, destination),
+        None => Ok(()),
+    }
+    .and_then(|()| {
+        std::fs::rename(staged, destination)
+            .wrap_err_with(|| format!("failed to publish {}", destination.display()))
+    });
+    if let Err(error) = published {
         if let Some((holder, moved)) = retired
             && std::fs::rename(&moved, destination).is_err()
         {
@@ -859,11 +977,11 @@ fn write_directory_export(
                 kept.join("bundle").display()
             );
         }
-        return Err(error).wrap_err_with(|| format!("failed to publish {}", destination.display()));
+        return Err(error);
     }
     // The replaced bundle is only discarded once the new one is in place.
     drop(retired);
-    Ok(bytes)
+    Ok(())
 }
 
 /// Validate a cache export in isolation, then publish its objects and actions.
@@ -972,6 +1090,10 @@ pub fn import_archive_with_attachments(store: &Path, archive: &Path) -> Result<I
         .collect::<Result<Vec<_>>>()
         .wrap_err("cache export is incomplete or corrupt")?;
 
+    #[cfg(windows)]
+    if let Err(error) = prepare_export_run_lock(store) {
+        log::debug!("could not prepare the export lock before importing cache objects: {error}");
+    }
     let cas = LocalCas::new(store);
     for path in &closure.objects {
         let relative = path.strip_prefix(root)?;
@@ -1127,6 +1249,9 @@ fn extend_result_closure(
                 nodes.push(child.digest);
             }
         }
+        if let Some(state) = stored_state_object(cas, root) {
+            require_object(cas, closure, &state)?;
+        }
     }
     Ok(())
 }
@@ -1198,16 +1323,11 @@ fn verify_pending(pending: &mut [PendingObject]) -> Result<()> {
 
 fn merge_imported_manifest(destination: &Path, mut imported: TaskActionManifest) -> Result<()> {
     let identity = imported.task.clone();
-    let destination_path = task_manifest_path(destination, &identity);
     let lock_path = task_manifest_lock_path(destination, &identity);
     std::fs::create_dir_all(lock_path.parent().expect("task manifest lock has a parent"))?;
     let mut lock = mbx_cache_core::open_shared_lock(&lock_path)?;
     lock.lock()?;
-    if let Ok(bytes) = std::fs::read(&destination_path)
-        && let Ok(existing) = serde_json::from_slice::<TaskActionManifest>(&bytes)
-        && existing.task == identity
-        && existing.validate()
-    {
+    if let Ok(Some(existing)) = read_task_manifest(destination, &identity) {
         let existing_predictions: BTreeMap<_, _> = existing
             .predictions
             .iter()
@@ -1229,7 +1349,7 @@ fn merge_imported_manifest(destination: &Path, mut imported: TaskActionManifest)
         imported.predictions =
             merge_task_action_predictions(existing.predictions, updates, &BTreeSet::new())?;
     }
-    write_atomic(&destination_path, &serde_json::to_vec(&imported)?)
+    write_task_manifest(destination, &imported)
 }
 
 /// Record a leaf object, deferring its content hash to `verify_pending`.
@@ -1313,7 +1433,10 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
     });
     for entry in manifests {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(identity) = name.strip_suffix(".json") else {
+        let Some(identity) = name
+            .strip_suffix(".bin")
+            .or_else(|| name.strip_suffix(".json"))
+        else {
             continue;
         };
         if !is_task_identity(identity) || live.contains(identity) {
@@ -1352,7 +1475,14 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
         match remove(&entry.path()) {
             Ok(Removal::Removed) => {
-                removed.insert(identity.to_string());
+                // Its compiler record describes this manifest, so it goes too,
+                // under the same lock, once no manifest file remains for it.
+                if !task_manifest_exists(store, identity) {
+                    if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
+                        let _ = std::fs::remove_file(record);
+                    }
+                    removed.insert(identity.to_string());
+                }
                 prune.removed_manifests += 1;
                 prune.removed_bytes += metadata.len();
             }
@@ -1367,8 +1497,9 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
 
     // A lock outlives its manifest, so the directory holds one per identity
     // that ever built, including ones whose manifest this or an earlier sweep
-    // removed.
+    // removed. Records go first, since they take those locks too.
     if !dry_run {
+        prune_compiler_records(store, live);
         let locks = read_dir_or_empty(&root.join("locks")).unwrap_or_else(|error| {
             log::warn!("could not list task manifest locks: {error}");
             Vec::new()
@@ -1380,7 +1511,7 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
             };
             if !is_task_identity(identity)
                 || live.contains(identity)
-                || task_manifest_path(store, identity).exists()
+                || task_manifest_exists(store, identity)
             {
                 continue;
             }
@@ -1394,6 +1525,54 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
     }
     prune
+}
+
+/// Drop the compiler record of every identity no live checkout claims and no
+/// manifest remains for.
+///
+/// A record says which compilers recorded a manifest's predictions, so it is
+/// worth nothing once the manifest is gone. A manifest this sweep removes
+/// takes its record with it; this finds the rest. A build writes its record under
+/// the manifest's lock after committing the manifest, so the record is looked
+/// at again under that lock: one a build has just written, or a manifest it
+/// has just committed, keeps it. Records are a few hundred bytes and are not
+/// counted in what a sweep frees.
+fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
+    let root = mbx_cache_core::compiler_record_dir(store);
+    let records = read_dir_or_empty(&root).unwrap_or_else(|error| {
+        log::warn!("could not list compiler records: {error}");
+        Vec::new()
+    });
+    for entry in records {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(identity) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_task_identity(identity)
+            || live.contains(identity)
+            || task_manifest_exists(store, identity)
+        {
+            continue;
+        }
+        let idle = |path: &Path| {
+            std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata))
+        };
+        if !idle(&entry.path()) {
+            continue;
+        }
+        let lock_path = task_manifest_lock_path(store, identity);
+        let Some(guard) = claim_task_manifest_lock(&lock_path) else {
+            continue;
+        };
+        if idle(&entry.path()) && !task_manifest_exists(store, identity) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        // The lock stays: a build may already be waiting on it, and one that
+        // then made a fresh lock would not exclude it. The lock sweep removes
+        // it once it is idle.
+        drop(guard);
+    }
 }
 
 fn task_manifest_is_idle(metadata: &std::fs::Metadata) -> bool {
@@ -1410,10 +1589,11 @@ fn claim_task_manifest_lock(path: &Path) -> Option<fslock::LockFile> {
     lock.try_lock().ok()?.then_some(lock)
 }
 
+#[cfg(test)]
 fn task_manifest_path(store: &Path, identity: &str) -> PathBuf {
     store
         .join(TASK_MANIFESTS_DIR)
-        .join(format!("{identity}.json"))
+        .join(format!("{identity}.bin"))
 }
 
 fn task_manifest_lock_path(store: &Path, identity: &str) -> PathBuf {
@@ -1568,6 +1748,9 @@ struct CheckoutRecord {
     workspace_root: PathBuf,
     target_dir: PathBuf,
     updated_secs: u64,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
 }
 
 /// Summarize what the store currently holds.
@@ -1717,8 +1900,10 @@ fn resolve_identities(reachability: &Reachability, identities: &BTreeSet<String>
 /// stat-ed at most once, and a workspace's total is a union of indices already
 /// in memory.
 ///
-/// What is reachable matches [`rooted_objects`] plus the action-result records
-/// themselves, and every read is as tolerant as it is there.
+/// What is reachable is everything the manifests predict, with the
+/// action-result records themselves, including the replaced dependency versions
+/// that [`rooted_objects`] no longer protects. Every read is as tolerant as it
+/// is there.
 struct Reachability {
     store: PathBuf,
     cas: LocalCas,
@@ -1819,9 +2004,9 @@ impl Reachability {
             self.push_digest(&mut paths, &result.action);
             if let Some(metadata) = &result.metadata {
                 self.push_digest(&mut paths, metadata);
-                if let Some(rustc) = read_rustc_metadata(&self.cas, metadata) {
-                    self.push_digest(&mut paths, &rustc.stdout);
-                    self.push_digest(&mut paths, &rustc.stderr);
+                if let Some(captured) = read_captured_output(&self.cas, metadata) {
+                    self.push_digest(&mut paths, &captured.stdout);
+                    self.push_digest(&mut paths, &captured.stderr);
                 }
             }
             if let Some(output_root) = &result.output_root {
@@ -1837,6 +2022,9 @@ impl Reachability {
                     };
                     paths.extend(named.iter().copied());
                     pending.extend(children.iter().cloned());
+                }
+                if let Some(state) = stored_state_object(&self.cas, output_root) {
+                    self.push_digest(&mut paths, &state);
                 }
             }
         }
@@ -2003,6 +2191,7 @@ pub fn record_checkout(
             .duration_since(UNIX_EPOCH)
             .map(|since| since.as_secs())
             .unwrap_or_default(),
+        volume: checkout_volume(store, workspace_root),
     };
     let mut contents = serde_json::to_vec(&record)?;
     contents.push(b'\n');
@@ -2028,14 +2217,17 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 /// Evict objects until the store fits within `max_bytes`.
 ///
 /// Objects no live checkout can reach are evicted first, so deleting a worktree
-/// releases what only that worktree needed. Within each class eviction is
-/// least-recently-used by access time, falling back to modification time. A
-/// build that restores a result sets the access time of the result and every
-/// object it names itself, at most once a day, rather than trusting reads to:
-/// APFS, `noatime` and large Windows volumes do not refresh it on a read. So
-/// the order is right to the day, and an object nothing has restored since it
-/// was written ranks by its write. Evicting a live object costs a recompile,
-/// never correctness.
+/// releases what only that worktree needed. Compilations of a registry package
+/// version that no live checkout's `Cargo.lock` names count as unreachable too,
+/// though a manifest still predicts them. Objects the latest build of a live
+/// checkout used, as its build receipt names them, are evicted last of all.
+/// Within each class eviction is least-recently-used by access time, falling
+/// back to modification time. A build that restores a result sets the access
+/// time of the result and every object it names itself, at most once a day,
+/// rather than trusting reads to: APFS, `noatime` and large Windows volumes do
+/// not refresh it on a read. So the order is right to the day, and an object
+/// nothing has restored since it was written ranks by its write. Evicting a
+/// live object costs a recompile, never correctness.
 pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
     gc_with_mode(
         store,
@@ -2075,6 +2267,237 @@ pub fn gc_dry_run_with_sessions(
     gc_with_mode(store, max_bytes, true, HashSet::new(), sessions)
 }
 
+/// How long a result recorded for an export group stays through
+/// [`gc_for_free_space`] while that group has not exported it.
+///
+/// A receipt is retired only by the export that consumes it, so a job
+/// cancelled before its export leaves receipts nothing will ever retire. The
+/// limit is what stops those from holding a persistent machine's disk for
+/// good. Six hours is the longest a GitHub-hosted job runs, so a job there
+/// always reaches its export inside it.
+pub const PENDING_EXPORT_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Locked shared by every build recording for an export group, and
+/// exclusively by a free-space sweep while it evicts.
+const EXPORT_RUNS_LOCK: &str = "build-receipts/v1/locks/export-runs.lock";
+
+/// Held by a build that records for an export group, from before its first
+/// compilation until its receipt is written.
+///
+/// A build's receipt names its actions only once the command has finished.
+/// Until then nothing records which results it has produced or restored, so
+/// [`gc_for_free_space`] leaves every object alone while a lease is held.
+/// The lock is released when the value is dropped, including when the process
+/// exits for any reason, so a build that is killed holds nothing afterwards.
+#[derive(Debug)]
+pub struct ExportRunLease {
+    file: std::fs::File,
+    #[cfg(unix)]
+    directory: Option<std::fs::File>,
+}
+
+impl ExportRunLease {
+    fn single(file: std::fs::File) -> Self {
+        Self {
+            file,
+            #[cfg(unix)]
+            directory: None,
+        }
+    }
+}
+
+impl Drop for ExportRunLease {
+    fn drop(&mut self) {
+        // A child forked before this inherits the descriptor until it execs,
+        // and a lock on an inherited one would outlive closing this file.
+        let _ = self.file.unlock();
+        #[cfg(unix)]
+        if let Some(directory) = &self.directory {
+            let _ = directory.unlock();
+        }
+    }
+}
+
+/// Prepare the regular export lock before a Windows store accumulates bytes.
+/// Opening an existing lock for collection then needs no disk allocation.
+/// This does not acquire a lease or mark a build as a grouped export.
+#[cfg(windows)]
+pub fn prepare_export_run_lock(store: &Path) -> std::io::Result<()> {
+    open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).map(drop)
+}
+
+/// Take the lease a build holds while it records for an export group.
+///
+/// Waits for a free-space sweep that is evicting to finish: a result this
+/// build restored a moment after the sweep listed it would otherwise go, and
+/// the build's receipt would name a result the store no longer has.
+pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
+    lease_export_run_with(
+        store,
+        |path| open_export_runs_file(path, true),
+        #[cfg(unix)]
+        lock_shared_export_directory,
+    )
+}
+
+fn lease_export_run_with(
+    store: &Path,
+    open_file: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    #[cfg(unix)] open_directory: impl FnOnce(&Path) -> std::io::Result<Option<std::fs::File>>,
+) -> Result<ExportRunLease> {
+    // Take the directory lease first, before restoring any result or opening
+    // the regular lease file. A sweep uses the regular lease on filesystems
+    // that cannot lock directories exclusively.
+    #[cfg(unix)]
+    let directory = open_directory(store).wrap_err_with(|| {
+        format!(
+            "could not lock the export group directory {}",
+            store.display()
+        )
+    })?;
+    let path = store.join(EXPORT_RUNS_LOCK);
+    let file = match open_file(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(unix)]
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) && let Some(directory) = directory
+                && directory_lease_blocks_sweep(store)
+            {
+                return Ok(ExportRunLease::single(directory));
+            }
+            return Err(error).wrap_err_with(|| format!("could not open {}", path.display()));
+        }
+    };
+    file.lock_shared()
+        .wrap_err("could not lock the export group lease")?;
+    Ok(ExportRunLease {
+        file,
+        #[cfg(unix)]
+        directory,
+    })
+}
+
+#[cfg(unix)]
+fn lock_shared_export_directory(store: &Path) -> std::io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(store)?;
+    let directory = std::fs::File::open(store)?;
+    match directory.lock_shared() {
+        Ok(()) => Ok(Some(directory)),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn directory_lease_blocks_sweep(store: &Path) -> bool {
+    // A shared directory lock alone is insufficient on filesystems where
+    // exclusive locks on read-only descriptors are not supported (e.g. NFS).
+    // A fresh descriptor must see contention with our existing shared lock.
+    std::fs::File::open(store)
+        .is_ok_and(|probe| matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+fn open_export_runs_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    if create {
+        std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    // Prefer a writable descriptor for NFS's exclusive lock. An existing
+    // lock can still be shared by users who cannot write it on local Unix
+    // filesystems where read-only descriptors also support exclusive locks.
+    // On Windows this file is locked via byte ranges. Never truncate it.
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        reopen_export_runs_read_only(path, || options.open(path))
+    }
+    #[cfg(not(unix))]
+    {
+        options.open(path)
+    }
+}
+
+#[cfg(unix)]
+fn reopen_export_runs_read_only(
+    path: &Path,
+    open_writable: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<std::fs::File> {
+    match open_writable() {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::File::open(path)
+        }
+        result => result,
+    }
+}
+
+/// What [`gc_for_free_space`] removed and what it left for a pending export.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FreeSpaceOutcome {
+    pub collected: GcOutcome,
+    /// Objects left in place for an export that has not happened yet. Zero
+    /// when the store was within `max_bytes` to begin with, since nothing was
+    /// weighed.
+    pub kept_export_objects: u64,
+    pub kept_export_bytes: u64,
+    /// Whether they were kept because a build recording for an export group
+    /// was running, which keeps every object, rather than because a group
+    /// recorded them within [`PENDING_EXPORT_GRACE`].
+    pub export_run_active: bool,
+    /// Whether the sweep kept objects because it could not probe the lease,
+    /// rather than because another process was known to hold it.
+    pub export_lock_probe_failed: bool,
+    /// Whether the sweep kept every object because a result an export group
+    /// recorded within [`PENDING_EXPORT_GRACE`] exists but could not be read,
+    /// so the objects it needs could not be told from the rest.
+    pub export_result_unreadable: bool,
+}
+
+/// Collect to free disk space, not to meet the store's own budget.
+///
+/// Evicts like [`gc_with_sessions`], except that what a CI job is about to
+/// export stays even when `max_bytes` cannot be met without it: every object
+/// while a build holds an [`ExportRunLease`], and afterwards the results an
+/// export group recorded within [`PENDING_EXPORT_GRACE`]. A budget sweep only
+/// ranks those last: there the limit is one the user set for the store. Here
+/// the caller is taking space back from a disk, and evicting what a job is
+/// about to save costs that job its whole build and fails its export, where
+/// any other eviction costs a later build one recompilation.
+pub fn gc_for_free_space(
+    store: &Path,
+    max_bytes: u64,
+    sessions: SessionRetention,
+) -> Result<FreeSpaceOutcome> {
+    collect(
+        store,
+        max_bytes,
+        false,
+        HashSet::new(),
+        sessions,
+        PendingExports::KeepRecent {
+            now: SystemTime::now(),
+        },
+    )
+}
+
+/// How a collection treats results an export group has not exported yet.
+#[derive(Clone, Copy)]
+enum PendingExports {
+    /// Evict them after everything else.
+    EvictLast,
+    /// Leave alone those recorded within [`PENDING_EXPORT_GRACE`] of `now`,
+    /// and everything while a build holds an [`ExportRunLease`]; evict older
+    /// ones after everything else.
+    KeepRecent { now: SystemTime },
+}
+
 #[cfg(test)]
 type DanglingReadHook = Box<dyn FnMut(&Path)>;
 
@@ -2084,6 +2507,9 @@ thread_local! {
     /// Runs after collection finds a record dangling and before it claims it.
     static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Replaces [`checkout_reads::LIMIT`] for the thread's collections.
+    static CHECKOUT_READ_LIMIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `already_removed` names paths an earlier dry-run pass planned to delete;
@@ -2095,6 +2521,95 @@ fn gc_with_mode(
     already_removed: HashSet<PathBuf>,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
+    collect(
+        store,
+        max_bytes,
+        dry_run,
+        already_removed,
+        sessions,
+        PendingExports::EvictLast,
+    )
+    .map(|outcome| outcome.collected)
+}
+
+/// Drop the latest-build receipt of each workspace that is definitely gone.
+/// Nothing can build there again, so it can never be exported; left alone it
+/// gathers one file per disposable worktree path.
+///
+/// A build that changes nothing leaves its receipt standing but refreshes the
+/// file's modification time (see [`record_build_receipt`]), so that time says
+/// when the checkout last built. A receipt must be older than
+/// [`PENDING_EXPORT_GRACE`] by both it and the receipt's own date, and is read
+/// again and the workspace judged again just before it is removed. A path that
+/// comes back and builds in the instant between is not protected, and loses
+/// only a receipt the next build there writes again. Only regular files named
+/// for a workspace are read, and records of another version are not touched.
+/// Restored-target records stay as they are: they serve a checkout that may
+/// return.
+fn prune_workspace_receipts(store: &Path) {
+    let Ok(listing) = std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let is_live = |receipt: &BuildReceipt| {
+        recorded_checkout_is_live(store, &receipt.workspace_root, receipt.volume.as_deref())
+    };
+    for entry in listing.flatten() {
+        let path = entry.path();
+        let named_for_a_workspace = path.extension().is_some_and(|kind| kind == "json")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem.len() == workspace_key(Path::new("")).len()
+                        && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+        // Not a pipe or a link, which reading would follow or wait on.
+        if !named_for_a_workspace || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(receipt) = read_build_receipt(&path) else {
+            continue;
+        };
+        let receipt_age = now.saturating_sub(Duration::from_nanos(receipt.completed_nanos));
+        // A receipt whose file date cannot be read is left alone.
+        let Some(file_age) = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|modified| now.saturating_sub(modified))
+        else {
+            continue;
+        };
+        if receipt_age.min(file_age) <= PENDING_EXPORT_GRACE || is_live(&receipt) {
+            continue;
+        }
+        if std::fs::read(&path).is_ok_and(|again| again == bytes) && !is_live(&receipt) {
+            let _ = remove(&path);
+        }
+    }
+}
+
+fn collect(
+    store: &Path,
+    max_bytes: u64,
+    dry_run: bool,
+    already_removed: HashSet<PathBuf>,
+    sessions: SessionRetention,
+    pending: PendingExports,
+) -> Result<FreeSpaceOutcome> {
+    // Taken before the store is listed and held until eviction is over, so a
+    // grouped build either is seen here or starts once nothing listed below
+    // can still be removed under it.
+    let runs = match pending {
+        PendingExports::EvictLast => ExportRuns::Ignored,
+        PendingExports::KeepRecent { .. } => ExportRuns::probe(store),
+    };
     let mut objects = walk_files(&store.join(CAS_DIR))?;
     let mut results = walk_files(&store.join(ACTION_RESULTS_DIR))?;
     objects.retain(|entry| !already_removed.contains(&entry.path));
@@ -2106,10 +2621,19 @@ fn gc_with_mode(
         .sum::<u64>();
 
     let mut outcome = GcOutcome::default();
+    let mut kept_export_objects = 0;
+    let mut kept_export_bytes = 0;
+    let export_run_active = matches!(runs, ExportRuns::Active);
+    let export_lock_probe_failed = matches!(runs, ExportRuns::ProbeFailed);
+    let mut export_result_unreadable = false;
 
     // Prune before deciding what is rooted, so a checkout deleted since the
     // last sweep stops protecting its artifacts during this one.
     let checkouts = scan_checkouts(store)?;
+    // Before the stale records go, which date the last build of each checkout.
+    if !dry_run {
+        prune_workspace_receipts(store);
+    }
     for path in &checkouts.stale_records {
         if dry_run || matches!(remove(path)?, Removal::Removed) {
             outcome.removed_checkout_records += 1;
@@ -2126,25 +2650,80 @@ fn gc_with_mode(
     outcome.removed_bytes += manifests.removed_bytes;
 
     let mut virtually_removed = already_removed;
-    if live_bytes > max_bytes {
+    if live_bytes > max_bytes && (export_run_active || export_lock_probe_failed) {
+        // No receipt names what a running build has produced or restored so
+        // far. If one runs or we cannot rule one out, keep all objects.
+        kept_export_objects = objects.len() as u64;
+        kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
+    } else if live_bytes > max_bytes {
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
         // Under budget a sweep stays a directory walk and nothing more.
-        let mut rooted = rooted_objects(store, &checkouts.live_identities)?;
+        let locked = LockedPackages::read(&checkouts.live_claims);
+        let latest_actions = latest_build_actions(store, &checkouts.live_claims, &locked);
+        let latest = rooted_action_objects(store, latest_actions.iter().cloned());
+        let mut rooted =
+            rooted_objects(store, &checkouts.live_identities, &locked, &latest_actions)?;
+        rooted.extend(latest.iter().cloned());
         // A grouped CI export deliberately retains the exact actions from
         // every command in the job. Later commands can replace the current
         // task-manifest prediction for the same invocation, but the earlier
         // receipt still has to remain exportable until the post-job step runs.
         // Receipt bookkeeping is not part of the cache budget, so consult it
         // only when a sweep is already necessary and root its object closure.
-        rooted.extend(rooted_action_objects(
-            store,
-            grouped_receipt_actions(store)?,
-        ));
-        // `false` sorts first, so unrooted objects go before rooted ones and
-        // each class goes oldest-first. A store with no records at all roots
-        // nothing and this is exactly the LRU it was before.
-        objects.sort_by_cached_key(|entry| (rooted.contains(&entry.path), entry.used));
+        let (recent, mut older) = match pending {
+            PendingExports::EvictLast => (BTreeSet::new(), grouped_receipt_actions(store)?),
+            PendingExports::KeepRecent { now } => grouped_receipt_actions_by_age(store, now)?,
+        };
+        older.retain(|action| !recent.contains(action));
+        rooted.extend(rooted_action_objects(store, older));
+        // Rooting only ranks an object last, and a sweep that has to free
+        // more than everything else holds would still take it. The closures
+        // a group recorded recently are not candidates at all.
+        if !recent.is_empty() {
+            let mut unreadable = None;
+            let held = root_action_objects(store, recent, |action, error| {
+                unreadable.get_or_insert((action.hash.clone(), error));
+            });
+            if let Some((action, error)) = unreadable {
+                // The record is there but this read failed: on Windows a
+                // build repairing or republishing it holds a mandatory lock.
+                // Its closure is unknown, so skipping it would leave objects
+                // the export needs among the candidates. Nothing goes in this
+                // pass; the next one reads the record again.
+                log::warn!(
+                    "could not read the result of action {action}, which an export group recorded: {error}; keeping every shared cache object in this sweep"
+                );
+                export_result_unreadable = true;
+                kept_export_objects = objects.len() as u64;
+                kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
+                objects.clear();
+            } else {
+                objects.retain(|entry| {
+                    let keep = held.contains(&entry.path);
+                    if keep {
+                        kept_export_objects += 1;
+                        kept_export_bytes += entry.size;
+                    }
+                    !keep
+                });
+            }
+        }
+        // `false` sorts first, so unrooted objects go before rooted ones,
+        // rooted ones before those a live checkout's latest build used, and
+        // each class goes oldest-first. The last class does not rest on
+        // access times: a build that re-stores an object another build wrote,
+        // a use within a day of the last recorded one, and a cache restored
+        // from an archive all leave the time where it was. A store with no
+        // records at all roots nothing and this is exactly the LRU it was
+        // before.
+        objects.sort_by_cached_key(|entry| {
+            (
+                rooted.contains(&entry.path),
+                latest.contains(&entry.path),
+                entry.used,
+            )
+        });
         let evicted = evict_objects(&objects, &rooted, live_bytes, max_bytes, |path| {
             if dry_run {
                 virtually_removed.insert(path.to_path_buf());
@@ -2157,6 +2736,7 @@ fn gc_with_mode(
         outcome.removed_objects += evicted.removed_objects;
         outcome.removed_bytes += evicted.removed_bytes;
     }
+    drop(runs);
 
     // An action result whose objects are gone can only produce a miss, so drop
     // it rather than leave the index pointing at nothing. This runs whether or
@@ -2267,9 +2847,163 @@ fn gc_with_mode(
     outcome.removed_session_streams += sessions.removed_streams;
     outcome.removed_bytes += sessions.removed_bytes;
     prune_import_staging(store, dry_run);
+    outcome.removed_bytes = outcome
+        .removed_bytes
+        .saturating_add(prune_remote_staging(store, dry_run));
 
     outcome.remaining_bytes = live_bytes;
-    Ok(outcome)
+    Ok(FreeSpaceOutcome {
+        collected: outcome,
+        kept_export_objects,
+        kept_export_bytes,
+        export_run_active: export_run_active && kept_export_objects > 0,
+        export_lock_probe_failed: export_lock_probe_failed && kept_export_objects > 0,
+        export_result_unreadable,
+    })
+}
+
+/// Whether a build recording for an export group is running, as a
+/// free-space sweep found it.
+enum ExportRuns {
+    /// This collection does not ask.
+    Ignored,
+    /// None is. Builds that start wait for this to be dropped.
+    Idle { _lease: ExportRunLease },
+    /// Another process holds the lease.
+    Active,
+    /// The lease could not be checked. Leave objects alone conservatively.
+    ProbeFailed,
+}
+
+#[cfg(unix)]
+fn exclusive_directory_lock_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // On Linux NFS, flock is emulated with POSIX locks, which require a
+    // writable descriptor for an exclusive lock. A directory cannot be
+    // opened writable. Only classify EBADF from the exclusive lock itself.
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+enum ExportDirectory {
+    Idle(std::fs::File),
+    Active,
+    Unsupported,
+}
+
+impl ExportRuns {
+    fn probe(store: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            Self::probe_with_directory(store, Self::try_directory)
+        }
+        #[cfg(not(unix))]
+        {
+            Self::probe_file(&store.join(EXPORT_RUNS_LOCK))
+        }
+    }
+
+    #[cfg(unix)]
+    fn probe_with_directory(
+        store: &Path,
+        try_directory: impl FnOnce(&Path) -> std::io::Result<ExportDirectory>,
+    ) -> Self {
+        let path = store.join(EXPORT_RUNS_LOCK);
+        // Even after the regular file appears, a build that started when the
+        // store was full may hold only the directory lease. Keep both locks
+        // when available so builders on either path wait until eviction ends.
+        let directory = match try_directory(store) {
+            Ok(ExportDirectory::Idle(directory)) => directory,
+            Ok(ExportDirectory::Active) => return Self::Active,
+            Ok(ExportDirectory::Unsupported) => return Self::probe_file(&path),
+            Err(error) => return Self::probe_failed(store, error),
+        };
+        match open_export_runs_file(&path, false) {
+            Ok(file) => match Self::try_file_lock(file, &path) {
+                Self::Idle { mut _lease } => {
+                    _lease.directory = Some(directory);
+                    Self::Idle { _lease }
+                }
+                outcome => {
+                    let _ = directory.unlock();
+                    outcome
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Idle {
+                _lease: ExportRunLease::single(directory),
+            },
+            Err(error) => {
+                let _ = directory.unlock();
+                Self::probe_failed(&path, error)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_directory(store: &Path) -> std::io::Result<ExportDirectory> {
+        use std::fs::TryLockError;
+        let directory = std::fs::File::open(store)?;
+        // Use a directory for eviction only if a writer can also lock it.
+        // Do not upgrade an open lock: release the probe and acquire anew.
+        match directory.try_lock_shared() {
+            Ok(()) => directory.unlock()?,
+            Err(TryLockError::WouldBlock) => return Ok(ExportDirectory::Active),
+            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(ExportDirectory::Unsupported);
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        match directory.try_lock() {
+            Ok(()) => Ok(ExportDirectory::Idle(directory)),
+            Err(TryLockError::WouldBlock) => Ok(ExportDirectory::Active),
+            Err(TryLockError::Error(error)) if exclusive_directory_lock_unsupported(&error) => {
+                Ok(ExportDirectory::Unsupported)
+            }
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn probe_file(path: &Path) -> Self {
+        match open_export_runs_file(path, true) {
+            Ok(file) => Self::try_file_lock(file, path),
+            Err(error) => Self::probe_failed(path, error),
+        }
+    }
+
+    fn try_file_lock(file: std::fs::File, path: &Path) -> Self {
+        match file.try_lock() {
+            Ok(()) => Self::Idle {
+                _lease: ExportRunLease::single(file),
+            },
+            Err(std::fs::TryLockError::WouldBlock) => Self::Active,
+            Err(std::fs::TryLockError::Error(error)) => Self::probe_failed(path, error),
+        }
+    }
+
+    fn probe_failed(path: &Path, error: std::io::Error) -> Self {
+        #[cfg(windows)]
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            log::warn!(
+                "could not check the export group lease at {}: {error}; free some space before retrying low-disk collection",
+                path.display()
+            );
+            return Self::ProbeFailed;
+        }
+        log::warn!(
+            "could not check the export group lease at {}: {error}",
+            path.display()
+        );
+        Self::ProbeFailed
+    }
 }
 
 /// Drop cached compilations for Rust compiler versions that have gone unused.
@@ -2564,6 +3298,81 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
     }
 }
 
+/// Reclaim temporary remote downloads left by interrupted builds. Downloads
+/// have no cross-process claim, so require a full day without writes to either
+/// the entry or any of its members.
+fn prune_remote_staging(store: &Path, dry_run: bool) -> u64 {
+    let root = store.join(REMOTE_STAGING_DIR);
+    if !std::fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.is_dir()) {
+        return 0;
+    }
+    let Some(cutoff) = SystemTime::now().checked_sub(REMOTE_STAGING_RETENTION) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed_bytes = 0_u64;
+    for entry in entries.flatten() {
+        if !entry.file_name().as_encoded_bytes().starts_with(b".tmp") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.modified().is_ok_and(|modified| modified <= cutoff) {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = if metadata.is_file() {
+            metadata.len()
+        } else if metadata.is_dir() {
+            let Some(bytes) = stale_remote_pack_bytes(&path, cutoff) else {
+                continue;
+            };
+            bytes
+        } else {
+            continue;
+        };
+        if !dry_run {
+            let result = if metadata.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(error) = result {
+                log::debug!(
+                    "could not remove abandoned remote staging {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        }
+        removed_bytes = removed_bytes.saturating_add(bytes);
+    }
+    removed_bytes
+}
+
+fn stale_remote_pack_bytes(path: &Path, cutoff: SystemTime) -> Option<u64> {
+    let mut bytes = 0_u64;
+    for member in std::fs::read_dir(path).ok()? {
+        let member = member.ok()?;
+        let metadata = member.metadata().ok()?;
+        if !metadata.is_file()
+            || !member
+                .file_name()
+                .as_encoded_bytes()
+                .iter()
+                .all(u8::is_ascii_digit)
+            || metadata.modified().ok()? > cutoff
+        {
+            return None;
+        }
+        bytes = bytes.saturating_add(metadata.len());
+    }
+    Some(bytes)
+}
+
 /// The staging tree a claim describes.
 fn claimed_staging_path(lock: &Path) -> PathBuf {
     lock.with_extension("")
@@ -2735,6 +3544,8 @@ fn sweep_stamp_is_fresh(stamp: &Path, interval: Duration) -> bool {
 /// What the checkout registry says about the identities in this store.
 struct CheckoutScan {
     live_identities: BTreeSet<String>,
+    /// Each live claim's identity and workspace root.
+    live_claims: Vec<(String, PathBuf)>,
     live_records: u64,
     stale_records: Vec<PathBuf>,
 }
@@ -2743,6 +3554,7 @@ fn scan_checkouts(store: &Path) -> Result<CheckoutScan> {
     let root = store.join(CHECKOUTS_DIR);
     let mut scan = CheckoutScan {
         live_identities: BTreeSet::new(),
+        live_claims: Vec::new(),
         live_records: 0,
         stale_records: Vec::new(),
     };
@@ -2769,6 +3581,8 @@ fn scan_checkouts(store: &Path) -> Result<CheckoutScan> {
                 Some(checkout) if claim_is_live(store, &checkout) => {
                     scan.live_identities.insert(name.clone());
                     scan.live_records += 1;
+                    scan.live_claims
+                        .push((name.clone(), checkout.workspace_root));
                 }
                 Some(_) => scan.stale_records.push(record.path),
                 // A record this build cannot read claims nothing, but it is not
@@ -2797,10 +3611,48 @@ fn grouped_receipt_actions(store: &Path) -> Result<BTreeSet<CacheDigest>> {
         .collect())
 }
 
+/// The same actions, split into those of receipts completed within
+/// [`PENDING_EXPORT_GRACE`] of `now` and those of older receipts.
+///
+/// A receipt dated further than that into the future is old as well: its age
+/// cannot be told, and a clock that was wrong once must not hold its results
+/// for as long as it was wrong by.
+fn grouped_receipt_actions_by_age(
+    store: &Path,
+    now: SystemTime,
+) -> Result<(BTreeSet<CacheDigest>, BTreeSet<CacheDigest>)> {
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let root = store.join(BUILD_RECEIPTS_DIR).join("groups");
+    let mut recent = BTreeSet::new();
+    let mut older = BTreeSet::new();
+    for receipt in walk_files(&root)?
+        .into_iter()
+        .filter_map(|entry| read_build_receipt(&entry.path))
+    {
+        let age = now.abs_diff(u128::from(receipt.completed_nanos));
+        let actions = if age <= PENDING_EXPORT_GRACE.as_nanos() {
+            &mut recent
+        } else {
+            &mut older
+        };
+        actions.extend(
+            receipt
+                .predictions
+                .into_iter()
+                .map(|prediction| prediction.action),
+        );
+    }
+    Ok((recent, older))
+}
+
 /// Whether a recorded claim still speaks for a checkout that is using this
 /// store.
 fn claim_is_live(store: &Path, record: &CheckoutRecord) -> bool {
-    checkout_is_live_on(store, &record.workspace_root) && !claim_has_expired(record)
+    recorded_checkout_is_live(store, &record.workspace_root, record.volume.as_deref())
+        && !claim_has_expired(record)
 }
 
 fn claim_has_expired(record: &CheckoutRecord) -> bool {
@@ -2812,36 +3664,33 @@ fn claim_has_expired(record: &CheckoutRecord) -> bool {
         .gt(&CHECKOUT_RETENTION.as_secs())
 }
 
-/// Whether the checkout a record names is still on disk.
+/// Whether the checkout a record names is still on disk, for a record that
+/// does not say which volume the checkout was on.
 ///
-/// Absence is believed only when the checkout is definitely absent and its
-/// nearest existing ancestor is on the same filesystem as the store. Walking
-/// all the way to that ancestor matters for worktree managers and temporary
-/// directories, which commonly remove a checkout together with one or more of
-/// its otherwise-empty parents.
-///
-/// A different filesystem can be a mount whose contents are temporarily
-/// unavailable, so uncertainty there remains live. Errors are treated the same
-/// way: being wrong in that direction only delays collection; the other way
-/// round throws away a warm cache someone is still using.
+/// Prefer [`recorded_checkout_is_live`] when the record may name one. This
+/// takes the checkout to have been on the volume of `store`.
 pub fn checkout_is_live_on(store: &Path, workspace_root: &Path) -> bool {
-    if !matches!(workspace_root.try_exists(), Ok(false)) {
-        return true;
-    }
+    recorded_checkout_is_live(store, workspace_root, None)
+}
 
-    let Ok(store_metadata) = std::fs::metadata(store) else {
-        return true;
+/// The volume each recorded checkout was on, or nothing for one on the volume
+/// of `store`.
+///
+/// Different commands leave a checkout several records. The newest one says
+/// where it was last.
+pub fn checkout_volumes(store: &Path) -> BTreeMap<PathBuf, Option<String>> {
+    let Ok(entries) = walk_files(&store.join(CHECKOUTS_DIR)) else {
+        return BTreeMap::new();
     };
-    for ancestor in workspace_root.ancestors().skip(1) {
-        match std::fs::metadata(ancestor) {
-            Ok(ancestor_metadata) => {
-                return !same_filesystem(store, &store_metadata, ancestor, &ancestor_metadata);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return true,
-        }
-    }
-    true
+    let mut records = entries
+        .into_iter()
+        .filter_map(|entry| read_checkout_record(&entry.path))
+        .collect::<Vec<_>>();
+    records.sort_by(|a, b| (a.updated_secs, &a.volume).cmp(&(b.updated_secs, &b.volume)));
+    records
+        .into_iter()
+        .map(|record| (record.workspace_root, record.volume))
+        .collect()
 }
 
 /// Whether a checkout is still on disk, corroborating absence through its
@@ -2933,6 +3782,38 @@ fn same_filesystem(
     false
 }
 
+/// The actions the most recent build of each live checkout completed, as its
+/// receipt names them, less any a lockfile has since moved past.
+///
+/// A receipt names hits and fresh compilations alike, so it says what that
+/// build used whether or not restoring anything recorded the use. A build
+/// that compiled nothing leaves the receipt before it standing, which still
+/// names what the checkout's target holds.
+fn latest_build_actions(
+    store: &Path,
+    claims: &[(String, PathBuf)],
+    locked: &LockedPackages,
+) -> BTreeSet<CacheDigest> {
+    let workspaces = claims
+        .iter()
+        .map(|(_, workspace_root)| workspace_root)
+        .collect::<BTreeSet<_>>();
+    let mut actions = BTreeSet::new();
+    for workspace_root in workspaces {
+        let Some(receipt) = read_build_receipt(&latest_receipt_path(store, workspace_root))
+            .filter(|receipt| receipt.workspace_root == *workspace_root)
+        else {
+            continue;
+        };
+        for prediction in receipt.predictions {
+            if !locked.supersedes(&receipt.identity, &prediction) {
+                actions.insert(prediction.action);
+            }
+        }
+    }
+    actions
+}
+
 /// CAS paths reachable from the builds that live checkouts still depend on.
 ///
 /// Recursing into output trees is the point: the descriptor blobs are tiny and
@@ -2940,21 +3821,50 @@ fn same_filesystem(
 /// top level would protect nothing worth protecting. Every read here is
 /// tolerant -- a blob that has already been evicted, or that no longer parses,
 /// simply roots less, and rooting less can only mean collecting sooner.
-fn rooted_objects(store: &Path, identities: &BTreeSet<String>) -> Result<HashSet<PathBuf>> {
+///
+/// A prediction for a registry version no live lockfile names roots nothing,
+/// though a live manifest still holds it.
+///
+/// Actions in `already` are skipped: the caller roots their closures itself.
+fn rooted_objects(
+    store: &Path,
+    identities: &BTreeSet<String>,
+    locked: &LockedPackages,
+    already: &BTreeSet<CacheDigest>,
+) -> Result<HashSet<PathBuf>> {
     let mut actions = BTreeSet::new();
     for identity in identities {
         // One manifest this build cannot read is not worth abandoning a sweep
         // over. It roots nothing, which can only mean collecting sooner.
-        let manifest_actions = match task_manifest_actions(store, identity) {
-            Ok(actions) => actions,
+        let predictions = match task_manifest_predictions(store, identity) {
+            Ok(predictions) => predictions,
             Err(error) => {
                 log::debug!("could not read the manifest for {identity}: {error}");
                 continue;
             }
         };
-        actions.extend(manifest_actions);
+        for prediction in predictions {
+            // Identities share most of their actions; one already rooted
+            // need not have its payload read again.
+            if !actions.contains(&prediction.action)
+                && !already.contains(&prediction.action)
+                && !locked.supersedes(identity, &prediction)
+            {
+                actions.insert(prediction.action);
+            }
+        }
     }
     Ok(rooted_action_objects(store, actions))
+}
+
+/// The predictions in an identity's manifest. A missing or invalid manifest
+/// holds none, as for [`task_manifest_actions`].
+fn task_manifest_predictions(store: &Path, identity: &str) -> Result<Vec<ActionPrediction>> {
+    Ok(read_task_manifest(store, identity)
+        .ok()
+        .flatten()
+        .map(|manifest| manifest.predictions)
+        .unwrap_or_default())
 }
 
 /// Return every local CAS path needed to restore the supplied actions.
@@ -2962,12 +3872,33 @@ fn rooted_action_objects(
     store: &Path,
     actions: impl IntoIterator<Item = CacheDigest>,
 ) -> HashSet<PathBuf> {
+    // Rooting only ranks objects, so an action whose record cannot be read
+    // roots nothing, the same as one whose record is gone.
+    root_action_objects(store, actions, |_, _| {})
+}
+
+/// [`rooted_action_objects`], telling `unreadable` of each action whose
+/// record exists but could not be read.
+///
+/// Such an action contributes nothing to the returned set though its objects
+/// may well be in the store, so a caller that must not evict them cannot
+/// treat the set as complete.
+fn root_action_objects(
+    store: &Path,
+    actions: impl IntoIterator<Item = CacheDigest>,
+    mut unreadable: impl FnMut(&CacheDigest, std::io::Error),
+) -> HashSet<PathBuf> {
     let cas = LocalCas::new(store);
     let mut rooted = HashSet::new();
     let mut visited = BTreeSet::new();
     for action in actions {
-        let Some(result) = read_action_result(store, &action) else {
-            continue;
+        let result = match try_read_action_result(store, &action) {
+            Ok(Some(result)) => result,
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable(&action, error);
+                continue;
+            }
         };
         root_digest(&cas, &mut rooted, &result.action);
         if let Some(metadata) = &result.metadata {
@@ -2978,25 +3909,43 @@ fn rooted_action_objects(
             // unrooted -- including the one empty blob that every silent
             // compilation shares, which is enough on its own to turn a
             // rooted hit back into a miss.
-            if let Some(rustc) = read_rustc_metadata(&cas, metadata) {
-                root_digest(&cas, &mut rooted, &rustc.stdout);
-                root_digest(&cas, &mut rooted, &rustc.stderr);
+            if let Some(captured) = read_captured_output(&cas, metadata) {
+                root_digest(&cas, &mut rooted, &captured.stdout);
+                root_digest(&cas, &mut rooted, &captured.stderr);
             }
         }
         if let Some(output_root) = &result.output_root {
             root_digest(&cas, &mut rooted, output_root);
             root_tree(&cas, output_root, &mut rooted, &mut visited);
+            if let Some(state) = stored_state_object(&cas, output_root) {
+                root_digest(&cas, &mut rooted, &state);
+            }
         }
     }
     rooted
 }
 
 fn read_action_result(store: &Path, action: &CacheDigest) -> Option<RemoteActionResult> {
-    let path = mbx_cache_core::LocalActionCache::new(store)
-        .path_for(action)
-        .ok()?;
-    let bytes = mbx_cache_core::read_untouched(&path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    try_read_action_result(store, action).ok().flatten()
+}
+
+/// The stored result of `action`: `None` when the store holds no usable
+/// record for it, and an error when a record is there but reading it failed.
+///
+/// A record that does not parse counts as absent. The cache rejects it on
+/// read, so nothing can restore or export it.
+fn try_read_action_result(
+    store: &Path,
+    action: &CacheDigest,
+) -> std::io::Result<Option<RemoteActionResult>> {
+    let Ok(path) = mbx_cache_core::LocalActionCache::new(store).path_for(action) else {
+        return Ok(None);
+    };
+    match mbx_cache_core::read_untouched(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn root_tree(
@@ -3023,9 +3972,25 @@ fn root_tree(
     }
 }
 
-fn read_rustc_metadata(cas: &LocalCas, digest: &CacheDigest) -> Option<RustcMetadata> {
+fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<CapturedOutput> {
     let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// The packed incremental state that belongs with a result whose output tree
+/// is rooted at `output_root`, when this store holds it.
+///
+/// Every walk of what a result reaches -- export and import, the per-workspace
+/// size index, and the roots that protect live checkouts from collection --
+/// adds this object and nothing else beyond the tree. No tree names it, so a
+/// store without it still holds a complete result; the walks skip it then.
+fn stored_state_object(cas: &LocalCas, output_root: &CacheDigest) -> Option<CacheDigest> {
+    let root = read_directory(cas, output_root)?;
+    let state = mbx_cache_core::incremental_state_object(&root, |digest| {
+        std::fs::read(cas.path_for(digest).ok()?).ok()
+    })?;
+    let length = std::fs::metadata(cas.path_for(&state).ok()?).ok()?.len();
+    (length == state.size).then_some(state)
 }
 
 fn read_directory(cas: &LocalCas, digest: &CacheDigest) -> Option<CacheDirectory> {

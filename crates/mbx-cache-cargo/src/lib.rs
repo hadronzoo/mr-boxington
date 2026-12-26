@@ -77,6 +77,41 @@ pub struct CargoInvocation {
     pub build_identity: String,
 }
 
+/// Cargo's resolved paths without reading the lockfile for a prediction identity.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CargoRoots {
+    /// Member manifests, when reported by Cargo.
+    pub workspace_members: Option<Vec<PathBuf>>,
+    /// Workspace root.
+    pub workspace_root: PathBuf,
+    /// Output directory.
+    pub target_dir: PathBuf,
+    /// Intermediate directory, if reported.
+    pub build_dir: Option<PathBuf>,
+    /// Whether a flag, environment variable, or Cargo configuration named the
+    /// target directory outright.
+    ///
+    /// Cargo prefers `--target-dir` over `CARGO_TARGET_DIR`, so a build carrying
+    /// that flag cannot be moved by setting the environment: cargo would write
+    /// where the flag says while the shim had been told the managed path, and
+    /// the whole build would stop keying against anything it could reuse. The
+    /// value can equal the default location and still have been asked for, so
+    /// comparing paths cannot answer this.
+    pub target_dir_requested: bool,
+}
+
+impl CargoRoots {
+    fn into_invocation(self, arguments: &[String]) -> CargoInvocation {
+        CargoInvocation {
+            build_identity: build_identity(&self.workspace_root, arguments),
+            workspace_root: self.workspace_root,
+            target_dir: self.target_dir,
+            target_dir_requested: self.target_dir_requested,
+            build_dir: self.build_dir,
+        }
+    }
+}
+
 /// Resolve one Cargo invocation exactly enough for a cache session.
 pub fn resolve(
     cargo: &OsStr,
@@ -222,7 +257,7 @@ fn try_resolve_reported_from_home(
         target_dir_env,
         false,
     )
-    .map(|(invocation, _)| invocation)
+    .map(|roots| roots.into_invocation(arguments))
 }
 
 /// Resolve Cargo's roots and the manifests of its workspace members together.
@@ -236,6 +271,18 @@ pub fn try_resolve_reported_with_members(
     working_dir: &Path,
     target_dir_env: Option<OsString>,
 ) -> Result<(CargoInvocation, Option<Vec<PathBuf>>), ProbeFailure> {
+    let mut roots = try_resolve_roots_with_members(cargo, arguments, working_dir, target_dir_env)?;
+    let members = roots.workspace_members.take();
+    Ok((roots.into_invocation(arguments), members))
+}
+
+/// Resolve paths for callers that compute the build identity later, at session start.
+pub fn try_resolve_roots_with_members(
+    cargo: &OsStr,
+    arguments: &[String],
+    working_dir: &Path,
+    target_dir_env: Option<OsString>,
+) -> Result<CargoRoots, ProbeFailure> {
     resolve_reported_with_members_from_home(
         cache_root().as_deref(),
         effective_cargo_home().as_deref(),
@@ -255,7 +302,7 @@ fn resolve_reported_with_members_from_home(
     working_dir: &Path,
     target_dir_env: Option<OsString>,
     require_members: bool,
-) -> Result<(CargoInvocation, Option<Vec<PathBuf>>), ProbeFailure> {
+) -> Result<CargoRoots, ProbeFailure> {
     let (reported, arguments) = probed_roots(
         cache,
         cargo_home,
@@ -266,9 +313,9 @@ fn resolve_reported_with_members_from_home(
         require_members,
     );
     let metadata = reported?;
-    let invocation =
-        resolve_with_reported(arguments, working_dir, target_dir_env, Some(metadata.roots));
-    Ok((invocation, metadata.workspace_members))
+    let mut roots = resolve_paths(arguments, working_dir, target_dir_env, Some(metadata.roots));
+    roots.workspace_members = metadata.workspace_members;
+    Ok(roots)
 }
 
 /// The workspace root, target directory, and build directory Cargo reported.
@@ -380,6 +427,15 @@ fn resolve_with_reported(
     target_dir_env: Option<OsString>,
     reported: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 ) -> CargoInvocation {
+    resolve_paths(arguments, working_dir, target_dir_env, reported).into_invocation(arguments)
+}
+
+fn resolve_paths(
+    arguments: &[String],
+    working_dir: &Path,
+    target_dir_env: Option<OsString>,
+    reported: Option<ReportedRoots>,
+) -> CargoRoots {
     let cargo_args = cargo_arguments(arguments);
     let install_source = path_install_dir(cargo_args, working_dir);
     let invocation_dir = if install_source.is_some() {
@@ -411,13 +467,12 @@ fn resolve_with_reported(
                 .map(|value| absolute(&invocation_dir, &value.to_string_lossy()))
         })
         .unwrap_or_else(|| workspace_root.join("target"));
-    let build_identity = build_identity(&workspace_root, arguments);
-    CargoInvocation {
+    CargoRoots {
+        workspace_members: None,
         workspace_root,
         target_dir,
         target_dir_requested,
         build_dir,
-        build_identity,
     }
 }
 
@@ -583,6 +638,9 @@ fn workspace_marker(workspace_root: &Path) -> String {
 /// give such a checkout an identity no earlier state of its lockfile can
 /// match, so it could never inherit their predictions.
 fn lockfile_marker(lock: &[u8]) -> String {
+    if !lock.contains(&b'\r') {
+        return CacheDigest::blake3(lock).hash;
+    }
     let mut normalized = Vec::with_capacity(lock.len());
     let mut bytes = lock.iter().copied().peekable();
     while let Some(byte) = bytes.next() {
@@ -607,6 +665,22 @@ fn crlf_checkout(lock: &[u8]) -> Vec<u8> {
     converted
 }
 
+/// Locate the global mbx configuration file.
+///
+/// On macOS, an absolute `XDG_CONFIG_HOME` overrides Application Support.
+pub fn config_file_path() -> Option<PathBuf> {
+    let xdg_config_home = if cfg!(target_os = "macos") {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    } else {
+        None
+    };
+    xdg_config_home
+        .or_else(dirs::config_dir)
+        .map(|dir| dir.join("mbx").join("config.toml"))
+}
+
 /// Resolve the shared mbx cache root from the environment, machine config, or platform default.
 ///
 /// Match `Config`'s environment layer: a Unicode value overrides the file, while a non-Unicode
@@ -616,7 +690,7 @@ pub fn cache_root() -> Option<PathBuf> {
     if let Some(root) = std::env::var_os("MBX_CACHE_DIR").filter(|value| value.to_str().is_some()) {
         return (!root.is_empty()).then(|| PathBuf::from(root));
     }
-    if let Some(config) = dirs::config_dir().map(|root| root.join("mbx/config.toml"))
+    if let Some(config) = config_file_path()
         && let Ok(contents) = std::fs::read_to_string(config)
         && let Ok(document) = toml::from_str::<toml::Value>(&contents)
         && let Some(root) = document.get("cache_dir").and_then(toml::Value::as_str)
@@ -626,11 +700,80 @@ pub fn cache_root() -> Option<PathBuf> {
     dirs::cache_dir().map(|root| root.join("mbx"))
 }
 
-fn cargo_arguments(arguments: &[String]) -> &[String] {
-    &arguments[..arguments
+/// `cargo run` options that take no value. Every other option is taken to
+/// have one, so an option this list does not know leaves more of the command
+/// line to Cargo, never less.
+const RUN_SWITCHES: [&str; 13] = [
+    "all-features",
+    "frozen",
+    "help",
+    "ignore-rust-version",
+    "keep-going",
+    "locked",
+    "no-default-features",
+    "offline",
+    "quiet",
+    "release",
+    "timings",
+    "unit-graph",
+    "verbose",
+];
+
+/// The leading arguments Cargo reads as its own: those before `--`, and for
+/// `cargo run` those before the first argument it gives the program.
+///
+/// `cargo run` hands the program everything from its first argument on,
+/// options included. In `cargo run generate --config app.toml` the `--config`
+/// is the program's, and reading it as Cargo's would name a configuration file
+/// Cargo never opens.
+///
+/// Only the command spelled `run` is read this way. Cargo lets a configured
+/// alias redefine the shorthand `r`, so what follows it is the program's only
+/// once the caller has expanded aliases and found `run`.
+pub fn cargo_arguments<T: AsRef<OsStr>>(arguments: &[T]) -> &[T] {
+    let separator = arguments
         .iter()
-        .position(|argument| argument == "--")
-        .unwrap_or(arguments.len())]
+        .position(|argument| argument.as_ref() == "--");
+    let arguments = &arguments[..separator.unwrap_or(arguments.len())];
+    let Some((command, "run")) = subcommand(arguments) else {
+        return arguments;
+    };
+    // A lone `-` is a value, as it is for clap.
+    let is_option = |argument: &T| {
+        let argument = argument.as_ref().to_string_lossy();
+        argument.len() > 1 && argument.starts_with('-')
+    };
+    let mut index = command + 1;
+    while let Some(argument) = arguments.get(index) {
+        if !is_option(argument) {
+            return &arguments[..index];
+        }
+        let argument = argument.as_ref().to_string_lossy();
+        let (takes_value, jobs) = match argument.strip_prefix("--") {
+            Some(long) => (
+                !long.contains('=') && !RUN_SWITCHES.contains(&long),
+                long == "jobs",
+            ),
+            // Switches can share a dash with one option that takes a value,
+            // which is the rest of the argument or else the next one.
+            None => {
+                let option = argument[1..].trim_start_matches(['v', 'q', 'h', 'r']);
+                (option.chars().count() == 1, option == "j")
+            }
+        };
+        index += 1;
+        // A job count can be negative, so `--jobs` takes whatever follows it.
+        // Any other option leaves a following option alone: its value is
+        // optional, as for `--bin`, or Cargo refuses the command.
+        if takes_value
+            && arguments
+                .get(index)
+                .is_some_and(|value| jobs || !is_option(value))
+        {
+            index += 1;
+        }
+    }
+    arguments
 }
 
 fn absolute(working_dir: &Path, value: &str) -> PathBuf {
@@ -725,10 +868,10 @@ fn path_install_dir(arguments: &[String], working_dir: &Path) -> Option<PathBuf>
 }
 
 // The first word that is neither a toolchain nor the value of a global option.
-fn subcommand(arguments: &[String]) -> Option<(usize, &str)> {
+fn subcommand<T: AsRef<OsStr>>(arguments: &[T]) -> Option<(usize, &str)> {
     let mut remaining = arguments.iter().enumerate();
     while let Some((index, argument)) = remaining.next() {
-        match argument.as_str() {
+        match argument.as_ref().to_str()? {
             "--color" | "--config" | "-Z" | "-C" | "--directory" => {
                 remaining.next()?;
             }
@@ -959,7 +1102,7 @@ fn recalled_cargo_roots(
         );
     }
     let probe = cache.and_then(|cache| {
-        ProbeRecord::describe(
+        ProbeInputs::describe(
             cache,
             cargo_home,
             cargo,
@@ -968,11 +1111,12 @@ fn recalled_cargo_roots(
             target_dir_env,
         )
     });
-    if let Some(recalled) = probe.as_ref().and_then(ProbeRecord::recall)
+    if let Some(recalled) = probe.as_ref().and_then(ProbeInputs::recall)
         && (!require_members || recalled.workspace_members.is_some())
     {
         return Ok(recalled);
     }
+    let probe = probe.and_then(ProbeInputs::pin);
     let roots = cargo_roots(cargo, arguments, working_dir, target_dir_env)?;
     if let Some(probe) = probe {
         probe.remember(&roots);
@@ -984,6 +1128,46 @@ fn recalled_cargo_roots(
 /// timestamp tick of a write; records from before may rest on such pins.
 // Version 4 also records workspace membership alongside storage roots.
 const PROBE_RECORD_VERSION: u8 = 4;
+
+/// Remove remembered probe answers whose workspace is gone.
+///
+/// `workspace_is_live` says whether a checkout still exists; it should answer
+/// `true` whenever that is uncertain. A record is dropped only when its
+/// workspace root or the directory the probe ran in is reported absent, since
+/// it can then never be recalled again. Unreadable records are left alone.
+/// Returns how many records were removed, or would be with `dry_run`.
+pub fn prune_probe_records(
+    cache: &Path,
+    workspace_is_live: impl Fn(&Path) -> bool,
+    dry_run: bool,
+) -> u64 {
+    let Ok(listing) = std::fs::read_dir(cache.join("cargo-roots").join("v1")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in listing.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(record) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ProbeRecord>(&bytes).ok())
+        else {
+            continue;
+        };
+        if record.version != PROBE_RECORD_VERSION || record.workspace_root.as_os_str().is_empty() {
+            continue;
+        }
+        if workspace_is_live(&record.workspace_root) && workspace_is_live(&record.key.working_dir) {
+            continue;
+        }
+        if dry_run || std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 /// Everything a probe's answer was a function of, and the answer.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1080,9 +1264,13 @@ const FINE_TIMESTAMP_RACE_WINDOW: std::time::Duration = std::time::Duration::fro
 /// (FAT).
 const COARSE_TIMESTAMP_RACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
-impl ProbeRecord {
-    /// Describe the probe about to run, or nothing when some input cannot be
-    /// pinned, in which case the probe runs and is not remembered.
+struct ProbeInputs {
+    key: ProbeKey,
+    path: PathBuf,
+    watched: Vec<PathBuf>,
+}
+
+impl ProbeInputs {
     fn describe(
         cache: &Path,
         cargo_home: Option<&Path>,
@@ -1152,21 +1340,28 @@ impl ProbeRecord {
         {
             return None;
         }
-        let observed_at = SystemTime::now();
-        let pins = watched
-            .into_iter()
-            .map(Pin::describe)
-            .collect::<Option<Vec<_>>>()?;
         let selector = canonical_json(&key).ok()?;
         let path = cache
             .join("cargo-roots")
             .join("v1")
             .join(format!("{}.json", CacheDigest::blake3(&selector).hash));
-        Some(Self {
+        Some(Self { key, path, watched })
+    }
+
+    /// Take new pins just before running Cargo. A cache hit already validates
+    /// the saved pins, including the workspace members discovered by Cargo.
+    fn pin(self) -> Option<ProbeRecord> {
+        let observed_at = SystemTime::now();
+        let pins = self
+            .watched
+            .into_iter()
+            .map(Pin::describe)
+            .collect::<Option<Vec<_>>>()?;
+        Some(ProbeRecord {
             version: PROBE_RECORD_VERSION,
-            key,
+            key: self.key,
             pins,
-            path,
+            path: self.path,
             observed_at: Some(observed_at),
             workspace_root: PathBuf::new(),
             target_dir: PathBuf::new(),
@@ -1181,6 +1376,12 @@ impl ProbeRecord {
         let recorded: ProbeRecord = serde_json::from_slice(&bytes).ok()?;
         if recorded.version != PROBE_RECORD_VERSION
             || recorded.key != self.key
+            || !recorded
+                .pins
+                .iter()
+                .take(self.watched.len())
+                .map(|pin| &pin.path)
+                .eq(&self.watched)
             || !recorded.pins.iter().all(Pin::holds)
         {
             return None;
@@ -1194,7 +1395,9 @@ impl ProbeRecord {
             workspace_members: recorded.workspace_members,
         })
     }
+}
 
+impl ProbeRecord {
     /// Leave the answer behind for the next invocation. Best-effort: a
     /// record that cannot be written costs the next build a probe.
     fn remember(mut self, metadata: &ReportedMetadata) {
@@ -1670,6 +1873,54 @@ mod tests {
             invocation_dir(cargo_arguments(&args), Path::new("/work")),
             PathBuf::from("/work")
         );
+    }
+
+    #[test]
+    fn a_run_programs_arguments_are_not_cargo_arguments() {
+        let own = |line: &str| {
+            let arguments: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            cargo_arguments(&arguments).join(" ")
+        };
+        // Everything from the program's first argument on is the program's.
+        assert_eq!(
+            own("run --bin tool --features cli generate --config app.toml"),
+            "run --bin tool --features cli"
+        );
+        assert_eq!(
+            own("run -rp tool -j4 generate -C elsewhere"),
+            "run -rp tool -j4"
+        );
+        // A job count can be negative, and is still the option's value.
+        assert_eq!(own("run -j -1 generate --config app.toml"), "run -j -1");
+        assert_eq!(
+            own("run --jobs -1 -qj -2 generate --release"),
+            "run --jobs -1 -qj -2"
+        );
+        assert_eq!(
+            own("+nightly --color always run --release - --help"),
+            "+nightly --color always run --release"
+        );
+        // Cargo's own options come before it, whether or not they have a value.
+        assert_eq!(
+            own("run --config app.toml --bin --offline generate"),
+            "run --config app.toml --bin --offline"
+        );
+        assert_eq!(
+            own("run --target=wasm32-wasip1 -- --config app.toml"),
+            "run --target=wasm32-wasip1"
+        );
+        // An option not known to stand alone keeps what follows it with Cargo.
+        let unknown = "run --new-switch generate --config app.toml";
+        assert_eq!(own(unknown), unknown);
+        // Other commands read options after their positional arguments, and
+        // an alias can make `r` one of them.
+        for other in [
+            "test filter --config app.toml",
+            "r filter --config app.toml",
+        ] {
+            assert_eq!(own(other), other);
+        }
+        assert_eq!(own("build -- run generate"), "build");
     }
 
     #[test]
@@ -2207,7 +2458,7 @@ mod tests {
             .unwrap()
         };
         for _ in 0..2 {
-            assert_eq!(resolve().1, Some(vec![member.clone()]));
+            assert_eq!(resolve().workspace_members, Some(vec![member.clone()]));
         }
         assert_eq!(probes(&log), 1);
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2270,7 +2521,7 @@ mod tests {
             )
             .unwrap();
             settle();
-            let (_, members) = resolve_reported_with_members_from_home(
+            let roots = resolve_reported_with_members_from_home(
                 Some(cache.path()),
                 None,
                 cargo.as_os_str(),
@@ -2280,7 +2531,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(members.unwrap().len(), count);
+            assert_eq!(roots.workspace_members.unwrap().len(), count);
             assert_eq!(probes(&log), count);
             resolve_reported_from_home(
                 Some(cache.path()),
@@ -2338,7 +2589,7 @@ mod tests {
         let resolved = resolve_with_reported(&arguments, root, None, Some(roots.clone()));
         assert_eq!(resolved.build_dir, roots.2);
         let describe = || {
-            ProbeRecord::describe(
+            ProbeInputs::describe(
                 cache.path(),
                 None,
                 OsStr::new("cargo"),
@@ -2349,7 +2600,7 @@ mod tests {
             .unwrap()
         };
         settle();
-        describe().remember(&ReportedMetadata {
+        describe().pin().unwrap().remember(&ReportedMetadata {
             roots: roots.clone(),
             workspace_members: None,
         });
@@ -2357,6 +2608,9 @@ mod tests {
             describe().recall().map(|metadata| metadata.roots),
             Some(roots.clone())
         );
+        let mut changed = describe();
+        changed.watched.push(root.join("new-config.toml"));
+        assert!(changed.recall().is_none());
         let old_cargo =
             resolve_with_reported(&arguments, root, None, Some((roots.0, roots.1, None)));
         assert_eq!(old_cargo.build_dir, None);
@@ -2665,6 +2919,50 @@ mod tests {
         assert_eq!(resolve(), after);
         assert_eq!(resolve(), after);
         assert_eq!(probes(&log), 3);
+    }
+
+    #[test]
+    fn probe_records_of_missing_workspaces_are_pruned() {
+        let cache = tempfile::tempdir().unwrap();
+        let directory = cache.path().join("cargo-roots").join("v1");
+        std::fs::create_dir_all(&directory).unwrap();
+        let write = |name: &str, root: &str| {
+            let record = ProbeRecord {
+                version: PROBE_RECORD_VERSION,
+                key: ProbeKey {
+                    cargo: "cargo".into(),
+                    arguments: Vec::new(),
+                    working_dir: root.into(),
+                    target_dir_env: None,
+                    build_target_dir_env: None,
+                    build_dir_env: None,
+                    target_dir_argument: None,
+                    cargo_home: None,
+                },
+                pins: Vec::new(),
+                path: PathBuf::new(),
+                observed_at: None,
+                workspace_root: root.into(),
+                target_dir: PathBuf::new(),
+                build_dir: None,
+                workspace_members: None,
+            };
+            let path = directory.join(name);
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            path
+        };
+        let gone = write("gone.json", "/gone");
+        let kept = write("kept.json", "/kept");
+        let foreign = directory.join("foreign.json");
+        std::fs::write(&foreign, b"not a record").unwrap();
+        let live = |path: &Path| path != Path::new("/gone");
+
+        assert_eq!(prune_probe_records(cache.path(), live, true), 1);
+        assert!(gone.exists(), "a dry run removes nothing");
+        assert_eq!(prune_probe_records(cache.path(), live, false), 1);
+        assert!(!gone.exists());
+        assert!(kept.exists());
+        assert!(foreign.exists(), "files mbx cannot read are left alone");
     }
 
     #[test]

@@ -24,13 +24,15 @@ mod edit;
 mod exec;
 mod explain;
 mod gc;
-pub(crate) use gc::{schedule_low_disk_sweep, spawn_collector_from};
+pub(crate) use gc::{schedule_sweep_after_compile, spawn_collector_from};
 pub mod launch;
 mod mascot;
+mod nextest_width;
 mod plain_progress;
 mod prefetch;
 mod pretty;
 mod reserve;
+pub(crate) mod selected_rustc;
 mod settings;
 mod setup;
 mod shim;
@@ -212,6 +214,28 @@ enum Commands {
     /// setting to be enabled. Specify one or both resource flags, as in
     /// `mbx reserve --memory 6GiB --cpus 4 -- ./run-windows-build-in-vm.sh`.
     Reserve(reserve::ReserveArgs),
+    /// Compile for another machine's builds. Started by that machine over SSH.
+    ///
+    /// A machine whose `build_servers` setting names this one runs
+    /// `ssh <this machine> mbx build-server` for each compilation it sends
+    /// here, and speaks a binary protocol on the command's standard input and
+    /// output. There is nothing to start or keep running on this machine, and
+    /// running the command by hand does nothing useful.
+    ///
+    /// Each compilation takes a slot from this machine's scheduler, like a
+    /// build started here, and is declined when none is free. It runs in a
+    /// bubblewrap sandbox that puts the files the other machine sent at the
+    /// paths they have there. Of this machine the compiler sees the system
+    /// directories (`/usr`, `/etc` and the like) and the Rust toolchain, all
+    /// read-only, and nothing else: no home directory and none of this
+    /// machine's own builds. Linux only; needs `bwrap` and the same Rust
+    /// toolchain as the machine that sends the work.
+    ///
+    /// The files other machines send are kept under
+    /// `<cache_dir>/build-server` for later compilations, least recently used
+    /// first out once they pass `gc.build_server_max_size` or go unused for
+    /// 14 days. Removing one never disturbs a compilation that is using it.
+    BuildServer,
     #[usage(external_subcommand)]
     Cargo(Vec<String>),
 }
@@ -256,6 +280,9 @@ fn compiles_nothing(command: &Commands) -> Option<&'static str> {
         // running, so a Rust toolchain has nothing to select here.
         Commands::Exec(_) => Some("exec"),
         Commands::Reserve(_) => Some("reserve"),
+        // It compiles with the toolchain each sender names, never one of
+        // this command line's choosing.
+        Commands::BuildServer => Some("build-server"),
         Commands::Doctor(_) | Commands::Explain(_) | Commands::Prefetch(_) | Commands::Cargo(_) => {
             None
         }
@@ -320,7 +347,11 @@ pub fn run() -> Result<ExitCode> {
             unreachable!("settings were handled before configuration loading")
         }
         Commands::Explain(args) => {
-            shim::prepare_explicit_cargo()?;
+            let _selection = if args.is_last() {
+                None
+            } else {
+                Some(shim::prepare_explicit_cargo()?)
+            };
             explain::run(&config, &settings, args, toolchain)
         }
         Commands::Analyze(args) => analyze::run(&config, args),
@@ -352,13 +383,16 @@ pub fn run() -> Result<ExitCode> {
         ),
         Commands::Stats(args) => stats::run(&config, args, settings.savings),
         Commands::Prefetch(args) => {
-            shim::prepare_explicit_cargo()?;
+            let _selection = shim::prepare_explicit_cargo()?;
             prefetch::run(&config, settings.events_max_size, &args.cargo_args)
         }
         Commands::Exec(args) => exec::run(&config, &settings, &args),
         Commands::Reserve(args) => reserve::run(&config, args),
+        Commands::BuildServer => {
+            crate::build_server::serve(&config, settings.retention.build_server_max_bytes)
+        }
         Commands::Cargo(arguments) => {
-            shim::prepare_explicit_cargo()?;
+            let _selection = shim::prepare_explicit_cargo()?;
             cargo::run(&config, &settings, &with_toolchain(toolchain, arguments))
         }
     }

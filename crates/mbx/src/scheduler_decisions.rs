@@ -116,7 +116,13 @@ impl Trace {
             if let Some(slack) = waiter.slack.iter_mut().find(|s| {
                 s.scope == scope && s.capacity == capacity && s.bytes_per_permit == bytes_per_permit
             }) {
-                slack.dimensions.insert(dimension.into(), value);
+                // One budget can be checked more than once; the tightest
+                // check is the bound that held.
+                slack
+                    .dimensions
+                    .entry(dimension.into())
+                    .and_modify(|smallest| *smallest = value.min(*smallest))
+                    .or_insert(value);
             } else {
                 waiter.slack.push(Slack {
                     scope: scope.into(),
@@ -331,7 +337,7 @@ impl Pool {
         event.free.push(FreeScope::new(
             "domain",
             request.domain_budget(),
-            domain_used(live, &request.domain),
+            domain_used(live, &request.domain, request.cpus_outside_affinity),
         ));
         if let Some((id, capacity)) = &request.build {
             event.free.push(FreeScope::new(
@@ -696,6 +702,8 @@ mod tests {
 
     fn lease(waiter: &Waiting) -> Lease {
         Lease {
+            reservation: false,
+            executable: false,
             version: LEASE_VERSION,
             name: waiter.name.clone(),
             mode_key: waiter.mode_key.clone(),
@@ -1121,6 +1129,51 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_demand_records_the_waits_it_reclaims() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), 4);
+        let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+        let waiters = dir.path().join("run").join(WAITERS_DIR);
+        std::fs::create_dir_all(&waiters).unwrap();
+        let path = waiters.join("dead");
+        std::fs::write(&path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
+
+        assert_eq!(slice.demand().unwrap(), 0);
+        assert!(!path.exists());
+        let events = events(dir.path());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "abandoned");
+    }
+
+    #[test]
+    fn a_runs_demand_that_fails_still_records_the_waits_it_reclaimed() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::FAIL_AFTER_RECLAIM.with(|fail| fail.set(false));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), 4);
+        let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+        let waiters = dir.path().join("run").join(WAITERS_DIR);
+        std::fs::create_dir_all(&waiters).unwrap();
+        let path = waiters.join("dead");
+        std::fs::write(&path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
+
+        let _reset = Reset;
+        super::super::FAIL_AFTER_RECLAIM.with(|fail| fail.set(true));
+        assert!(slice.demand().is_err());
+        assert!(
+            !path.exists(),
+            "the wait was reclaimed before the scan failed"
+        );
+        let events = events(dir.path());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "abandoned");
+    }
+
+    #[test]
     fn abandoned_long_waits_count_time_since_first_arrival() {
         let dir = tempfile::tempdir().unwrap();
         let mut pool = pool(dir.path(), 4);
@@ -1533,5 +1586,19 @@ mod tests {
         let json = serde_json::to_value(summary).unwrap();
         assert_eq!(json["largest_overtakes"].as_array().unwrap().len(), 14);
         assert_eq!(json["largest_overtakes"][0]["waited_ms"], 1000);
+    }
+
+    #[test]
+    fn a_budget_checked_twice_logs_its_smallest_slack() {
+        let older = record(1, 1);
+        let mut trace = Trace::default();
+        trace.initialize(&[&older], &[], &record(2, 1));
+        let budget = Resources {
+            cpu: 4,
+            memory_bytes: 0,
+        };
+        trace.slack(1, "domain", budget, "cpu", 1);
+        trace.slack(1, "domain", budget, "cpu", 2);
+        assert_eq!(trace.overtook[0].slack[0].dimensions["cpu"], 1);
     }
 }

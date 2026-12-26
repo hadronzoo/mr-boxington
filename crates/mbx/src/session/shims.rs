@@ -1,17 +1,16 @@
-#[cfg(unix)]
 use super::SHIM_STAGING_NONCE;
+use super::msvc::{self, MsvcEnvironment};
 use super::{
     MIRI_SHIM_STEM, PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM, RUSTDOC_SHIM_STEM,
     is_same_binary, legacy_cc_shim_name,
 };
 use eyre::{Context, Result};
-use log::debug;
+use log::{debug, warn};
 use mbx_cache_cc::CcLanguage;
 use mbx_cache_core::CacheDigest;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
 pub(super) struct CcShims {
@@ -21,9 +20,12 @@ pub(super) struct CcShims {
     pub(super) cxx: Option<(PathBuf, PathBuf)>,
     /// Target-specific compilers the build named, each behind its own shim.
     pub(super) targeted: Vec<TargetedCompiler>,
+    /// What the host `cl.exe` needs when it was found off `PATH`.
+    pub(super) msvc: Option<MsvcEnvironment>,
 }
 
 /// A compiler a cross build asked for by name, and the shim standing in for it.
+#[derive(Clone)]
 pub(super) struct TargetedCompiler {
     /// The `cc` crate variable that named it, such as `CC_aarch64-linux-musl`.
     pub(super) variable: String,
@@ -52,6 +54,14 @@ impl CcShims {
         }
     }
 
+    /// Hand the shims what the host `cl.exe` they run needs, when it was not
+    /// found on `PATH`. A shim applies it only to that compiler.
+    pub(super) fn apply_msvc(&self, environment: &mut BTreeMap<String, String>) {
+        if let Some(encoded) = self.msvc.as_ref().and_then(MsvcEnvironment::encode) {
+            environment.insert(msvc::ENV.into(), encoded);
+        }
+    }
+
     /// Point each variable that named a cross compiler at its own shim.
     pub(super) fn apply_targeted(&self, environment: &mut BTreeMap<String, String>) {
         for targeted in &self.targeted {
@@ -70,17 +80,27 @@ impl CcShims {
     ///
     /// Each C compiler is pinned under its pre-rename name as well, because the
     /// name a build invokes is the one its makefiles recorded, which an older
-    /// mbx may have written. See [`legacy_cc_shim_name`].
+    /// mbx may have written. See [`legacy_cc_shim_name`]. The names in
+    /// [`earlier_targeted_shim_names`] are pinned for the same reason.
     pub(super) fn pins(&self) -> BTreeMap<String, PathBuf> {
-        self.targeted
-            .iter()
-            .flat_map(|targeted| {
-                legacy_cc_shim_name(&targeted.shim_name)
-                    .into_iter()
-                    .chain(std::iter::once(targeted.shim_name.clone()))
-                    .map(|name| (name, targeted.real.clone()))
-            })
-            .collect()
+        let mut pins = BTreeMap::new();
+        for targeted in &self.targeted {
+            let mut insert = |name: String| {
+                if let Some(legacy) = legacy_cc_shim_name(&name) {
+                    pins.insert(legacy, targeted.real.clone());
+                }
+                pins.insert(name, targeted.real.clone());
+            };
+            if let Some(language) = targeted_compiler_language(&targeted.variable) {
+                for name in
+                    earlier_targeted_shim_names(language, &targeted.variable, &targeted.real)
+                {
+                    insert(name);
+                }
+            }
+            insert(targeted.shim_name.clone());
+        }
+        pins
     }
 }
 
@@ -162,6 +182,168 @@ pub(crate) fn is_shim_directory(directory: &Path) -> bool {
     directory.join(SHIM_DIR_MARKER).is_file()
 }
 
+/// Names the running installation's native shim directory to the forwarders a
+/// build was handed. See [`NativeShims`].
+pub(crate) const NATIVE_SHIMS_ENV: &str = "MBX_NATIVE_SHIMS_DIR";
+
+/// Where a session installs the native shims, and which path of each it hands
+/// to the build.
+///
+/// Each installation links its own directory, so one installation going away
+/// cannot strand a build another one is running. But Cargo reruns a build
+/// script when a variable it watches changes, and the `cc` and `cmake` crates
+/// watch the very variables these paths go into. Handing out the
+/// per-installation path would therefore rerun every C-building build script,
+/// and rebuild everything depending on them, whenever mbx is installed at a new
+/// path -- which a version manager or the GitHub action does on every update.
+///
+/// So on Unix the build is handed a forwarder instead: a small script at a path
+/// that is the same for every installation sharing `shims_dir`, which runs the
+/// shim of whichever installation is running the build, named by
+/// [`NATIVE_SHIMS_ENV`]. Windows keeps handing out the per-installation path,
+/// because a build script cannot run a script as its compiler there.
+pub(super) struct NativeShims {
+    /// This installation's directory: links to the running binary.
+    pub(super) installation: PathBuf,
+    /// The directory of forwarders, when the platform has them.
+    forwarders: Option<PathBuf>,
+}
+
+impl NativeShims {
+    pub(super) fn new(persistent_shims: &Path, installation: PathBuf) -> Self {
+        Self {
+            installation,
+            forwarders: cfg!(unix).then(|| persistent_shims.join(FORWARDERS_DIR)),
+        }
+    }
+
+    /// Install the shim `stem` for `executable` and return the path to hand to
+    /// a build.
+    pub(super) fn install(&self, executable: &Path, stem: &str) -> Result<PathBuf> {
+        let file = shim_file_name(stem);
+        let linked = self.installation.join(&file);
+        link_path_shim(executable, &linked)?;
+        let Some(forwarders) = &self.forwarders else {
+            return Ok(linked);
+        };
+        let Some(installations) = self.installation.parent() else {
+            return Ok(linked);
+        };
+        write_forwarder(forwarders, installations, &file)?;
+        let forwarder = forwarders.join(file);
+        // A symlink runs from wherever its target lives, but a script runs
+        // from here, so a shim directory on a `noexec` mount keeps the
+        // per-installation path it always had.
+        if !runnable(&forwarder) {
+            debug!(
+                "{} cannot be executed where it is; build scripts get {} instead",
+                forwarder.display(),
+                linked.display()
+            );
+            return Ok(linked);
+        }
+        Ok(forwarder)
+    }
+
+    /// The variable a build needs for its forwarders to reach this
+    /// installation, when it was handed any.
+    pub(super) fn environment(&self) -> Option<(String, String)> {
+        self.forwarders.as_ref().map(|_| {
+            (
+                NATIVE_SHIMS_ENV.into(),
+                self.installation.to_string_lossy().into_owned(),
+            )
+        })
+    }
+}
+
+/// Directory under `shims_dir` holding the forwarders [`NativeShims`] hands out.
+const FORWARDERS_DIR: &str = "stable";
+
+/// Write the forwarder for the native shim `file`, unless it is already there.
+///
+/// Its content depends only on the name and on where installations keep their
+/// shims, so every installation writes the same bytes and a written forwarder
+/// is never touched again.
+///
+/// Within a build it runs the shim [`NATIVE_SHIMS_ENV`] names. A build system
+/// can record the path and invoke it later outside any build, which the
+/// per-installation shim supports by standing aside for the real compiler, so
+/// there the forwarder runs the first installation that still has the shim.
+#[cfg(unix)]
+fn write_forwarder(forwarders: &Path, installations: &Path, file: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let script = forwarder_script(installations, file);
+    let destination = forwarders.join(file);
+    if std::fs::read(&destination).is_ok_and(|existing| existing == script.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(forwarders)?;
+    mark_shim_directory(forwarders).wrap_err("failed to mark the shim directory")?;
+    // Staged and renamed: a build may be running the forwarder right now.
+    let staging = forwarders.join(format!(
+        ".{file}.{}.{}",
+        std::process::id(),
+        SHIM_STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&staging, script)?;
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&staging, &destination)
+        .wrap_err_with(|| format!("failed to install the shim {}", destination.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_forwarder(_forwarders: &Path, _installations: &Path, _file: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Whether this process may execute `path`, which a `noexec` mount forbids
+/// whatever the file's mode says.
+#[cfg(unix)]
+pub(super) fn runnable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn runnable(_path: &Path) -> bool {
+    true
+}
+
+/// The forwarder for the shim named `file`. See [`write_forwarder`].
+#[cfg(unix)]
+pub(super) fn forwarder_script(installations: &Path, file: &str) -> String {
+    let name = shell_quote(file);
+    let installations = shell_quote(&installations.to_string_lossy());
+    format!(
+        "#!/bin/sh\n\
+         # Written by mbx. Build scripts record this path, so it stays the same when\n\
+         # mbx is updated; it runs the shim of the mbx installation running the build.\n\
+         name={name}\n\
+         if [ -n \"${{{NATIVE_SHIMS_ENV}-}}\" ] && [ -x \"${NATIVE_SHIMS_ENV}/$name\" ]; then\n  \
+         exec \"${NATIVE_SHIMS_ENV}/$name\" \"$@\"\n\
+         fi\n\
+         for shim in {installations}/*/\"$name\"; do\n  \
+         if [ -x \"$shim\" ]; then\n    \
+         exec \"$shim\" \"$@\"\n  \
+         fi\n\
+         done\n\
+         echo \"mbx: no installed mbx provides $name; run the build under mbx again\" >&2\n\
+         exit 127\n"
+    )
+}
+
+/// `value` as one single-quoted word of POSIX shell.
+#[cfg(unix)]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 /// The binary the native shims link to: the running executable with symlinks
 /// resolved. The native directory is keyed by this path, so its links must
 /// point there too; a link to a launch alias would be written over the real
@@ -176,10 +358,11 @@ pub(super) fn native_shim_target() -> Result<PathBuf> {
 /// Resolution happens here rather than in the shim so the whole build agrees on
 /// one compiler, and so a machine with no C compiler simply gets no shims
 /// instead of a build script that fails differently than it would have.
-pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
+pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> {
     if !cfg!(any(unix, windows)) {
         return Ok(None);
     }
+    let shims_dir = native.installation.as_path();
     let executable = native_shim_target()?;
     // Before anything resolves a compiler: the lookups below skip directories
     // mbx owns, and this one qualifies as soon as a shim lands in it.
@@ -198,20 +381,17 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
     // Wrapped first, because a cross image is entitled to ship the driver it
     // cross-compiles with and no host `cc` at all. Deciding there is nothing to
     // do before looking would leave exactly that build uncached.
-    let targeted = wrap_targeted_compilers(&executable, shims_dir)?;
+    let targeted = wrap_targeted_compilers(&executable, native)?;
     if real_cc.is_none() && real_cxx.is_none() && targeted.is_empty() {
         debug!("no C or C++ compiler was found on PATH; build script compiles are not cached");
         return Ok(None);
     }
-    let shim = |language: CcLanguage| -> Result<PathBuf> {
-        let destination = shims_dir.join(shim_file_name(language.shim_stem()));
-        link_path_shim(&executable, &destination)?;
-        Ok(destination)
-    };
+    let shim = |language: CcLanguage| native.install(&executable, language.shim_stem());
     let mut installed = CcShims {
         cc: None,
         cxx: None,
         targeted,
+        msvc: None,
     };
     if let Some(real) = real_cc {
         installed.cc = Some((shim(CcLanguage::C)?, real));
@@ -222,6 +402,24 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
     Ok(Some(installed))
 }
 
+/// Install the C and C++ shims for an MSVC `cl.exe` found off `PATH`.
+///
+/// `cl.exe` compiles both languages, so both shims stand in for it.
+pub(super) fn install_msvc_shims(native: &NativeShims, msvc: MsvcEnvironment) -> Result<CcShims> {
+    let shims_dir = native.installation.as_path();
+    let executable = native_shim_target()?;
+    std::fs::create_dir_all(shims_dir)?;
+    mark_shim_directory(shims_dir).wrap_err("failed to mark the shim directory")?;
+    let compiler = msvc.compiler.clone();
+    let shim = |language: CcLanguage| native.install(&executable, language.shim_stem());
+    Ok(CcShims {
+        cc: Some((shim(CcLanguage::C)?, compiler.clone())),
+        cxx: Some((shim(CcLanguage::Cxx)?, compiler)),
+        targeted: Vec::new(),
+        msvc: Some(msvc),
+    })
+}
+
 /// Put a shim in front of every cross compiler the build named for itself.
 ///
 /// Deriving one is not an option: which compiler a target implies lives in the
@@ -230,9 +428,21 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
 /// asked for by name is wrapped, and only when the name resolves to a single
 /// executable -- a value like `ccache gcc` is a command, not a path, and is
 /// left alone.
-fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<TargetedCompiler>> {
+fn wrap_targeted_compilers(
+    executable: &Path,
+    native: &NativeShims,
+) -> Result<Vec<TargetedCompiler>> {
+    wrap_targeted_compilers_from(executable, native, std::env::vars())
+}
+
+pub(super) fn wrap_targeted_compilers_from(
+    executable: &Path,
+    native: &NativeShims,
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Result<Vec<TargetedCompiler>> {
+    let shims_dir = native.installation.as_path();
     let mut wrapped = Vec::new();
-    for (variable, value) in std::env::vars() {
+    for (variable, value) in vars {
         let Some(language) = targeted_compiler_language(&variable) else {
             continue;
         };
@@ -240,15 +450,15 @@ fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<Ta
             debug!("{variable} does not name a single executable; it is left as it is");
             continue;
         };
-        // Named for the variable so one shim binary can serve several
-        // compilers, telling them apart by the name it was invoked under.
-        let shim_name = format!(
-            "{}-{}",
-            language.shim_stem(),
-            variable.to_ascii_lowercase().replace(['.', '/'], "_")
-        );
-        let shim = shims_dir.join(shim_file_name(&shim_name));
-        link_path_shim(executable, &shim)?;
+        let shim_name = targeted_shim_name(language, &variable, &real);
+        let shim = native.install(executable, &shim_name)?;
+        // Also install the earlier names in this installation so a previously
+        // configured build invoking `stable/mbx-c-<variable>` still finds an
+        // executable shim after mbx upgrades to a new installation path and
+        // the old installation is removed.
+        for name in earlier_targeted_shim_names(language, &variable, &real) {
+            native.install(executable, &name)?;
+        }
         wrapped.push(TargetedCompiler {
             variable,
             shim_name,
@@ -258,6 +468,113 @@ fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<Ta
     }
     wrapped.sort_by(|left, right| left.variable.cmp(&right.variable));
     Ok(wrapped)
+}
+
+/// The unhinted shim stem for a targeted compiler variable, such as
+/// `mbx-c-cc_aarch64-unknown-linux-musl`.
+pub(super) fn base_targeted_shim_name(language: CcLanguage, variable: &str) -> String {
+    format!(
+        "{}-{}",
+        language.shim_stem(),
+        variable.to_ascii_lowercase().replace(['.', '/'], "_")
+    )
+}
+
+/// Compiler family hint extracted from a compiler executable's file name so
+/// `cc-rs` can still identify the compiler family if its `-E` probe fails and
+/// it falls back to inspecting the compiler's basename.
+///
+/// For example, `clang-cl` on Unix treats probe paths starting with `/w`, `/o`,
+/// or `/c` (such as `/work/...` or `/opt/...`) as MSVC options and exits 1 with
+/// `error: no input files`. `cc-rs` handles that failure by checking the
+/// compiler executable's basename for `"clang-cl"`, trailing `"cl"`, `"clang"`,
+/// or `"zig"`.
+fn compiler_family_hint(real: &Path) -> Option<&'static str> {
+    let name = real.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("clang-cl") {
+        return Some("clang-cl");
+    }
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "cl" {
+        return Some("cl");
+    }
+    if lower.contains("clang") {
+        return Some("clang");
+    }
+    if lower.contains("zig") {
+        return Some("zig");
+    }
+    None
+}
+
+/// Whether `cc-rs` takes `real` for an Android NDK wrapper, such as
+/// `armv7a-linux-androideabi24-clang`, which passes its own `--target`.
+///
+/// This is `cc-rs`'s own test: `android` somewhere before the last hyphen.
+/// It leaves out its `--target` for a compiler named that way. Without the
+/// hint it appends one that overrides the wrapper's, and for armv7 that one
+/// drops the ARMv7 baseline.
+///
+/// Never on Windows, where `cc-rs` replaces a compiler so named with the
+/// `clang.exe` beside it and reads the target out of the name. A shim has
+/// neither to offer.
+fn is_ndk_clang_wrapper(real: &Path) -> bool {
+    !cfg!(windows)
+        && real
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|name| {
+                name.contains("clang")
+                    && name
+                        .rsplit_once('-')
+                        .is_some_and(|(prefix, _)| prefix.contains("android"))
+            })
+}
+
+/// Names earlier versions of mbx gave the shim for a targeted compiler, where
+/// they differ from [`targeted_shim_name`].
+///
+/// A configured build records the path of its compiler, so these have to keep
+/// reaching the same one.
+fn earlier_targeted_shim_names(language: CcLanguage, variable: &str, real: &Path) -> Vec<String> {
+    let current = targeted_shim_name(language, variable, real);
+    let mut names = vec![
+        base_targeted_shim_name(language, variable),
+        family_targeted_shim_name(language, variable, real),
+    ];
+    names.dedup();
+    names.retain(|name| *name != current);
+    names
+}
+
+/// File stem of the shim installed for a targeted compiler variable.
+///
+/// Named for the variable so one shim binary can serve several compilers,
+/// telling them apart by the name it was invoked under. When the underlying
+/// compiler's basename carries a family hint that `cc-rs` inspects on probe
+/// fallback, that hint is preserved in the shim stem while keeping clear of
+/// suffixes (`-cc`, `-gcc`) that `autotools` reads as cross-compiler prefixes.
+/// An Android NDK wrapper keeps the shape `cc-rs` knows it by; see
+/// [`is_ndk_clang_wrapper`].
+pub(super) fn targeted_shim_name(language: CcLanguage, variable: &str, real: &Path) -> String {
+    if is_ndk_clang_wrapper(real) {
+        let var = variable.to_ascii_lowercase().replace(['.', '/'], "_");
+        return format!("{}-android-{var}-clang", language.shim_stem());
+    }
+    family_targeted_shim_name(language, variable, real)
+}
+
+/// The shim stem carrying only the [`compiler_family_hint`].
+fn family_targeted_shim_name(language: CcLanguage, variable: &str, real: &Path) -> String {
+    let var = variable.to_ascii_lowercase().replace(['.', '/'], "_");
+    let stem = language.shim_stem();
+    match compiler_family_hint(real) {
+        Some("cl") => format!("{stem}-msvc-{var}-cl"),
+        Some(hint) => format!("{stem}-{hint}-{var}"),
+        None => format!("{stem}-{var}"),
+    }
 }
 
 /// Resolve a compiler a build named, rejecting anything that is not one path.
@@ -296,10 +613,10 @@ pub(super) fn resolve_on_path(name: &str) -> Option<PathBuf> {
 /// Separated from the environment so a test can hand it one, for the reason
 /// [`resolve_in_path`] gives.
 pub(super) fn first_in_path(path: &OsStr, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|directory| !is_shim_directory(directory))
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
+    std::env::split_paths(path).find_map(|directory| {
+        let candidate = directory.join(name);
+        (candidate.is_file() && !is_shim_directory(&directory)).then_some(candidate)
+    })
 }
 
 /// A directory of compiler-named shims for builds that find their compiler on
@@ -328,12 +645,26 @@ pub fn install_path_shims(directory: &Path) -> Result<Option<PathShims>> {
         return Ok(None);
     }
     let executable = std::env::current_exe().wrap_err("failed to locate the running mbx binary")?;
+    install_path_shims_with(
+        directory,
+        &executable,
+        |name| resolve_on_path_excluding(name, &executable, directory),
+        link_shared_path_shim,
+    )
+}
+
+fn install_path_shims_with(
+    directory: &Path,
+    executable: &Path,
+    mut resolve: impl FnMut(&str) -> Option<PathBuf>,
+    mut link_shim: impl FnMut(&Path, &Path) -> Result<()>,
+) -> Result<Option<PathShims>> {
     std::fs::create_dir_all(directory)?;
     mark_shim_directory(directory).wrap_err("failed to mark the shim directory")?;
     let mut compilers = BTreeMap::new();
     for (name, _) in PATH_SHIM_NAMES {
         let destination = directory.join(name);
-        let Some(real) = resolve_on_path_excluding(name, &executable, directory) else {
+        let Some(real) = resolve(name) else {
             continue;
         };
         // Belt and braces for the recursion the exclusion above prevents: a
@@ -343,7 +674,31 @@ pub fn install_path_shims(directory: &Path) -> Result<Option<PathShims>> {
             debug!("{name} resolved to its own shim; leaving it uncached");
             continue;
         }
-        link_path_shim(&executable, &destination)?;
+        if let Err(error) = link_shim(executable, &destination) {
+            if is_usable_shared_shim(&destination, executable) {
+                debug!(
+                    "keeping existing working shim at {} after update failed: {error:#}",
+                    destination.display()
+                );
+                compilers.insert((*name).to_string(), real);
+                continue;
+            }
+            if is_incomplete_shim(&destination) {
+                let _ = std::fs::remove_file(&destination);
+            }
+            if !matches!(
+                std::fs::symlink_metadata(&destination),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound
+            ) {
+                warn!(
+                    "leaving standalone compiler caching off for this command because {} could not be repaired: {error:#}",
+                    destination.display()
+                );
+                return Ok(None);
+            }
+            warn!("leaving {name} uncached for this command: {error:#}");
+            continue;
+        }
         compilers.insert((*name).to_string(), real);
     }
     if compilers.is_empty() {
@@ -388,34 +743,286 @@ pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()
     ));
     let _ = std::fs::remove_file(&staging);
     std::os::unix::fs::symlink(&target, &staging)?;
-    std::fs::rename(&staging, destination)
-        .wrap_err_with(|| format!("failed to install the shim {}", destination.display()))?;
+    if let Err(error) = std::fs::rename(&staging, destination) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error)
+            .wrap_err_with(|| format!("failed to install the shim {}", destination.display()));
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn link_shared_path_shim(executable: &Path, destination: &Path) -> Result<()> {
+    match link_path_shim(executable, destination) {
+        Ok(()) => Ok(()),
+        Err(_) if is_usable_shared_shim(destination, executable) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn is_usable_shared_shim(destination: &Path, executable: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::fs::symlink_metadata(destination).is_ok_and(|link| link.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(target) = std::fs::read_link(destination) else {
+        return false;
+    };
+    if !target
+        .file_name()
+        .is_some_and(|name| name == "mbx" || Some(name) == executable.file_name())
+    {
+        return false;
+    }
+    std::fs::metadata(destination).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() > 0 && (metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+#[cfg(windows)]
+fn is_usable_shared_shim(destination: &Path, _executable: &Path) -> bool {
+    std::fs::metadata(destination)
+        .is_ok_and(|existing| existing.is_file() && is_complete_pe_executable(destination))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_usable_shared_shim(_destination: &Path, _executable: &Path) -> bool {
+    false
+}
+
+/// Whether `destination` is confirmed to be a broken partial file or dangling
+/// symlink rather than a working shim installed by another `mbx` process.
+fn is_incomplete_shim(destination: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(destination) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        return matches!(
+            std::fs::metadata(destination),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    }
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        !is_complete_pe_executable(destination)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.len() == 0 || (metadata.permissions().mode() & 0o111 == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 #[cfg(windows)]
 pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()> {
+    install_pinned_shim_with(executable, destination, false, |source, target| {
+        std::fs::hard_link(source, target)
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn link_shared_path_shim(executable: &Path, destination: &Path) -> Result<()> {
+    install_pinned_shim_with(executable, destination, true, |source, target| {
+        std::fs::hard_link(source, target)
+    })
+}
+
+/// Install a persistent shim by hard link or atomic staged copy, repairing an
+/// incomplete file left by an interrupted earlier copy.
+///
+/// When `shared_across_versions` is true (the root `mbx exec` shim directory),
+/// a locked complete PE executable installed by another `mbx` version of a
+/// different size is left in place while it is running.
+#[cfg(any(windows, test))]
+fn install_pinned_shim_with(
+    executable: &Path,
+    destination: &Path,
+    shared_across_versions: bool,
+    hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let expected_len = std::fs::metadata(executable)
+        .wrap_err_with(|| format!("failed to inspect {}", executable.display()))?
+        .len();
     // Windows cannot replace an executable while another process has it open,
-    // so a stable existing shim is preferable to a racy in-place upgrade. A
-    // missing shim is pinned to this binary by hard link, with copy fallback.
-    if destination.is_file() {
+    // so a complete existing shim is kept in place. An empty or partial file
+    // left behind by an interrupted copy is repaired below.
+    if std::fs::metadata(destination)
+        .is_ok_and(|existing| existing.is_file() && existing.len() == expected_len)
+    {
         return Ok(());
     }
-    match std::fs::hard_link(executable, destination) {
-        Ok(()) => {}
-        // Another session won the installation race. Copying onto that hard
-        // link would copy the executable onto itself and can truncate it.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(link_error) => {
-            std::fs::copy(executable, destination).wrap_err_with(|| {
-                format!(
-                    "failed to install the shim {} by hard link ({link_error}) or copy",
-                    destination.display()
-                )
-            })?;
+    let mut link_failure = None;
+    if !destination.exists() {
+        match hard_link(executable, destination) {
+            Ok(()) => return Ok(()),
+            // Another session won the installation race; accept its file once
+            // it has the complete length.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::metadata(destination)
+                    .is_ok_and(|existing| existing.is_file() && existing.len() == expected_len)
+                {
+                    return Ok(());
+                }
+            }
+            Err(error) => link_failure = Some(error),
         }
     }
-    Ok(())
+    // Stage the copy beside `destination` and publish by rename so concurrent
+    // sessions never observe a half-written executable at the final path.
+    let staging = destination.with_file_name(format!(
+        ".{}.{}.{}",
+        destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        std::process::id(),
+        SHIM_STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let usable_existing = || {
+        std::fs::metadata(destination).is_ok_and(|existing| {
+            existing.is_file()
+                && (existing.len() == expected_len
+                    || (shared_across_versions && is_complete_pe_executable(destination)))
+        })
+    };
+    let _ = std::fs::remove_file(&staging);
+    if let Err(copy_error) = std::fs::copy(executable, &staging) {
+        let _ = std::fs::remove_file(&staging);
+        if usable_existing() {
+            return Ok(());
+        }
+        return Err(copy_error).wrap_err_with(|| match link_failure {
+            Some(link_error) => format!(
+                "failed to install the shim {} by hard link ({link_error}) or copy",
+                destination.display()
+            ),
+            None => format!("failed to repair the shim {}", destination.display()),
+        });
+    }
+    match std::fs::rename(&staging, destination) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            let _ = std::fs::remove_file(&staging);
+            // Another session of this binary may have published a complete shim
+            // while we were staging ours, or in the shared `mbx exec` directory
+            // a concurrent build under another `mbx` release may hold its own
+            // complete PE executable open.
+            if usable_existing() {
+                return Ok(());
+            }
+            Err(rename_error)
+                .wrap_err_with(|| format!("failed to install the shim {}", destination.display()))
+        }
+    }
+}
+
+/// Whether `path` is a complete, untruncated Windows PE executable image whose
+/// headers, sections, and optional Authenticode certificate all lie within the
+/// file's byte length.
+#[cfg(any(windows, test))]
+fn is_complete_pe_executable(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let file_len = metadata.len();
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u64::from(u32::from_le_bytes([
+        dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
+    ]));
+    if file.seek(SeekFrom::Start(pe_offset)).is_err() {
+        return false;
+    }
+    let mut pe = [0u8; 24];
+    if file.read_exact(&mut pe).is_err() || &pe[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let num_sections = usize::from(u16::from_le_bytes([pe[6], pe[7]]));
+    let opt_size = usize::from(u16::from_le_bytes([pe[20], pe[21]]));
+    if !(1..=96).contains(&num_sections) || !(24..=4096).contains(&opt_size) {
+        return false;
+    }
+    let mut opt = vec![0u8; opt_size];
+    if file.read_exact(&mut opt).is_err() {
+        return false;
+    }
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    let dd_base = match magic {
+        0x10b => 96usize,
+        0x20b => 112usize,
+        _ => return false,
+    };
+    let mut required_end = if opt.len() >= 64 {
+        u64::from(u32::from_le_bytes([opt[60], opt[61], opt[62], opt[63]]))
+    } else {
+        0
+    };
+    if opt.len() >= dd_base + 5 * 8 {
+        let num_dirs = u32::from_le_bytes([
+            opt[dd_base - 4],
+            opt[dd_base - 3],
+            opt[dd_base - 2],
+            opt[dd_base - 1],
+        ]);
+        if num_dirs > 4 {
+            let sec = &opt[dd_base + 4 * 8..dd_base + 5 * 8];
+            let offset = u64::from(u32::from_le_bytes([sec[0], sec[1], sec[2], sec[3]]));
+            let size = u64::from(u32::from_le_bytes([sec[4], sec[5], sec[6], sec[7]]));
+            if size > 0 {
+                let Some(end) = offset.checked_add(size) else {
+                    return false;
+                };
+                required_end = required_end.max(end);
+            }
+        }
+    }
+    let mut sections = vec![0u8; num_sections * 40];
+    if file.read_exact(&mut sections).is_err() {
+        return false;
+    }
+    for section in sections.as_chunks::<40>().0 {
+        let raw_size = u64::from(u32::from_le_bytes([
+            section[16],
+            section[17],
+            section[18],
+            section[19],
+        ]));
+        let raw_ptr = u64::from(u32::from_le_bytes([
+            section[20],
+            section[21],
+            section[22],
+            section[23],
+        ]));
+        if raw_size > 0 {
+            let Some(end) = raw_ptr.checked_add(raw_size) else {
+                return false;
+            };
+            required_end = required_end.max(end);
+        }
+    }
+    required_end > 0 && file_len >= required_end
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn link_shared_path_shim(_executable: &Path, _destination: &Path) -> Result<()> {
+    eyre::bail!("PATH shims are not supported on this platform")
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -452,11 +1059,15 @@ pub(super) fn resolve_in_path(
     this_binary: &Path,
     shims: &Path,
 ) -> Option<PathBuf> {
-    let shims = canonical(shims);
-    std::env::split_paths(path)
-        .filter(|directory| canonical(directory) != shims && !is_shim_directory(directory))
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file() && !is_same_binary(candidate, Some(this_binary)))
+    let shims = std::cell::LazyCell::new(|| canonical(shims));
+    std::env::split_paths(path).find_map(|directory| {
+        let candidate = directory.join(name);
+        (candidate.is_file()
+            && !is_shim_directory(&directory)
+            && canonical(&directory) != *shims
+            && !is_same_binary(&candidate, Some(this_binary)))
+        .then_some(candidate)
+    })
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -471,8 +1082,8 @@ pub(super) struct SessionShims {
     pub(super) miri: PathBuf,
     /// The session-local `RUSTDOC`.
     pub(super) rustdoc: PathBuf,
-    /// Directory for the C, C++ and CMake shims build scripts are pointed at.
-    pub(super) native: PathBuf,
+    /// Where the C, C++ and CMake shims build scripts are pointed at live.
+    pub(super) native: NativeShims,
     /// Keeps the `RUSTC_WRAPPER` directory from being collected while this
     /// session can still hand it to a build.
     pub(super) lease: ShimLease,
@@ -523,6 +1134,7 @@ pub(super) fn install_session_shims(
     // stays at one path across sessions like the rustc shim.
     let miri = binary_shims.join(shim_file_name(MIRI_SHIM_STEM));
     link_path_shim(&executable, &miri)?;
+    let native = NativeShims::new(persistent_shims, native);
     let rustdoc = install_shim_named(
         &executable,
         session_dir,
@@ -948,4 +1560,206 @@ pub(super) fn symlink_shim(executable: &Path, shim: &Path) -> bool {
 #[cfg(windows)]
 pub(super) fn symlink_shim(_executable: &Path, _shim: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_shim_copies_atomically_and_repairs_an_incomplete_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("mbx.exe");
+        let shim = directory.path().join("mbx-cc.exe");
+        let payload = b"complete shim executable image";
+        std::fs::write(&executable, payload).unwrap();
+
+        // Cross-volume fallback: hard link fails, staged copy publishes the file.
+        install_pinned_shim_with(&executable, &shim, false, |_, _| {
+            Err(std::io::Error::other("cross-device link"))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&shim).unwrap(), payload);
+
+        // Complete file is reused without linking or copying again.
+        install_pinned_shim_with(&executable, &shim, false, |_, _| {
+            panic!("complete existing shim should be reused")
+        })
+        .unwrap();
+
+        // Partial file from an interrupted copy is repaired on the next run.
+        std::fs::write(&shim, b"part").unwrap();
+        install_pinned_shim_with(&executable, &shim, false, |_, _| {
+            panic!("existing partial path skips hard_link and repairs by staged rename")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&shim).unwrap(), payload);
+
+        let entries: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "no staging files left behind: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn pe_completeness_distinguishes_intact_images_from_truncated_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shim.exe");
+
+        // Minimal synthetic PE32+ image: DOS header at 0, PE header at 0x40,
+        // 112-byte optional header + 5 data directories (152 bytes), 1 section
+        // header (40 bytes) whose raw data occupies 0x200..0x300.
+        let mut image = vec![0u8; 0x300];
+        image[0..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        image[0x40..0x44].copy_from_slice(b"PE\0\0");
+        image[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        image[0x54..0x56].copy_from_slice(&152u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x58;
+        image[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        image[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        image[opt + 108..opt + 112].copy_from_slice(&5u32.to_le_bytes()); // NumberOfRvaAndSizes
+        let sec = opt + 152;
+        image[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes()); // SizeOfRawData
+        image[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+
+        std::fs::write(&path, &image).unwrap();
+        assert!(is_complete_pe_executable(&path));
+
+        // Truncated partway through the section (simulating an interrupted copy).
+        std::fs::write(&path, &image[..0x280]).unwrap();
+        assert!(!is_complete_pe_executable(&path));
+
+        // Truncated Authenticode certificate table at 0x300..0x380.
+        let mut signed = image;
+        signed[opt + 112 + 32..opt + 112 + 36].copy_from_slice(&0x300u32.to_le_bytes());
+        signed[opt + 112 + 36..opt + 112 + 40].copy_from_slice(&0x80u32.to_le_bytes());
+        std::fs::write(&path, &signed).unwrap();
+        assert!(!is_complete_pe_executable(&path));
+        signed.resize(0x380, 0xaa);
+        std::fs::write(&path, &signed).unwrap();
+        assert!(is_complete_pe_executable(&path));
+    }
+
+    #[test]
+    fn failed_path_shim_is_removed_or_disables_path_shims_when_stuck() {
+        let directory = tempfile::tempdir().unwrap();
+        let shims_dir = directory.path().join("shims");
+        let executable = directory.path().join("mbx");
+        std::fs::write(&executable, b"mbx").unwrap();
+
+        let (first, _) = PATH_SHIM_NAMES[0];
+        let (second, _) = PATH_SHIM_NAMES[1];
+        let real_first = directory.path().join("real-first");
+        let real_second = directory.path().join("real-second");
+        std::fs::write(&real_first, b"c1").unwrap();
+        std::fs::write(&real_second, b"c2").unwrap();
+
+        let resolve = |name: &str| {
+            if name == first {
+                Some(real_first.clone())
+            } else if name == second {
+                Some(real_second.clone())
+            } else {
+                None
+            }
+        };
+
+        // A working existing shim (such as another mbx installation's symlink)
+        // is kept intact when replacing it fails.
+        std::fs::create_dir_all(&shims_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let other_dir = directory.path().join("other-install");
+            std::fs::create_dir_all(&other_dir).unwrap();
+            let other_mbx = other_dir.join("mbx");
+            std::fs::write(&other_mbx, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&other_mbx, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&other_mbx, shims_dir.join(first)).unwrap();
+            let shims =
+                install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+                    if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                        eyre::bail!("simulated disk-full symlink update failure")
+                    }
+                    std::fs::write(destination, b"mbx")?;
+                    Ok(())
+                })
+                .unwrap()
+                .expect("working existing shim should stay enabled");
+            assert_eq!(shims.compilers.get(first), Some(&real_first));
+            assert_eq!(
+                std::fs::read_link(shims_dir.join(first)).unwrap(),
+                other_mbx
+            );
+            std::fs::remove_file(shims_dir.join(first)).unwrap();
+
+            // An empty executable file is never accepted as a working shim.
+            let empty_exec = shims_dir.join(first);
+            std::fs::write(&empty_exec, b"").unwrap();
+            std::fs::set_permissions(&empty_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let shims =
+                install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+                    if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                        eyre::bail!("simulated update failure")
+                    }
+                    std::fs::write(destination, b"mbx")?;
+                    Ok(())
+                })
+                .unwrap()
+                .expect("empty stub should be removed so remaining shims stay enabled");
+            assert!(!shims.compilers.contains_key(first));
+            assert!(!empty_exec.exists());
+
+            // A non-empty regular executable (not a symlink to mbx) is neither
+            // trusted as an mbx shim nor deleted, so `shims_dir` stays off `PATH`.
+            std::fs::write(&empty_exec, b"#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&empty_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let shims =
+                install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+                    if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                        eyre::bail!("simulated update failure")
+                    }
+                    std::fs::write(destination, b"mbx")?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(shims.is_none());
+            std::fs::remove_file(&empty_exec).unwrap();
+        }
+
+        // A failed repair whose confirmed-incomplete file can be removed omits
+        // only that compiler so the remaining shims still cache.
+        std::fs::write(shims_dir.join(first), b"partial").unwrap();
+        let shims = install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+            if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                eyre::bail!("simulated copy failure")
+            }
+            std::fs::write(destination, b"mbx")?;
+            Ok(())
+        })
+        .unwrap()
+        .expect("remaining compiler shim should stay enabled");
+        assert!(!shims.compilers.contains_key(first));
+        assert_eq!(shims.compilers.get(second), Some(&real_second));
+        assert!(!shims_dir.join(first).exists());
+
+        // If an entry at the failed shim path cannot be removed (such as a
+        // locked partial file or directory), `shims_dir` is kept off `PATH`.
+        std::fs::create_dir_all(shims_dir.join(first)).unwrap();
+        let shims = install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+            if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                eyre::bail!("simulated locked partial file")
+            }
+            std::fs::write(destination, b"mbx")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(shims.is_none());
+    }
 }

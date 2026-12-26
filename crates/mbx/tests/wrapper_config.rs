@@ -473,6 +473,9 @@ fn cli_primary_wrapper_without_file_config_is_preserved() {
         String::from_utf8_lossy(&mbx.stderr)
     );
     assert_eq!(fixture.binary_output("cli-only-mbx"), "cli");
+    // A session would export the wrapper to nested builds, which plain Cargo
+    // does not, and would cache nothing while deferring to it.
+    assert!(!fixture.root.join("stats-cli-only-mbx.json").exists());
 }
 
 #[test]
@@ -1210,4 +1213,137 @@ fn modeled_clippy_driver_from_config_and_environment_keeps_cache_hits() {
         env_stats["hits"].as_u64().unwrap_or(0) > 0,
         "the env and config forms of the same clippy-driver did not share the cached compile: {env_stats}"
     );
+}
+
+#[test]
+fn cli_clippy_driver_is_cached_and_not_exported_to_tests() {
+    let _build_lock = build_lock();
+    if clippy_driver().is_none() {
+        eprintln!("clippy-driver is unavailable; skipping the wrapper parity check");
+        return;
+    }
+    let fixture = Fixture::new();
+    let tests = fixture.project.join("tests");
+    std::fs::create_dir_all(&tests).unwrap();
+    // Cargo gives `--config` to its own compilations only, so neither a test
+    // nor a build it starts may find the wrapper in its environment.
+    std::fs::write(
+        tests.join("environment.rs"),
+        "#[test]\nfn no_exported_wrapper() {\n    assert_eq!(std::env::var_os(\"RUSTC_WORKSPACE_WRAPPER\"), None);\n}\n",
+    )
+    .unwrap();
+    let shared_cache = fixture.root.join("shared-clippy-cache");
+    let arguments = [
+        "--config".into(),
+        OsString::from("build.rustc-workspace-wrapper=\"clippy-driver\""),
+    ];
+
+    for (through_mbx, name) in [
+        (false, "cli-clippy-cargo"),
+        (true, "cli-clippy-cold"),
+        (true, "cli-clippy-warm"),
+    ] {
+        let target_dir = fixture.root.join(format!("target-{name}"));
+        let output = fixture.build_subcommand_with_cache_at_target(
+            through_mbx,
+            name,
+            "test",
+            &arguments,
+            &[],
+            BuildPaths {
+                workspace_wrapper: None,
+                shared_cache: Some(&shared_cache),
+                target_dir: &target_dir,
+            },
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name} failed: {stderr}");
+        assert!(
+            stderr.contains("clippy::bool_comparison"),
+            "{name} did not run clippy-driver: {stderr}"
+        );
+    }
+
+    let stats: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root.join("stats-cli-clippy-warm.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        stats["hits"].as_u64().unwrap_or(0) > 0,
+        "the clippy-driver compile was not reused: {stats}"
+    );
+}
+
+/// With `MBX_WRAP_EXISTING_WRAPPER=1`, a project's own `rustc-wrapper` keeps
+/// its place in front of every compilation and mbx caches behind it: the second
+/// build is answered from the cache, and the wrapper still ran for it.
+#[test]
+fn a_configured_wrapper_runs_in_front_of_the_cache_when_asked() {
+    let _build_lock = build_lock();
+    let fixture = Fixture::new();
+    // A build-slot gate: it waits (here, not at all) and then runs its first
+    // argument with the rest. It adds nothing to the compiler's arguments.
+    let gate = fixture.root.join("gate-wrapper");
+    std::fs::write(
+        &gate,
+        // `compile` is logged only for a real compilation: Cargo's compiler
+        // queries (`--print`, `-vV`) go through the gate too, and counting
+        // them would let a gate that only ever saw queries pass.
+        "#!/bin/sh\ncompile=0\nquery=0\nfor argument in \"$@\"; do\n    case \"$argument\" in\n        --crate-name) compile=1 ;;\n        --print|--print=*|-vV|--version) query=1 ;;\n    esac\ndone\nif [ \"$compile\" = 1 ] && [ \"$query\" = 0 ]; then printf 'gate:compile\\n' >> \"$MBX_TEST_WRAPPER_LOG\"; fi\nprintf 'gate:argv0=%s\\n' \"$1\" >> \"$MBX_TEST_WRAPPER_LOG\"\nprintf 'gate:inside=%s\\n' \"$MBX_INSIDE_PROJECT_WRAPPER\" >> \"$MBX_TEST_WRAPPER_LOG\"\nexec \"$@\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&gate).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&gate, permissions).unwrap();
+    fixture.write_project_config(&Fixture::config(Some(&gate), None));
+    let cache = fixture.root.join("shared-cache");
+    let wrap = OsString::from("1");
+    let environment = [("MBX_WRAP_EXISTING_WRAPPER", wrap.as_os_str())];
+
+    let first = fixture.build_with_cache(true, "first", &[], &environment, None, Some(&cache));
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{first_stderr}");
+    assert!(
+        !first_stderr.contains("deferring to it"),
+        "the wrapper was deferred to: {first_stderr}"
+    );
+    assert!(
+        fixture.wrapper_compiled("gate"),
+        "{}",
+        fixture.wrapper_log()
+    );
+    // The compiler the wrapper runs is the shim, which then runs rustc.
+    assert!(
+        fixture
+            .wrapper_log()
+            .lines()
+            .any(|line| line.starts_with("gate:argv0=") && line.contains("mbx-rustc")),
+        "{}",
+        fixture.wrapper_log()
+    );
+    // The shim behind the wrapper is told so, and keeps the compilation here.
+    assert!(
+        fixture
+            .wrapper_log()
+            .lines()
+            .any(|line| line == "gate:inside=1"),
+        "{}",
+        fixture.wrapper_log()
+    );
+    let output = fixture.binary_output("first");
+
+    fixture.clear_wrapper_log();
+    let second = fixture.build_with_cache(true, "second", &[], &environment, None, Some(&cache));
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{second_stderr}");
+    assert!(
+        fixture.wrapper_compiled("gate"),
+        "a cache hit still passes through the wrapper: {}",
+        fixture.wrapper_log()
+    );
+    assert!(
+        second_stderr.contains("1 hit") || second_stderr.contains("2 hits"),
+        "the second build was not answered from the cache: {second_stderr}"
+    );
+    assert_eq!(fixture.binary_output("second"), output);
 }

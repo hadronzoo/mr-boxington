@@ -1,7 +1,7 @@
 name: perf-pr
 
 # validates live PR metadata before any self-hosted job
-# jactionlint ignore=dangerous-triggers
+# arbitre ignore=dangerous-triggers
 on:
   workflow_run:
     workflows: [perf-pr-preflight]
@@ -86,8 +86,9 @@ jobs:
           ref: ${{ needs.authorize.outputs.head_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
+          minimum_release_age: 0s
           cache: false
         env:
           MISE_LOCKED: "1"

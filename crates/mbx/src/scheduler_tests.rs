@@ -290,6 +290,8 @@ fn a_dead_holders_lease_is_reclaimed() {
     std::fs::write(
         &stale,
         serde_json::to_vec(&Lease {
+            executable: false,
+            reservation: false,
             name: None,
             mode_key: None,
             version: LEASE_VERSION,
@@ -600,7 +602,7 @@ fn test_binaries_are_weighed_by_the_cores_they_were_measured_using() {
     assert_eq!(
         pool.plan(&Demand::new("suite", false)),
         (1, None),
-        "compilations are not measured for cores"
+        "a compilation does not borrow a test binary's cores"
     );
 
     pool.record_cpu("suite [test]", 1).unwrap();
@@ -611,6 +613,105 @@ fn test_binaries_are_weighed_by_the_cores_they_were_measured_using() {
         (8, None),
         "a higher reading raises it, clamped to the capacity"
     );
+}
+
+/// A compiler measured keeping several cores busy is charged for them: rustc
+/// compiles codegen units on as many threads as its build's jobserver allows,
+/// which the pool would otherwise count as one.
+#[test]
+fn compilers_are_charged_the_cores_they_were_measured_using() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let pool = pool_at(directory.path(), 8, 1 << 30);
+        let cores = |demand: &Demand| pool.demand_vector(demand).resources.cpu;
+        let compile = || Demand::new("big", false).with_link_profile(&[]);
+        let key = compile().cpu_key().unwrap();
+        assert_eq!(cores(&compile()), 1, "an unmeasured compile is one core");
+
+        pool.record_compiler_cpu(&key, 6).unwrap();
+        assert_eq!(cores(&compile()), 6, "a measurement raises it at once");
+        assert_eq!(
+            cores(&Demand::test("big", None)),
+            4,
+            "a test binary of the same name does not borrow it"
+        );
+
+        pool.record_compiler_cpu(&key, 2).unwrap();
+        assert_eq!(cores(&compile()), 5, "a lower reading lowers it one core");
+        pool.record_compiler_cpu(&key, 12).unwrap();
+        assert_eq!(cores(&compile()), 8, "a higher reading raises it, clamped");
+
+        // Stored as measured, 12, and clamped only when charged.
+        for _ in 0..11 {
+            pool.record_compiler_cpu(&key, 1).unwrap();
+        }
+        assert_eq!(cores(&compile()), 1);
+        assert!(
+            !read_ledger(&pool.ledger_path())
+                .compiler_cpus
+                .contains_key(&key),
+            "a mode back at one core is forgotten"
+        );
+        pool.record_compiler_cpu(&key, 1).unwrap();
+        assert!(
+            !read_ledger(&pool.ledger_path())
+                .compiler_cpus
+                .contains_key(&key)
+        );
+    }
+
+    // Without a memory budget a compile's admission reads no history.
+    let pool = pool_at(directory.path(), 8, 0);
+    let compile = Demand::new("big", false).with_link_profile(&[]);
+    pool.record_compiler_cpu(&compile.cpu_key().unwrap(), 6)
+        .unwrap();
+    assert_eq!(pool.demand_vector(&compile).resources.cpu, 1);
+}
+
+/// Compile modes are remembered apart from test binaries, so a pool full of
+/// compile modes cannot evict what a test suite was measured using.
+#[test]
+fn compiler_cores_are_kept_apart_from_test_cores() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = pool_at(directory.path(), 8, 1 << 30);
+    pool.record_cpu("suite [test]", 1).unwrap();
+    for crate_index in 0..=MAX_LEDGER_ENTRIES {
+        pool.record_compiler_cpu(&format!("crate{crate_index} [compile]"), 4)
+            .unwrap();
+    }
+    let ledger = read_ledger(&pool.ledger_path());
+    assert_eq!(ledger.cpus.get("suite [test]"), Some(&1));
+    assert_eq!(ledger.compiler_cpus.len(), MAX_LEDGER_ENTRIES);
+}
+
+/// Only a compile beneath another compiler's permit for the same build counts
+/// as nested; one that ran without a permit for any other reason is measured.
+#[test]
+fn only_an_enclosing_permit_for_this_build_counts_as_nested() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(directory.path(), 8, 1 << 30);
+    assert!(!pool.permit_held_by_enclosing(Some("build-1")), "no build");
+    pool.build = Some(("build-1".to_owned(), 4));
+    assert!(pool.permit_held_by_enclosing(Some("build-1")));
+    assert!(!pool.permit_held_by_enclosing(Some("build-2")));
+    assert!(!pool.permit_held_by_enclosing(None));
+}
+
+/// A link is remembered under its link profile, apart from the same crate's
+/// metadata-only compile.
+#[test]
+fn links_learn_cores_apart_from_compiles() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = pool_at(directory.path(), 8, 1 << 30);
+    let link = || Demand::new("app", true).with_link_profile(&[]);
+    let compile = || Demand::new("app", false).with_link_profile(&[]);
+    assert_ne!(link().cpu_key(), compile().cpu_key());
+    assert_eq!(Demand::test("app", None).cpu_key(), None);
+
+    pool.record_compiler_cpu(&link().cpu_key().unwrap(), 3)
+        .unwrap();
+    assert_eq!(pool.demand_vector(&link()).resources.cpu, 3);
+    assert_eq!(pool.demand_vector(&compile()).resources.cpu, 1);
 }
 
 #[test]
@@ -907,6 +1008,7 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
             inflight.join(name),
             inflight.join(format!("{name}.prediction")),
             inflight.join(format!("{name}.attempt")),
+            inflight.join(format!("{name}.owner")),
         ] {
             if path.exists() {
                 std::fs::File::options()
@@ -926,8 +1028,11 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
     assert!(!inflight.join("rustc-old").exists(), "stale flights go");
     assert!(!inflight.join("rustc-old.prediction").exists());
     assert!(!inflight.join("rustc-old.attempt").exists());
+    assert!(!inflight.join("rustc-old.owner").exists());
     assert!(inflight.join("rustc-fresh").exists(), "fresh flights stay");
     assert!(inflight.join("rustc-fresh.prediction").exists());
+    assert!(inflight.join("rustc-fresh.owner").exists());
+    assert!(inflight.join("rustc-held.owner").exists());
     assert!(
         inflight.join("rustc-held").exists(),
         "a lock that cannot be taken is a live compilation, whatever its age"
@@ -972,11 +1077,15 @@ fn session_environment_states_off_explicitly() {
         value(SCHED_DIR_ENV),
         Path::new("/cache").join("scheduler").to_str().unwrap()
     );
+    // One share is the local memory ceiling over the local CPUs, both after
+    // the reserve; the pool itself keeps the configured size.
+    let local = 6.min(local_cpus(2));
     assert_eq!(value(SCHED_SLOTS_ENV), "6");
-    assert_eq!(value(SCHED_SLOT_BYTES_ENV), "1333");
+    assert_eq!(value(SCHED_SLOT_BYTES_ENV), (8000 / local).to_string());
+    assert_eq!(value(SCHED_MEMORY_DEFAULT_ENV), "0");
     assert_eq!(value(SCHED_PRIORITY_ENV), "normal");
     assert!(!value(SCHED_BUILD_ID_ENV).is_empty());
-    assert_eq!(value(SCHED_BUILD_SLOTS_ENV), "6");
+    assert_eq!(value(SCHED_BUILD_SLOTS_ENV), local.to_string());
 
     let environment = session_environment_with_jobs(&config, Some(3));
     let value = |name: &str| {
@@ -987,8 +1096,8 @@ fn session_environment_states_off_explicitly() {
             .unwrap()
     };
     assert_eq!(value(SCHED_SLOTS_ENV), "6", "the machine pool stays global");
-    assert_eq!(value(SCHED_SLOT_BYTES_ENV), "1333");
-    assert_eq!(value(SCHED_BUILD_SLOTS_ENV), "3");
+    assert_eq!(value(SCHED_SLOT_BYTES_ENV), (8000 / local).to_string());
+    assert_eq!(value(SCHED_BUILD_SLOTS_ENV), 3.min(local).to_string());
 }
 
 #[test]
@@ -2482,6 +2591,79 @@ fn scheduler_stats_read_old_records_without_locking_or_reclaiming_them() {
     assert!(fallback.text().contains("charge=1 cores + 1000 B (legacy)"));
 }
 
+/// A compile mode remembered only for the cores it keeps busy is listed with
+/// the charge admission gives it, clamped to capacity, and one core without a
+/// memory budget.
+#[test]
+fn scheduler_stats_list_compile_modes_known_only_for_their_cores() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = pool_at(directory.path(), 8, 1 << 30);
+    let key = Demand::new("wide", false)
+        .with_link_profile(&[])
+        .cpu_key()
+        .unwrap();
+    pool.record_compiler_cpu(&key, 12).unwrap();
+    let charge = |bytes_per_permit| {
+        scheduler_snapshot(directory.path(), 8, bytes_per_permit, true)
+            .entries
+            .into_iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.charge_cpu)
+    };
+    assert_eq!(charge(1 << 30), Some(Some(8)));
+    assert_eq!(charge(0), Some(Some(1)));
+    // The report shows the whole charge admission gives it: with nothing
+    // measured, memory covers every permit its cores take.
+    let admitted = pool
+        .demand_vector(&Demand::new("wide", false).with_link_profile(&[]))
+        .resources;
+    let snapshot = scheduler_snapshot(directory.path(), 8, 1 << 30, true);
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(entry.charge_cpu, Some(admitted.cpu));
+    assert_eq!(entry.charge_bytes, Some(admitted.memory_bytes));
+    assert_eq!(entry.charge_permits, Some(8));
+    let text = snapshot.text();
+    let expected = format!("charge=8 cores + {}", crate::stats::size(8 << 30));
+    assert!(
+        text.lines()
+            .any(|line| line.contains(&format!("{key}: ")) && line.contains(&expected)),
+        "{text}"
+    );
+
+    // A link known only for its cores keeps its floor without a memory budget,
+    // as admission charges it.
+    let link = Demand::new("wide", true)
+        .with_link_profile(&[])
+        .cpu_key()
+        .unwrap();
+    pool.record_compiler_cpu(&link, 3).unwrap();
+    let link_charge = |bytes_per_permit| {
+        scheduler_snapshot(directory.path(), 8, bytes_per_permit, true)
+            .entries
+            .into_iter()
+            .find(|entry| entry.key == link)
+            .map(|entry| entry.charge_cpu)
+    };
+    assert_eq!(link_charge(1 << 30), Some(Some(3)));
+    assert_eq!(link_charge(0), Some(Some(LINK_WEIGHT)));
+    // Admission requests the floor even from a pool narrower than it.
+    let narrow = scheduler_snapshot(directory.path(), 1, 0, true)
+        .entries
+        .into_iter()
+        .find(|entry| entry.key == link)
+        .map(|entry| entry.charge_cpu);
+    let admitted = pool_at(directory.path(), 1, 0)
+        .demand_vector(&Demand::new("wide", true).with_link_profile(&[]))
+        .resources
+        .cpu;
+    assert_eq!(admitted, LINK_WEIGHT);
+    assert_eq!(narrow, Some(Some(admitted)));
+}
+
 #[test]
 fn scheduler_stats_report_links_and_defer_test_charges_to_admission() {
     let directory = tempfile::tempdir().unwrap();
@@ -2800,6 +2982,7 @@ fn sim_request(
             mem_cap: None,
             domain_memory_cap: None,
             domain_cpu_cap: None,
+            cpus_outside_affinity: 0,
             priority: "normal".into(),
             domain: domain.0.into(),
             domain_capacity: domain.1,
@@ -2812,6 +2995,8 @@ fn sim_request(
 
 fn sim_lease(record: &Waiting) -> Lease {
     Lease {
+        executable: false,
+        reservation: false,
         version: LEASE_VERSION,
         name: None,
         mode_key: None,
@@ -3141,154 +3326,181 @@ fn sim_random(state: &mut u64, low: u64, high: u64) -> u64 {
 }
 
 fn check_random_admission_forks(multi_scope: bool, two_dimensions: bool) {
-    let mut total_passes = 0;
-    let mut mixed_budget_workloads = 0;
-    for seed in 0..512_u64 {
-        let mut state = seed + 1;
-        let capacity = sim_random(&mut state, 4, 128);
-        let domain_count = if multi_scope {
-            sim_random(&mut state, 2, 4)
-        } else {
-            1
-        } as usize;
-        let domain_capacities: Vec<_> = (0..domain_count)
-            .map(|_| {
-                if multi_scope {
-                    sim_random(&mut state, 1, capacity)
-                } else {
-                    capacity
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Each seed is an independent simulation, and these four tests are the
+    // slowest in the suite in a debug build. Striding the seeds over a few
+    // threads keeps every seed while no longer leaving one core to finish them
+    // after the rest of the suite is done.
+    let total_passes = AtomicUsize::new(0);
+    let mixed_budget_workloads = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            let total_passes = &total_passes;
+            let mixed_budget_workloads = &mixed_budget_workloads;
+            scope.spawn(move || {
+                for seed in (worker as u64..512).step_by(workers) {
+                    let mut state = seed + 1;
+                    let capacity = sim_random(&mut state, 4, 128);
+                    let domain_count = if multi_scope {
+                        sim_random(&mut state, 2, 4)
+                    } else {
+                        1
+                    } as usize;
+                    let domain_capacities: Vec<_> = (0..domain_count)
+                        .map(|_| {
+                            if multi_scope {
+                                sim_random(&mut state, 1, capacity)
+                            } else {
+                                capacity
+                            }
+                        })
+                        .collect();
+                    let mut build_domains = Vec::new();
+                    for domain in 0..domain_count {
+                        let count = if multi_scope {
+                            sim_random(&mut state, 1, 3)
+                        } else {
+                            1
+                        };
+                        build_domains.extend(std::iter::repeat_n(domain, count as usize));
+                    }
+                    let build_capacities: Vec<_> = build_domains
+                        .iter()
+                        .map(|_| {
+                            if multi_scope {
+                                sim_random(&mut state, 1, capacity)
+                            } else {
+                                capacity
+                            }
+                        })
+                        .collect();
+                    let make_request = |id, arrival, weight, duration, build: usize| {
+                        let domain = build_domains[build];
+                        sim_request(
+                            id,
+                            arrival,
+                            weight,
+                            duration,
+                            (&format!("domain-{domain}"), domain_capacities[domain]),
+                            Some((&format!("build-{build}"), build_capacities[build])),
+                        )
+                    };
+                    let mut initial = Vec::new();
+                    let mut used = 0;
+                    let mut domain_used = vec![0; domain_count];
+                    let mut build_used = vec![0; build_domains.len()];
+                    for _ in 0..capacity {
+                        if sim_random(&mut state, 0, 99) < 15 {
+                            break;
+                        }
+                        let build =
+                            sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
+                        let domain = build_domains[build];
+                        let free = (capacity - used)
+                            .min(domain_capacities[domain] - domain_used[domain])
+                            .min(build_capacities[build] - build_used[build]);
+                        if free != 0 {
+                            let weight = sim_random(&mut state, 1, free);
+                            let end = sim_random(&mut state, 1, 50);
+                            initial.push((end, make_request(0, 0, weight, 1, build).record));
+                            used += weight;
+                            domain_used[domain] += weight;
+                            build_used[build] += weight;
+                        }
+                    }
+                    let mut requests = Vec::new();
+                    for arrival in
+                        std::iter::repeat_n(0, sim_random(&mut state, 1, 8) as usize).chain(1..=100)
+                    {
+                        if arrival != 0 && sim_random(&mut state, 0, 99) >= 65 {
+                            continue;
+                        }
+                        let build =
+                            sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
+                        let limit = domain_capacities[build_domains[build]]
+                            .min(build_capacities[build])
+                            .min(if arrival == 0 { capacity } else { 3 });
+                        let weight = sim_random(&mut state, 1, limit);
+                        let duration = sim_random(&mut state, 1, 50);
+                        let mut request = make_request(
+                            requests.len() as u64 + 1,
+                            arrival,
+                            weight,
+                            duration,
+                            build,
+                        );
+                        request.record.global_capacity = Some(if multi_scope {
+                            sim_random(&mut state, weight, capacity)
+                        } else {
+                            capacity
+                        });
+                        requests.push(request);
+                    }
+                    if two_dimensions {
+                        let global_memory = capacity * 8 * MEMORY_QUANTUM + 123;
+                        let mut domain_memory_used = vec![0; domain_count];
+                        let mut used_memory = 0;
+                        for (_, record) in &mut initial {
+                            let domain = record
+                                .domain
+                                .strip_prefix("domain-")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap();
+                            let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
+                            let free = (global_memory - used_memory)
+                                .min(local_memory - domain_memory_used[domain]);
+                            let memory = sim_random(&mut state, 1, free.max(1)).min(free);
+                            record.cpu = Some(record.weight);
+                            record.memory_bytes = Some(memory);
+                            record.mem_cap = Some(global_memory);
+                            record.domain_memory_cap = Some(local_memory);
+                            used_memory += memory;
+                            domain_memory_used[domain] += memory;
+                        }
+                        for request in &mut requests {
+                            let record = &mut request.record;
+                            let domain = record
+                                .domain
+                                .strip_prefix("domain-")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap();
+                            let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
+                            record.cpu = Some(record.weight);
+                            record.memory_bytes =
+                                Some(sim_random(&mut state, 1, local_memory.min(global_memory)));
+                            record.mem_cap = Some(if multi_scope {
+                                sim_random(&mut state, 1, global_memory)
+                            } else {
+                                global_memory
+                            });
+                            record.domain_memory_cap = Some(local_memory);
+                        }
+                    }
+                    let budgets: std::collections::BTreeSet<_> = requests
+                        .iter()
+                        .map(|request| request.record.global_capacity)
+                        .collect();
+                    mixed_budget_workloads
+                        .fetch_add(usize::from(budgets.len() > 1), Ordering::Relaxed);
+                    let (_, passes) = simulate_admission(
+                        capacity,
+                        &initial,
+                        &requests,
+                        SimPolicy::TodayOrPass,
+                        Some(multi_scope),
+                    );
+                    total_passes.fetch_add(passes, Ordering::Relaxed);
                 }
-            })
-            .collect();
-        let mut build_domains = Vec::new();
-        for domain in 0..domain_count {
-            let count = if multi_scope {
-                sim_random(&mut state, 1, 3)
-            } else {
-                1
-            };
-            build_domains.extend(std::iter::repeat_n(domain, count as usize));
-        }
-        let build_capacities: Vec<_> = build_domains
-            .iter()
-            .map(|_| {
-                if multi_scope {
-                    sim_random(&mut state, 1, capacity)
-                } else {
-                    capacity
-                }
-            })
-            .collect();
-        let make_request = |id, arrival, weight, duration, build: usize| {
-            let domain = build_domains[build];
-            sim_request(
-                id,
-                arrival,
-                weight,
-                duration,
-                (&format!("domain-{domain}"), domain_capacities[domain]),
-                Some((&format!("build-{build}"), build_capacities[build])),
-            )
-        };
-        let mut initial = Vec::new();
-        let mut used = 0;
-        let mut domain_used = vec![0; domain_count];
-        let mut build_used = vec![0; build_domains.len()];
-        for _ in 0..capacity {
-            if sim_random(&mut state, 0, 99) < 15 {
-                break;
-            }
-            let build = sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
-            let domain = build_domains[build];
-            let free = (capacity - used)
-                .min(domain_capacities[domain] - domain_used[domain])
-                .min(build_capacities[build] - build_used[build]);
-            if free != 0 {
-                let weight = sim_random(&mut state, 1, free);
-                let end = sim_random(&mut state, 1, 50);
-                initial.push((end, make_request(0, 0, weight, 1, build).record));
-                used += weight;
-                domain_used[domain] += weight;
-                build_used[build] += weight;
-            }
-        }
-        let mut requests = Vec::new();
-        for arrival in std::iter::repeat_n(0, sim_random(&mut state, 1, 8) as usize).chain(1..=100)
-        {
-            if arrival != 0 && sim_random(&mut state, 0, 99) >= 65 {
-                continue;
-            }
-            let build = sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
-            let limit = domain_capacities[build_domains[build]]
-                .min(build_capacities[build])
-                .min(if arrival == 0 { capacity } else { 3 });
-            let weight = sim_random(&mut state, 1, limit);
-            let duration = sim_random(&mut state, 1, 50);
-            let mut request =
-                make_request(requests.len() as u64 + 1, arrival, weight, duration, build);
-            request.record.global_capacity = Some(if multi_scope {
-                sim_random(&mut state, weight, capacity)
-            } else {
-                capacity
             });
-            requests.push(request);
         }
-        if two_dimensions {
-            let global_memory = capacity * 8 * MEMORY_QUANTUM + 123;
-            let mut domain_memory_used = vec![0; domain_count];
-            let mut used_memory = 0;
-            for (_, record) in &mut initial {
-                let domain = record
-                    .domain
-                    .strip_prefix("domain-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
-                let free =
-                    (global_memory - used_memory).min(local_memory - domain_memory_used[domain]);
-                let memory = sim_random(&mut state, 1, free.max(1)).min(free);
-                record.cpu = Some(record.weight);
-                record.memory_bytes = Some(memory);
-                record.mem_cap = Some(global_memory);
-                record.domain_memory_cap = Some(local_memory);
-                used_memory += memory;
-                domain_memory_used[domain] += memory;
-            }
-            for request in &mut requests {
-                let record = &mut request.record;
-                let domain = record
-                    .domain
-                    .strip_prefix("domain-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
-                record.cpu = Some(record.weight);
-                record.memory_bytes =
-                    Some(sim_random(&mut state, 1, local_memory.min(global_memory)));
-                record.mem_cap = Some(if multi_scope {
-                    sim_random(&mut state, 1, global_memory)
-                } else {
-                    global_memory
-                });
-                record.domain_memory_cap = Some(local_memory);
-            }
-        }
-        let budgets: std::collections::BTreeSet<_> = requests
-            .iter()
-            .map(|request| request.record.global_capacity)
-            .collect();
-        mixed_budget_workloads += usize::from(budgets.len() > 1);
-        let (_, passes) = simulate_admission(
-            capacity,
-            &initial,
-            &requests,
-            SimPolicy::TodayOrPass,
-            Some(multi_scope),
-        );
-        total_passes += passes;
-    }
+    });
+    let total_passes = total_passes.into_inner();
+    let mixed_budget_workloads = mixed_budget_workloads.into_inner();
     assert!(total_passes > 0, "random workloads must exercise passing");
     if multi_scope {
         assert!(
@@ -3749,6 +3961,327 @@ fn quantized_memory_slack_never_exceeds_exact_byte_slack() {
     assert!(accepted > 0);
 }
 
+fn executable_link(name: &str) -> Demand {
+    Demand::new(name, true).with_link_profile(&["--crate-type".into(), "bin".into()])
+}
+
+/// Admits a copy of `app` on another thread, returning once it has been
+/// refused. The thread returns the memory it was eventually charged.
+fn refused_second_copy(dir: &std::path::Path) -> std::thread::JoinHandle<u64> {
+    let dir = dir.to_path_buf();
+    let (refused, waiting) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let pool = pool_at(&dir, 32, 100);
+        let demand = executable_link("app");
+        // Called after each refusal, which makes it the signal to wait for.
+        let mut report = move |_| {
+            let _ = refused.send(());
+            None::<()>
+        };
+        let admission = pool.admit_spilling(&demand, None, Some(&mut report), false);
+        assert!(matches!(admission, Admission::Local(Some(_))));
+        demand.observation.get().unwrap().resources.memory_bytes
+    });
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the second copy was never refused");
+    second
+}
+
+#[test]
+fn a_second_copy_of_an_unmeasured_executable_waits_for_the_first_to_be_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let admit = |demand: &Demand| pool.admit_unless_held(demand, None).unwrap();
+    let first = executable_link("app");
+    let held = admit(&first);
+    // Another program is not held back by it, and neither is a build script:
+    // every package's has the same name.
+    drop(admit(&executable_link("other")));
+    let script = admit(&executable_link("build_script_build"));
+    drop(admit(&executable_link("build_script_build")));
+    drop(script);
+
+    let second = refused_second_copy(dir.path());
+    pool.record_link_peak(
+        &ledger_key(&first.name, true),
+        900,
+        true,
+        first.profile.as_deref(),
+    )
+    .unwrap();
+    drop(held);
+    assert_eq!(second.join().unwrap(), 900);
+}
+
+#[test]
+fn a_second_copy_starts_when_the_first_ends_unmeasured() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let held = pool
+        .admit_unless_held(&executable_link("app"), None)
+        .unwrap();
+    let second = refused_second_copy(dir.path());
+    drop(held);
+    second.join().unwrap();
+}
+
+#[test]
+fn a_program_does_not_wait_for_a_library_that_shares_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let library =
+        Demand::new("app", true).with_link_profile(&["--crate-type".into(), "cdylib".into()]);
+    let _held = pool.admit_unless_held(&library, None).unwrap();
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let mut state = AdmissionState::new(0);
+    state.unmeasured_program = demand.unmeasured_program(plan.source);
+    assert!(state.unmeasured_program.is_some());
+    let attempt = pool
+        .try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+        .unwrap();
+    assert!(attempt.is_some());
+}
+
+#[test]
+fn cargo_arguments_decide_which_links_wait_for_a_first_measurement() {
+    let waits = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new(name, true)
+            .with_link_profile(&arguments)
+            .unmeasured_program("link-floor")
+            .is_some()
+    };
+    assert!(waits("app", &["--crate-type", "bin"]));
+    // A `harness = false` test or benchmark names no crate type.
+    assert!(waits("own", &["--cfg", "test"]));
+    assert!(!waits("suite", &["--test"]));
+    assert!(!waits("plugin", &["--crate-type", "cdylib"]));
+    // A build script in a file of its own is named after that file.
+    assert!(!waits("build_script_main", &["--crate-type", "bin"]));
+}
+
+#[test]
+fn a_copy_planned_before_the_first_was_measured_is_planned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let mut state = AdmissionState::new(0);
+    state.unmeasured_program = demand.unmeasured_program(plan.source);
+    // The first copy ends between this plan and the attempt to admit it.
+    pool.record_link_peak(
+        &ledger_key(&demand.name, true),
+        900,
+        true,
+        demand.profile.as_deref(),
+    )
+    .unwrap();
+    let attempt = pool
+        .try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+        .unwrap();
+    assert!(attempt.is_none());
+}
+
+#[test]
+fn a_copy_planned_before_a_failure_raised_the_charge_is_planned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let attempt = || {
+        let mut state = AdmissionState::new(0);
+        state.unmeasured_program = demand.unmeasured_program(plan.source);
+        pool.try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+            .unwrap()
+    };
+    let fail = |peak| {
+        pool.record_link_measurement(
+            &ledger_key(&demand.name, true),
+            Some(peak),
+            true,
+            demand.profile.as_deref(),
+            None,
+            Some(false),
+        )
+        .unwrap();
+    };
+    // Nothing the plan asked for has changed.
+    fail(150);
+    assert!(attempt().is_some());
+    fail(350);
+    assert!(attempt().is_none());
+}
+
+#[test]
+fn neither_a_build_script_nor_a_library_is_held_to_the_executable_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let library =
+        Demand::new("app", true).with_link_profile(&["--crate-type".into(), "cdylib".into()]);
+    pool.record_link_peak(
+        &ledger_key(&library.name, true),
+        3,
+        true,
+        library.profile.as_deref(),
+    )
+    .unwrap();
+    let script = pool.demand_vector(&executable_link("build_script_build"));
+    assert_eq!(script.resources.memory_bytes, 3);
+    // The library's measurement is not the same-named program's.
+    let program = executable_link("app");
+    let plan = pool.demand_vector(&program);
+    assert_eq!(plan.source, "link-floor");
+    assert_eq!(plan.resources.memory_bytes, LINK_WEIGHT * 100);
+    assert!(program.unmeasured_program(plan.source).is_some());
+}
+
+#[test]
+fn a_failed_compile_does_not_count_as_a_programs_first_measurement() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let program = executable_link("app");
+    let key = ledger_key(&program.name, true);
+    let record = |peak: u64, linked: Option<bool>| {
+        pool.record_link_measurement(
+            &key,
+            Some(peak),
+            true,
+            program.profile.as_deref(),
+            None,
+            linked,
+        )
+        .unwrap();
+    };
+    let planned = || {
+        let plan = pool.demand_vector(&program);
+        let waits = program.unmeasured_program(plan.source).is_some();
+        (plan.resources.memory_bytes, waits)
+    };
+    record(150, Some(false));
+    assert_eq!(planned(), (LINK_WEIGHT * 100, true));
+    // What it reached still counts when that is more than the floor. The
+    // floor source charges whole permits.
+    record(350, Some(false));
+    assert_eq!(planned(), (400, true));
+    // The report shows what admission charges.
+    let report = scheduler_snapshot(dir.path(), 32, 100, true);
+    let entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(
+        (entry.source, entry.charge_bytes),
+        ("link-floor", Some(400))
+    );
+    // A successful compile is a measurement, sampled or not.
+    record(120, Some(true));
+    assert_eq!(planned(), (350, false));
+    // A later failure restores the protection when nothing else vouches for
+    // the figure, as after an upgrade or an older writer dropping the mark.
+    record(360, Some(false));
+    assert_eq!(planned(), (400, true));
+    // Once a link has been sampled, failures do not take it back.
+    pool.record_link_peak(&key, 120, true, program.profile.as_deref())
+        .unwrap();
+    record(400, Some(false));
+    assert!(!planned().1);
+}
+
+#[test]
+fn a_harness_shares_its_programs_failures_but_not_its_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let link = |arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new("app", true).with_link_profile(&arguments)
+    };
+    let program = executable_link("app");
+    let harness = link(&["--crate-name", "app", "--test"]);
+    let library = link(&["--crate-name", "app", "--crate-type", "lib"]);
+    assert_eq!(
+        ledger_key(&harness.name, true),
+        ledger_key(&program.name, true)
+    );
+    // A failed harness compile is no measurement of the program either. A
+    // library's history is its own.
+    assert_eq!(harness.link_outcome(false), Some(false));
+    assert_eq!(program.link_outcome(false), Some(false));
+    assert_eq!(library.link_outcome(false), None);
+    assert_eq!(library.link_outcome(true), Some(true));
+
+    pool.record_link_measurement(
+        &ledger_key(&harness.name, true),
+        Some(150),
+        true,
+        harness.profile.as_deref(),
+        None,
+        harness.link_outcome(false),
+    )
+    .unwrap();
+    assert_eq!(pool.demand_vector(&harness).resources.memory_bytes, 150);
+    assert_eq!(
+        pool.demand_vector(&program).resources.memory_bytes,
+        LINK_WEIGHT * 100
+    );
+}
+
+#[test]
+fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let link = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new(name, true).with_link_profile(&arguments)
+    };
+    let program = ["--crate-type", "bin"];
+    let small = link(
+        "small",
+        &["--crate-type", "staticlib", "--crate-type", "rlib"],
+    );
+    let profile = small.profile.clone();
+    pool.record_link_peak(&ledger_key(&small.name, true), 3, true, profile.as_deref())
+        .unwrap();
+
+    let plan = pool.demand_vector(&link("app", &program));
+    assert_eq!(plan.source, "link-floor");
+    assert_eq!(plan.resources.memory_bytes, LINK_WEIGHT * 100);
+    // A test harness, one of many in a cold build, still borrows.
+    let plan = pool.demand_vector(&link("suite", &["--test"]));
+    assert_eq!(
+        (plan.source, plan.resources.memory_bytes),
+        ("link-window", 3)
+    );
+    // `cargo rustc -- --test` names a crate type for its harness too.
+    let harness = link("harness", &["--crate-type", "bin", "--test"]);
+    assert_eq!(pool.demand_vector(&harness).source, "link-window");
+    // Its own measurement takes a program below the floor.
+    let measured = link("app", &program);
+    pool.record_link_peak(
+        &ledger_key(&measured.name, true),
+        5,
+        true,
+        profile.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(pool.demand_vector(&measured).resources.memory_bytes, 5);
+    // A heavier neighbor still raises a program's guess above the floor.
+    pool.record_link_peak(
+        &ledger_key(&small.name, true),
+        301,
+        true,
+        profile.as_deref(),
+    )
+    .unwrap();
+    let plan = pool.demand_vector(&link("other", &program));
+    assert_eq!(
+        (plan.source, plan.resources.memory_bytes),
+        ("link-window", 301)
+    );
+}
+
 #[test]
 fn demand_vectors_keep_mode_link_window_and_nextest_predictions_in_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -3804,13 +4337,14 @@ fn exact_memory_budget_and_legacy_transport_defaults_are_conservative() {
     config.scheduler.reserve_cpus = 2;
     config.scheduler.memory_bytes = Some(12001);
     let pool = Pool::from_config(&config).unwrap();
+    let share = 12001 / 6.min(local_cpus(2));
     assert_eq!(pool.capacity, 6);
-    assert_eq!(pool.bytes_per_permit, 2000);
+    assert_eq!(pool.bytes_per_permit, share);
     assert_eq!(pool.memory_capacity, 12001);
     assert_eq!(scheduler_report(&config).memory_capacity, 12001);
     let env = session_environment_with_jobs(&config, None);
     assert!(env.contains(&(SCHED_MEMORY_BYTES_ENV.into(), "12001".into())));
-    assert!(env.contains(&(SCHED_SLOT_BYTES_ENV.into(), "2000".into())));
+    assert!(env.contains(&(SCHED_SLOT_BYTES_ENV.into(), share.to_string())));
     assert!(env.contains(&(SCHED_SLOTS_ENV.into(), "6".into())));
     assert_eq!(
         Pool::new(dir.path().into(), 6, 2000, SchedulerPriority::Normal).memory_capacity,
@@ -4163,7 +4697,12 @@ fn legacy_lease_and_waiter_schema_is_preserved_across_estimator_demands_and_limi
                 suite,
                 Demand::nextest("bin", "case"),
             ] {
+                // Request sizing retains the legacy calculation at the local
+                // CPU ceiling, rather than the shared host capacity.
+                let host_capacity = pool.capacity;
+                pool.capacity = pool.domain_capacity;
                 let expected = legacy::prediction(&pool, &demand);
+                pool.capacity = host_capacity;
                 let plan = pool.demand_vector(&demand);
                 if demand.compile_mode.is_none() && !demand.links {
                     assert_eq!((plan.weight, plan.predicted), (expected.0, expected.1));
@@ -4277,7 +4816,7 @@ fn mixed_legacy_waiter_blocks_passer_in_real_pool() {
     let waiters = dir.path().join(WAITERS_DIR);
     std::fs::create_dir_all(&waiters).unwrap();
     let _head_guard = pool
-        .lock_record(&waiters, &serde_json::to_vec(&head).unwrap())
+        .lock_record(&waiters, &serde_json::to_vec(&head).unwrap(), None)
         .unwrap();
     let mut vector_head = head.clone();
     vector_head.cpu = Some(4);
@@ -4289,7 +4828,7 @@ fn mixed_legacy_waiter_blocks_passer_in_real_pool() {
     assert!(pool.try_admit_queued(1, None, &mut None).unwrap().is_none());
     drop(_head_guard);
     let _vector_head_guard = pool
-        .lock_record(&waiters, &serde_json::to_vec(&vector_head).unwrap())
+        .lock_record(&waiters, &serde_json::to_vec(&vector_head).unwrap(), None)
         .unwrap();
     assert!(pool.try_admit_queued(1, None, &mut None).unwrap().is_some());
     drop(held);
@@ -4524,7 +5063,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
     let pool = pool_at(dir.path(), 100, 100);
     let demand = Demand::new("crate", true);
     assert_eq!(pool.demand_vector(&demand).source, "link-floor");
-    pool.record_link_measurement("crate [link]", Some(300), true, None, None)
+    pool.record_link_measurement("crate [link]", Some(300), true, None, None, Some(true))
         .unwrap();
     assert_eq!(pool.demand_vector(&demand).source, "legacy");
     assert_eq!(pool.demand_vector(&demand).resources.memory_bytes, 300);
@@ -4543,6 +5082,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
             features: None,
             calibrate: true,
         }),
+        Some(true),
     )
     .unwrap();
     calibrate_kind(&pool, "link");
@@ -4560,6 +5100,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
             features: demand.memory_features.take(),
             calibrate: false,
         }),
+        Some(true),
     )
     .unwrap();
     let ledger = read_ledger(&pool.ledger_path());
@@ -4624,6 +5165,7 @@ fn native_filename_collisions_keep_the_legacy_maximum_and_never_teach_windows() 
                     features: None,
                     calibrate: true,
                 }),
+                Some(true),
             )
             .unwrap();
         }
@@ -5320,29 +5862,326 @@ fn an_unpublished_holder_does_not_release_its_waiter_on_a_miss() {
 }
 
 #[test]
-fn a_flight_wait_warns_once() {
+#[cfg(unix)]
+fn stalled_progress_cannot_stop_admission_or_a_flight_timeout() {
+    const CHILD: &str = "MBX_TEST_STALLED_PROGRESS_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let pool = pool_at(&root.join("pool"), 1, 0);
+        let held = pool.try_admit(1, None).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            tx.send(pool.reserve(Some(1), None).unwrap()).unwrap();
+        });
+        wait_until("fake agent to accept progress", || {
+            root.join("release").exists()
+        });
+        drop(held);
+        let permit = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("admission must proceed while progress is stalled");
+        waiter.join().unwrap();
+        drop(permit);
+        let holder = flight_at(&root, "rustc", "stalled").unwrap();
+        assert!(
+            flight_at_inner(
+                &root,
+                "rustc",
+                "stalled",
+                "crate",
+                FlightWait {
+                    notice: Duration::from_millis(5),
+                    limit: Some(Duration::from_millis(30)),
+                    ..Default::default()
+                },
+                || {},
+                crate::session::report_shim_progress
+            )
+            .is_err()
+        );
+        drop(holder);
+        assert!(!flight_at(&root, "rustc", "stalled").unwrap().waited());
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "scheduler::tests::stalled_progress_cannot_stop_admission_or_a_flight_timeout",
+            "--nocapture",
+        ])
+        .env(CHILD, directory.path())
+        .env("MBX_SOCKET", socket)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => {
+                let _ = child.kill();
+                panic!("no progress connection: {other:?}");
+            }
+        }
+    };
+    // Keep the socket open without answering even the handshake. Release the
+    // actual permit first: the child must exit while this peer is still stalled.
+    std::fs::write(directory.path().join("release"), "").unwrap();
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    drop(peer);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn admission_feedback_tracks_live_peers_without_decision_logging() {
     let dir = tempfile::tempdir().unwrap();
-    let holder = flight_at(dir.path(), "rustc", "notice").unwrap();
-    let mut messages = Vec::new();
-    // The notice is checked before each lock attempt, so a zero threshold
-    // fires on the first pass whatever the scheduling, and the holder is gone
-    // by then so the wait ends there.
+    let mut pool = pool_at(dir.path(), 2, 100);
+    pool.events = false;
+    let held = pool.try_admit(2, None).unwrap().unwrap();
+    let resources = Resources {
+        cpu: 1,
+        memory_bytes: 100,
+    };
+    let mut low_pool = pool_at(dir.path(), 2, 100);
+    low_pool.events = false;
+    low_pool.priority = SchedulerPriority::Low;
+    let mut low = AdmissionState::new(0);
+    assert!(
+        low_pool
+            .try_admit_state(resources, 1, None, &mut low, None)
+            .unwrap()
+            .is_none()
+    );
+    let mut first = AdmissionState::new(0);
+    first.feedback_due = true;
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut first, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        first.queued.as_ref().unwrap().record.is_none(),
+        "events are off"
+    );
+    assert_eq!(first.feedback.as_ref().unwrap().queue, Some((1, 1)));
+    let mut second = AdmissionState::new(0);
+    second.feedback_due = true;
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(second.feedback.as_ref().unwrap().queue, Some((2, 2)));
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut first, None)
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = first.feedback.as_ref().unwrap();
+    assert_eq!(snapshot.queue, Some((1, 2)), "retry counts self once");
+    assert_eq!(snapshot.active, 1);
+    assert_eq!(
+        snapshot.charged,
+        Resources {
+            cpu: 2,
+            memory_bytes: 200
+        }
+    );
+    assert!(
+        snapshot
+            .message("normal", None)
+            .contains("queue position 1 of 2 among normal-priority requests")
+    );
+    drop(first);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        second.feedback.as_ref().unwrap().queue,
+        Some((1, 1)),
+        "cancelled peer leaves queue"
+    );
+
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    assert!(
+        pool.try_admit_state(resources, 1, Some(100), &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(second.queued.is_none());
+    let snapshot = second.feedback.as_ref().unwrap();
+    assert!(
+        snapshot.queue.is_none(),
+        "a gate must not show the old position"
+    );
+    assert!(
+        snapshot
+            .message("normal", second.last_gate)
+            .contains("not queued; waiting for available-memory")
+    );
+    drop((held, low));
+}
+
+#[test]
+fn flight_feedback_uses_advisory_owner_identity_and_historical_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let holder = flight_at(dir.path(), "rustc", "owner").unwrap();
+    let status = flight_owner_status(&holder.path, Some(Duration::from_secs(187)));
+    assert!(status.contains(&format!("wrapper PID {}", std::process::id())));
+    assert!(status.contains("ownership reported"));
+    assert!(status.contains(
+        "estimated compile duration 3m07s (based on previous run; excludes queue and restore time)"
+    ));
+    let mut owner: FlightOwner =
+        serde_json::from_slice(&std::fs::read(owner_path(&holder.path)).unwrap()).unwrap();
+    owner.attempt = "old-holder".into();
+    std::fs::write(
+        owner_path(&holder.path),
+        serde_json::to_vec(&owner).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        flight_owner_status(&holder.path, None).is_empty(),
+        "stale owner ignored"
+    );
+    std::fs::write(owner_path(&holder.path), b"invalid").unwrap();
+    assert!(flight_owner_status(&holder.path, Some(Duration::ZERO)).is_empty());
+    std::fs::remove_file(owner_path(&holder.path)).unwrap();
+    assert!(
+        flight_owner_status(&holder.path, None).is_empty(),
+        "old holder has no metadata"
+    );
+    assert!(flight_owner_status(&holder.path, Some(Duration::from_millis(10))).contains("<1s"));
+}
+
+#[test]
+fn unavailable_owner_metadata_does_not_abandon_a_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(owner_path(
+        &dir.path().join(INFLIGHT_DIR).join("cc-unwritable"),
+    ))
+    .unwrap();
+    let holder = flight_at(dir.path(), "cc", "unwritable").unwrap();
+    holder.leave("prediction");
+    drop(holder);
+    assert_eq!(
+        flight_at(dir.path(), "cc", "unwritable")
+            .unwrap()
+            .inherited(),
+        Some("prediction")
+    );
+}
+
+#[test]
+fn a_short_flight_wait_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = Some(flight_at(dir.path(), "rustc", "notice").unwrap());
     let waiter = flight_at_inner(
         dir.path(),
         "rustc",
         "notice",
         "example_crate",
-        FlightWait {
-            notice: Duration::ZERO,
-            limit: None,
-        },
-        || drop(holder),
-        |message| messages.push(message.to_owned()),
+        FlightWait::default(),
+        || drop(holder.take()),
+        |message| panic!("short flight wait must not warn: {message}"),
     )
     .unwrap();
     assert!(waiter.waited());
-    assert_eq!(messages.len(), 1, "one notice: {messages:?}");
-    assert!(messages[0].contains("example_crate"));
+}
+
+#[test]
+fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = Some(flight_at(dir.path(), "rustc", "repeat").unwrap());
+    let mut messages = Vec::new();
+    let interval = Duration::from_millis(20);
+    let waiter = flight_at_inner(
+        dir.path(),
+        "rustc",
+        "repeat",
+        "example_crate",
+        FlightWait {
+            notice: interval,
+            limit: Some(Duration::from_secs(10)),
+            ..Default::default()
+        },
+        || {},
+        |message| {
+            messages.push(message.to_owned());
+            if messages.len() == 4 {
+                drop(holder.take());
+            }
+        },
+    )
+    .unwrap();
+    assert!(waiter.waited());
+    assert_eq!(messages.len(), 4);
+    assert!(waiter.wait_duration >= interval * 4);
+    assert!(messages[0].starts_with("waiting ("));
+    for message in &messages[1..] {
+        assert!(message.starts_with("still waiting ("));
+        assert!(message.contains("example_crate"));
+        assert!(message.contains("reuse its result if it matches"));
+    }
+}
+
+/// A workspace flight's holder that left nothing is not queued behind again.
+#[test]
+fn a_workspace_flight_waiter_releases_when_the_holder_left_nothing() {
+    for (adapter, released) in [(WORKSPACE_FLIGHT, true), ("rustc", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder = Some(flight_at(dir.path(), adapter, "failed").unwrap());
+        let mut waiter = flight_at_inner(
+            dir.path(),
+            adapter,
+            "failed",
+            "example_crate",
+            FlightWait {
+                notice: Duration::ZERO,
+                ..Default::default()
+            },
+            || {},
+            |_| drop(holder.take()),
+        )
+        .unwrap();
+        assert!(waiter.waited());
+        waiter.finish_restore(false);
+        assert_eq!(waiter.released(), released, "{adapter}");
+    }
+}
+
+#[test]
+fn an_uncontended_flight_does_not_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    let flight = flight_at_inner(
+        dir.path(),
+        "cc",
+        "uncontended",
+        "example.c",
+        FlightWait::default(),
+        || panic!("uncontended flight must not wait"),
+        |_| panic!("uncontended flight must not warn"),
+    )
+    .unwrap();
+    assert!(!flight.waited());
 }
 
 #[test]
@@ -5358,12 +6197,13 @@ fn a_flight_wait_times_out_without_a_phantom_holder() {
         FlightWait {
             notice: Duration::MAX,
             limit: Some(Duration::from_millis(35)),
+            ..Default::default()
         },
         || {},
         |message| messages.push(message.to_owned()),
     );
     assert!(result.is_err());
-    assert_eq!(messages.len(), 1, "one timeout warning: {messages:?}");
+    assert_eq!(messages.len(), 1, "only the timeout: {messages:?}");
     assert!(messages[0].contains("stopped waiting"));
     assert!(messages[0].contains("example_crate"));
     drop(holder);
@@ -5502,6 +6342,362 @@ fn a_compiler_beneath_a_permit_holder_does_not_ask_for_a_second_permit() {
 }
 
 #[test]
+fn a_request_that_would_wait_is_offered_elsewhere_and_leaves_the_queue_when_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    // With room here nothing is offered.
+    let mut offers = 0;
+    let admission = pool.admit_or_spill(&Demand::new("first", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    let Admission::Local(Some(held)) = admission else {
+        panic!("a request with room must run locally");
+    };
+    assert_eq!(offers, 0);
+    // With the only slot held, the next request is offered at once, and one
+    // that is taken holds nothing here.
+    let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+    drop(held);
+    // It left no place in the queue behind: the slot it did not take is free
+    // for the next request immediately.
+    let admission = pool.admit_or_spill(&Demand::new("third", false), &mut |_| Some(()));
+    assert!(matches!(admission, Admission::Local(Some(_))));
+}
+
+#[test]
+fn a_request_that_would_fill_the_machine_is_offered_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    // A quarter of eight cores is kept for work that cannot go elsewhere.
+    let pool = pool_at(dir.path(), 8, 0);
+    let mut held = Vec::new();
+    let mut offers = 0;
+    // Six slots leave at least two free, and nothing is offered.
+    for _ in 0..6 {
+        let admission = pool.admit_or_offload(&Demand::new("early", false), &mut |_| {
+            offers += 1;
+            Some(())
+        });
+        let Admission::Local(Some(permit)) = admission else {
+            panic!("a request that leaves room must run locally");
+        };
+        held.push(permit);
+    }
+    assert_eq!(offers, 0);
+    // The seventh would leave one free, so it is offered first; taken, it
+    // holds nothing here and was never queued.
+    let admission = pool.admit_or_offload(&Demand::new("seventh", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+    // Declined, it runs here all the same, offered once and no more.
+    let admission = pool.admit_or_offload(&Demand::new("seventh", false), &mut |_| {
+        offers += 1;
+        None::<()>
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 1);
+    // The plain spill keeps no room: it offers only once it would wait.
+    drop(held.pop());
+    let admission = pool.admit_or_spill(&Demand::new("plain", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 1);
+}
+
+#[test]
+fn the_room_kept_free_is_rounded_up_to_at_least_a_quarter() {
+    let dir = tempfile::tempdir().unwrap();
+    // Six cores keep two free, not one: the fifth compile is offered.
+    let pool = pool_at(dir.path(), 6, 0);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let Admission::Local(Some(permit)) =
+            pool.admit_or_offload(&Demand::new("early", false), &mut |_| Some(()))
+        else {
+            panic!("a request that leaves two of six free must run locally");
+        };
+        held.push(permit);
+    }
+    let admission = pool.admit_or_offload(&Demand::new("fifth", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+}
+
+#[test]
+fn a_request_refused_for_a_full_pool_waits_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let mut held: Vec<_> = (0..8)
+        .map(|_| pool.admit(&Demand::new("busy", false)).unwrap())
+        .collect();
+    let last = std::sync::Arc::new(std::sync::Mutex::new(held.pop()));
+    // Full: refused for that, not for the room it would leave, and offered
+    // as a waiting request. The offer releases one slot before it answers.
+    // Taking that slot leaves none of eight free, but a request that has
+    // waited is not offered again for that: it takes the slot. Should it
+    // never be offered, the slot is released anyway after a while, so the
+    // test fails on the count of offers instead of waiting forever.
+    let fallback = {
+        let last = last.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            drop(last.lock().unwrap().take());
+        })
+    };
+    let mut offers = 0;
+    let admission = pool.admit_or_offload(&Demand::new("waiting", false), &mut |_| {
+        offers += 1;
+        drop(last.lock().unwrap().take());
+        None::<()>
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(
+        offers, 1,
+        "offered once while waiting, and not again on admission"
+    );
+    drop(held);
+    drop(fallback);
+}
+
+#[test]
+fn a_container_keeps_a_quarter_of_its_own_cores_free() {
+    let dir = tempfile::tempdir().unwrap();
+    // Four cores of a 32-core pool: three compiles leave one of the four
+    // free, so the fourth is offered though the pool has 28 to spare.
+    let mut pool = pool_at(dir.path(), 32, 0);
+    pool.pressure_domain = "container";
+    pool.domain_capacity = 4;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let Admission::Local(Some(permit)) =
+            pool.admit_or_offload(&Demand::new("early", false), &mut |_| Some(()))
+        else {
+            panic!("a request that leaves a quarter of the container free must run locally");
+        };
+        held.push(permit);
+    }
+    let admission = pool.admit_or_offload(&Demand::new("fourth", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+}
+
+#[test]
+fn a_one_core_machine_starts_its_own_compile_without_offering_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // A quarter of one core is no core, so nothing is kept free.
+    let pool = pool_at(dir.path(), 1, 0);
+    let mut offers = 0;
+    let admission = pool.admit_or_offload(&Demand::new("only", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 0);
+}
+
+#[test]
+fn a_request_nobody_takes_waits_for_a_local_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.admit(&Demand::new("first", false)).unwrap();
+    // The slot is released once the request has been offered, and no
+    // sooner, so the offer cannot be missed on a slow machine. If it is
+    // never offered the slot is released anyway and the count below fails.
+    let (offered, seen) = std::sync::mpsc::channel();
+    let release = std::thread::spawn(move || {
+        let _ = seen.recv_timeout(Duration::from_secs(30));
+        drop(held);
+    });
+    let mut offers = 0;
+    let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| {
+        offers += 1;
+        let _ = offered.send(());
+        None::<()>
+    });
+    release.join().unwrap();
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert!(offers >= 1, "a waiting request must be offered");
+}
+
+#[test]
+fn eight_machine_cpus_allow_two_four_cpu_domains() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut a = pool_at(directory.path(), 8, 0);
+    a.pressure_domain = "container-a";
+    a.domain_capacity = local_ceiling(8, 0, 4, None).cpu;
+    let mut b = pool_at(directory.path(), 8, 0);
+    b.pressure_domain = "container-b";
+    b.domain_capacity = local_ceiling(8, 0, 4, None).cpu;
+    let mut c = pool_at(directory.path(), 8, 0);
+    c.pressure_domain = "container-c";
+    c.domain_capacity = local_ceiling(8, 0, 4, None).cpu;
+    let first = a.try_admit(4, None).unwrap().unwrap();
+    assert!(a.try_admit(1, None).unwrap().is_none());
+    let second = b.try_admit(4, None).unwrap().unwrap();
+    assert!(c.try_admit(1, None).unwrap().is_none());
+    drop(first);
+    assert!(c.try_admit(4, None).unwrap().is_some());
+    drop(second);
+}
+
+fn host_pool_with_container_budget(dir: &Path, domain: &'static str) -> Pool {
+    let memory = 256 * GIB / 100 * 85;
+    let mut pool = pool_at(dir, 32, memory / 32);
+    pool.pressure_domain = domain;
+    pool.set_local_budget(memory, true, 4, Some(8 * GIB));
+    pool
+}
+
+#[test]
+fn local_estimates_allow_four_cold_compiles_per_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = host_pool_with_container_budget(dir.path(), "a");
+    let b = host_pool_with_container_budget(dir.path(), "b");
+    assert_eq!(a.bytes_per_permit, (8 * GIB / 100 * 85) / 4);
+    let demand = Demand::new("cold", false);
+    let mut held = Vec::new();
+    for pool in [&a, &b] {
+        let plan = pool.demand_vector(&demand);
+        for _ in 0..4 {
+            held.push(
+                pool.try_admit_named(plan.resources, plan.weight, None, &mut None, Some(&demand))
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert!(
+            pool.try_admit_named(plan.resources, plan.weight, None, &mut None, Some(&demand))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn an_unsized_container_test_uses_local_threads_and_is_admitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = host_pool_with_container_budget(dir.path(), "a");
+    let demand = Demand::test("cold-suite", None);
+    let plan = pool.demand_vector(&demand);
+    assert_eq!(plan.resources.cpu, 2);
+    assert!(
+        pool.try_admit_named(plan.resources, plan.weight, None, &mut None, Some(&demand))
+            .unwrap()
+            .is_some()
+    );
+    // A declared thread count is charged in full, so other builds sharing the
+    // pool see what it really uses; it runs once its container is idle.
+    let demand = Demand::test("wide", Some(64));
+    let wide = pool.demand_vector(&demand);
+    assert_eq!(wide.resources.cpu, 64);
+    assert!(
+        wide.weight <= 4,
+        "the legacy weight stays within the container"
+    );
+    let other = host_pool_with_container_budget(dir.path(), "b");
+    let held = other
+        .try_admit_named(plan.resources, plan.weight, None, &mut None, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        pool.try_admit_named(wide.resources, wide.weight, None, &mut None, Some(&demand))
+            .unwrap()
+            .is_none(),
+        "it waits while another build holds part of the host"
+    );
+    drop(held);
+    assert!(
+        pool.try_admit_named(wide.resources, wide.weight, None, &mut None, Some(&demand))
+            .unwrap()
+            .is_some()
+    );
+    assert!(pool.demand_vector(&Demand::new("link", true)).resources.cpu <= 4);
+}
+
+#[test]
+fn bare_host_request_estimates_preserve_the_original_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = 256 * GIB / 100 * 85;
+    for reserve in [0, 2] {
+        let capacity = 32 - reserve;
+        let mut pool = pool_at(dir.path(), capacity, memory / capacity);
+        // Callers pass the local CPUs already less the reserve.
+        pool.set_local_budget(memory, true, 32 - reserve, Some(256 * GIB));
+        assert_eq!(pool.bytes_per_permit, memory / capacity);
+        assert_eq!(
+            pool.demand_vector(&Demand::test("cold-suite", None))
+                .resources
+                .cpu,
+            capacity.div_ceil(2)
+        );
+    }
+}
+
+#[test]
+fn a_default_memory_budget_leaves_a_large_cgroup_its_headroom() {
+    // 100 GiB host, so the default shared budget is 85 GiB.
+    let host = 100 * GIB / 100 * 85;
+    let container = 90 * GIB;
+    assert_eq!(
+        domain_memory_ceiling(host, true, Some(container)),
+        container / 100 * 85,
+        "a default leaves the container 15% of its limit"
+    );
+    assert_eq!(
+        domain_memory_ceiling(host, false, Some(container)),
+        host,
+        "a configured budget that fits the limit applies as configured"
+    );
+    assert_eq!(domain_memory_ceiling(host, true, Some(100 * GIB)), host);
+    assert_eq!(domain_memory_ceiling(host, true, None), host);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 32, host / 32);
+    pool.set_local_budget(host, true, 32, Some(container));
+    assert_eq!(pool.domain_memory_capacity, container / 100 * 85);
+    assert_eq!(
+        pool.memory_capacity, host,
+        "the shared pool keeps the host budget"
+    );
+}
+
+#[test]
+fn a_reserve_in_a_container_keeps_the_budget_it_had() {
+    // A 4-CPU, 8 GiB container on a 32-CPU host with two CPUs reserved. Before
+    // the pool was sized from the machine, its builds had 4 - 2 CPUs and one
+    // share of 85% of 8 GiB over those two.
+    let dir = tempfile::tempdir().unwrap();
+    let memory = 256 * GIB / 100 * 85;
+    let mut pool = pool_at(dir.path(), 30, memory / 30);
+    pool.set_local_budget(memory, true, 4 - 2, Some(8 * GIB));
+    assert_eq!(pool.domain_capacity, 2);
+    assert_eq!(pool.bytes_per_permit, (8 * GIB / 100 * 85) / 2);
+    assert_eq!(local_cpus(0), default_capacity());
+    assert_eq!(local_cpus(default_capacity() + 5), 1);
+}
+
+#[test]
+fn a_reserve_comes_off_the_processs_own_cpus_as_well_as_the_pool() {
+    // A configured host budget larger than this process's CPUs, with a
+    // reserve that leaves the process one CPU of its own.
+    let local = default_capacity();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(dir.path());
+    config.scheduler.enabled = true;
+    config.scheduler.cpus = local + 10;
+    config.scheduler.reserve_cpus = local - 1;
+    let memory = crate::util::memory_total_bytes().unwrap_or(GIB).min(GIB) / 2;
+    config.scheduler.memory_bytes = Some(memory);
+    let pool = Pool::from_config(&config).unwrap();
+    assert_eq!(pool.capacity, 11);
+    assert_eq!(pool.domain_capacity, 1);
+    assert_eq!(pool.bytes_per_permit, memory);
+    let env = session_environment_with_jobs(&config, None);
+    assert!(env.contains(&(SCHED_BUILD_SLOTS_ENV.into(), "1".into())));
+    assert!(env.contains(&(SCHED_SLOT_BYTES_ENV.into(), memory.to_string())));
+}
+
+#[test]
 fn a_reserved_slice_ignores_a_waiting_normal_build() {
     let directory = tempfile::tempdir().unwrap();
     let low = low_pool_at(directory.path(), 8);
@@ -5510,4 +6706,1600 @@ fn a_reserved_slice_ignores_a_waiting_normal_build() {
 
     let slice = low.within_reservation(directory.path().join("run"), 4, None);
     assert_eq!(slice.reserved(), 0, "a run's slice does not yield again");
+}
+
+#[test]
+fn nextest_reserves_only_what_its_container_can_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = host_pool_with_container_budget(dir.path(), "a");
+    let memory = pool.domain_memory_capacity;
+    for threads in [4, 64] {
+        assert_eq!(
+            pool.nextest_run_reservation("cold", threads),
+            (4, Some(memory))
+        );
+    }
+    pool.record_test_history("measured", "case", Some(2 * GIB), Some(2))
+        .unwrap();
+    assert_eq!(
+        pool.nextest_run_reservation("measured", 4),
+        (4, Some(memory))
+    );
+
+    let mut cpu_only = pool_at(dir.path(), 32, 0);
+    cpu_only.domain_capacity = 4;
+    assert_eq!(cpu_only.nextest_run_reservation("cold", 64), (4, None));
+}
+
+#[test]
+fn a_reserved_slice_keeps_its_containers_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = host_pool_with_container_budget(dir.path(), "a");
+    let slice = pool.within_reservation(dir.path().join("run"), 32, Some(64 * GIB));
+    assert_eq!(slice.domain_capacity, 4);
+    assert_eq!(slice.memory_capacity, pool.domain_memory_capacity);
+    assert_eq!(slice.domain_memory_capacity, pool.domain_memory_capacity);
+    assert_eq!(slice.bytes_per_permit, pool.bytes_per_permit);
+    let held = vector_attempt(&slice, 4, pool.domain_memory_capacity).unwrap();
+    assert!(vector_attempt(&slice, 1, 0).is_none());
+    assert!(vector_attempt(&slice, 0, 1).is_none());
+    drop(held);
+    assert!(vector_attempt(&slice, 1, 1).is_some());
+}
+
+#[test]
+fn low_priority_work_leaves_headroom_inside_a_container() {
+    for same_container in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut normal = pool_at(dir.path(), 32, 0);
+        normal.domain_capacity = 4;
+        normal.build = Some(("normal".into(), 2));
+        let first = normal.try_admit(1, None).unwrap().unwrap();
+        let mut queued = None;
+        let request = Resources {
+            cpu: 2,
+            memory_bytes: 0,
+        };
+        assert!(
+            normal
+                .try_admit_named(request, 2, None, &mut queued, None)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(dir.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
+        let mut low = pool_at(dir.path(), 32, 0);
+        low.domain_capacity = 4;
+        low.priority = SchedulerPriority::Low;
+        if !same_container {
+            low.pressure_domain = "other-container";
+        }
+        // Reserve a CPU only where the normal waiter could actually use it.
+        let background = low
+            .try_admit(if same_container { 2 } else { 4 }, None)
+            .unwrap()
+            .unwrap();
+        assert!(low.try_admit(1, None).unwrap().is_none());
+        drop(first);
+        assert!(
+            normal
+                .try_admit_named(request, 2, None, &mut queued, None)
+                .unwrap()
+                .is_some()
+        );
+        drop(background);
+    }
+}
+
+#[test]
+fn local_memory_headroom_is_reserved_only_for_local_waiters() {
+    for same_container in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut normal = pool_at(dir.path(), 32, GIB);
+        normal.domain_capacity = 4;
+        normal.domain_memory_capacity = 8 * GIB;
+        normal.build = Some(("normal".into(), 2));
+        let first = normal.try_admit(1, None).unwrap().unwrap();
+        let mut queued = None;
+        let request = Resources {
+            cpu: 2,
+            memory_bytes: 0,
+        };
+        assert!(
+            normal
+                .try_admit_named(request, 2, None, &mut queued, None)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(dir.path().join(PRIORITY_WAIT_STAMP), b"").unwrap();
+        let mut low = pool_at(dir.path(), 32, GIB);
+        low.domain_capacity = 4;
+        low.domain_memory_capacity = 8 * GIB;
+        low.priority = SchedulerPriority::Low;
+        if !same_container {
+            low.pressure_domain = "other-container";
+        }
+        // The normal build already holds one GiB; leave two more free only
+        // when its queued work shares this container.
+        let memory = if same_container { 5 * GIB } else { 8 * GIB };
+        let background = vector_attempt(&low, 1, memory).unwrap();
+        assert!(vector_attempt(&low, 1, 1).is_none());
+        drop((background, first));
+    }
+}
+
+#[test]
+fn memory_gated_normal_work_reserves_only_its_own_containers_headroom() {
+    for same_container in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut normal = pool_at(dir.path(), 32, GIB);
+        normal.domain_capacity = 4;
+        normal.domain_memory_capacity = 8 * GIB;
+        let held = normal.try_admit(1, None).unwrap().unwrap();
+        normal.available_memory = || Some(crate::util::Available::host(GIB));
+        let mut state = AdmissionState::new(0);
+        assert!(
+            normal
+                .try_admit_state(
+                    Resources {
+                        cpu: 2,
+                        memory_bytes: 3 * GIB
+                    },
+                    3,
+                    Some(3 * GIB),
+                    &mut state,
+                    None,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            scan_waiters(&dir.path().join(WAITERS_DIR))
+                .unwrap()
+                .is_empty()
+        );
+        normal.mark_priority_wait();
+        let mut low = pool_at(dir.path(), 32, GIB);
+        low.domain_capacity = 4;
+        low.domain_memory_capacity = 8 * GIB;
+        low.priority = SchedulerPriority::Low;
+        if !same_container {
+            low.pressure_domain = "other-container";
+        }
+        let background = vector_attempt(
+            &low,
+            if same_container { 2 } else { 4 },
+            if same_container { 5 * GIB } else { 8 * GIB },
+        )
+        .unwrap();
+        assert!(vector_attempt(&low, 1, 1).is_none());
+        drop((background, held));
+    }
+}
+
+#[test]
+fn an_idle_container_keeps_headroom_for_a_younger_normal_waiter() {
+    for memory in [0, 8 * GIB] {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = if memory == 0 { 0 } else { GIB };
+        let mut elsewhere = pool_at(dir.path(), 32, unit);
+        elsewhere.pressure_domain = "other-container";
+        let machine_full = vector_attempt(&elsewhere, 32, 0).unwrap();
+        let mut low = pool_at(dir.path(), 32, unit);
+        low.priority = SchedulerPriority::Low;
+        low.domain_capacity = 4;
+        low.domain_memory_capacity = memory;
+        let request = Resources {
+            cpu: if memory == 0 { 4 } else { 1 },
+            memory_bytes: memory,
+        };
+        let mut low_queue = None;
+        assert!(
+            low.try_admit_named(request, 4, None, &mut low_queue, None)
+                .unwrap()
+                .is_none()
+        );
+        let mut normal = pool_at(dir.path(), 32, unit);
+        normal.domain_capacity = 4;
+        normal.domain_memory_capacity = memory;
+        let normal_request = Resources {
+            cpu: 1,
+            memory_bytes: unit,
+        };
+        let mut normal_queue = None;
+        assert!(
+            normal
+                .try_admit_named(normal_request, 1, None, &mut normal_queue, None)
+                .unwrap()
+                .is_none()
+        );
+        normal.mark_priority_wait();
+        drop(machine_full);
+        assert!(
+            low.try_admit_named(request, 4, None, &mut low_queue, None)
+                .unwrap()
+                .is_none(),
+            "the idle-scope escape must not consume local priority headroom"
+        );
+        assert!(
+            low_queue.is_none(),
+            "an ineligible request must not block the queue"
+        );
+        let smaller = vector_attempt(&low, 1, unit)
+            .expect("smaller background work can use unreserved capacity");
+        let foreground = normal
+            .try_admit_named(normal_request, 1, None, &mut normal_queue, None)
+            .unwrap()
+            .unwrap();
+        drop((foreground, smaller));
+        std::fs::remove_file(normal.domain_priority_stamp()).unwrap();
+        assert!(
+            low.try_admit_named(request, 4, None, &mut low_queue, None)
+                .unwrap()
+                .is_some(),
+            "background work resumes once the local priority wait ends"
+        );
+    }
+}
+
+#[test]
+fn new_priority_domains_prune_old_hints_without_removing_fresh_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut active = pool_at(dir.path(), 32, 0);
+    active.pressure_domain = "active";
+    active.mark_priority_wait();
+    let directory = dir.path().join(PRIORITY_DOMAINS_DIR);
+    let gone = directory.join("gone.json");
+    let unrelated = directory.join("keep.txt");
+    for path in [&gone, &unrelated] {
+        std::fs::write(path, b"").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60),
+                ),
+            )
+            .unwrap();
+    }
+    let mut new = pool_at(dir.path(), 32, 0);
+    new.pressure_domain = "new";
+    new.mark_priority_wait();
+    assert!(!gone.exists());
+    assert!(active.domain_priority_wait_is_fresh());
+    assert!(new.domain_priority_wait_is_fresh());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn a_charged_permit_gives_cores_back_and_takes_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let test = pool.reserve(Some(6), None).unwrap();
+    assert_eq!(test.granted_cpu(), Some(6));
+    assert!(
+        pool.try_admit(4, None).unwrap().is_none(),
+        "6 of 8 are held"
+    );
+
+    test.charge_cpu(2).unwrap();
+    let other = pool.try_admit(4, None).unwrap();
+    assert!(other.is_some(), "the 4 cores given back are free");
+
+    test.charge_cpu(100).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let mut cores: Vec<_> = live.iter().map(|lease| lease.resources().cpu).collect();
+    cores.sort_unstable();
+    assert_eq!(cores, [4, 6], "never past the grant, and still held");
+
+    test.charge_cpu(0).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert!(live.iter().any(|lease| lease.cpu == Some(0)));
+    drop(other);
+    assert!(
+        pool.try_admit(8, None).unwrap().is_some(),
+        "a test charged no core leaves the whole pool free"
+    );
+}
+
+#[test]
+fn tests_waiting_on_a_lock_leave_the_machine_to_the_build_they_wait_for() {
+    // A nextest run holds the whole machine and runs a test on every core.
+    // All of them wait on a lock that a build outside the run must finish
+    // before it gives up, and that build waits for a core.
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 0);
+    let run = pool.reserve(Some(4), None).unwrap();
+    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+    let tests: Vec<_> = (0..4)
+        .map(|_| slice.reserve(Some(1), None).unwrap())
+        .collect();
+    assert!(pool.try_admit(1, None).unwrap().is_none());
+
+    // Idle, each test is charged no core, and the run follows their total.
+    for test in &tests {
+        test.charge_cpu(0).unwrap();
+    }
+    let demand = slice.demand().unwrap();
+    assert_eq!(demand, 0);
+    run.charge_cpu(demand).unwrap();
+    assert!(
+        pool.try_admit(1, None).unwrap().is_some(),
+        "the outside build is admitted and can release its lock"
+    );
+}
+
+#[test]
+fn a_charged_permit_keeps_its_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let test = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    test.charge_cpu(1).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].cpu, Some(1));
+    assert_eq!(live[0].memory_bytes, Some(3 * 1024));
+    assert_eq!(live[0].weight, 3, "the memory still costs three permits");
+}
+
+#[test]
+fn a_waiters_record_cannot_be_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let record = pool.lock_record(dir.path(), b"{}", None).unwrap();
+    assert!(record.charge_cpu(1).is_err());
+}
+
+#[test]
+fn holders_are_named_and_counted_busiest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let _first = pool.reserve(Some(1), None).unwrap();
+    let _second = pool.reserve(Some(1), None).unwrap();
+    let _suite = pool.admit(&Demand::test("suite", Some(3))).unwrap();
+    assert_eq!(
+        pool.holders().unwrap(),
+        [
+            Holder {
+                name: Some("suite [test, 3 threads]".into()),
+                cpu: 3,
+                leases: 1,
+            },
+            Holder {
+                name: None,
+                cpu: 2,
+                leases: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_runs_demand_counts_its_tests_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+    assert_eq!(slice.demand().unwrap(), 0, "no test has started");
+
+    let _machine = pool.reserve(Some(5), None).unwrap();
+    let test = slice.reserve(Some(3), None).unwrap();
+    assert_eq!(slice.demand().unwrap(), 3);
+    test.charge_cpu(1).unwrap();
+    assert_eq!(slice.demand().unwrap(), 1);
+}
+
+/// The charge of `permit`'s lease, where `charge_cpu` keeps it.
+fn charge_file(permit: &Permit) -> PathBuf {
+    charge_paths(&permit.path).unwrap().0
+}
+
+/// What the one live lease in `dir` counts for: cores, memory and weight.
+fn counted(dir: &Path) -> (Option<u64>, Option<u64>, u64) {
+    let live = scan_leases(&dir.join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    (live[0].cpu, live[0].memory_bytes, live[0].weight)
+}
+
+#[test]
+fn a_charge_leaves_the_lease_record_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let permit = pool.reserve(Some(12), None).unwrap();
+    let before = std::fs::read(&permit.path).unwrap();
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(std::fs::read(&permit.path).unwrap(), before);
+    assert_eq!(counted(dir.path()).0, Some(1));
+}
+
+#[test]
+fn a_charge_that_cannot_be_written_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(counted(dir.path()), (Some(1), Some(3 * 1024), 3));
+    // The new charge cannot be staged, and the old one is taken away.
+    std::fs::create_dir(charge_paths(&permit.path).unwrap().1).unwrap();
+    assert!(permit.charge_cpu(2).is_err());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_can_be_neither_written_nor_removed_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    // Nothing can be renamed over a directory that holds a file, nor can it
+    // be removed as one.
+    let charge = charge_file(&permit);
+    std::fs::create_dir_all(charge.join("in-the-way")).unwrap();
+    assert!(permit.charge_cpu(1).is_err());
+    assert!(charge.is_dir());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_cannot_be_read_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 0), ("2\n", 2)] {
+        std::fs::write(&charge, written).unwrap();
+        assert_eq!(counted(dir.path()).0, Some(cpu), "{written:?}");
+    }
+}
+
+/// Date the charge of `permit` `age` ago, as if its follower last wrote it
+/// then.
+fn age_charge(permit: &Permit, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(charge_file(permit))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+#[test]
+fn a_charge_that_is_not_renewed_lapses_to_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW - Duration::from_secs(1));
+    assert_eq!(counted(dir.path()).0, Some(1), "still renewed in time");
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW + Duration::from_secs(1));
+    assert_eq!(counted(dir.path()), (Some(4), Some(1024), 4));
+    // A charge dated ahead of the clock counts only within the skew, so it
+    // cannot outlast the lapse either.
+    let date_ahead = |ahead| {
+        std::fs::File::options()
+            .write(true)
+            .open(charge_file(&permit))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + ahead)
+            .unwrap();
+    };
+    date_ahead(CHARGE_SKEW / 2);
+    assert_eq!(counted(dir.path()).0, Some(1));
+    date_ahead(CHARGE_SKEW + Duration::from_secs(1));
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+#[test]
+fn a_charge_at_the_full_grant_leaves_no_charge_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = pool.reserve(Some(4), None).unwrap();
+    permit.charge_cpu(1).unwrap();
+    permit.charge_cpu(4).unwrap();
+    assert!(!charge_file(&permit).exists());
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+/// A reduced charge that can be neither replaced nor removed stays readable
+/// and counts until it lapses, and then the full grant does.
+#[cfg(unix)]
+#[test]
+fn a_stranded_charge_lapses_to_the_full_grant() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: `geteuid` only reads the caller's identity.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root writes into a directory whatever its permissions.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charges = dir.path().join(CHARGES_DIR);
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let raised = permit.charge_cpu(3);
+    let rewritten = std::fs::read_to_string(charge_file(&permit));
+    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
+    let lapsed = counted(dir.path());
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(raised.is_err());
+    assert_eq!(rewritten.unwrap(), "1", "the old charge is still there");
+    assert_eq!(lapsed, (Some(4), Some(1024), 4));
+}
+
+#[test]
+fn a_charge_goes_with_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = pool.reserve(Some(4), None).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    drop(permit);
+    assert!(!charge.exists());
+
+    // A dead holder's lease and the charge it left.
+    let dead = dir.path().join(LEASES_DIR).join("dead");
+    std::fs::write(&dead, b"{}").unwrap();
+    let left = dir.path().join(CHARGES_DIR).join("dead");
+    std::fs::write(&left, b"1").unwrap();
+    assert!(
+        scan_leases(&dir.path().join(LEASES_DIR))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!dead.exists());
+    assert!(!left.exists());
+}
+
+/// A pool of four cores in a four-core cgroup, as a process pinned to
+/// `pinned` of them sees it.
+fn pinned_pool(dir: &Path, pinned: u64) -> Pool {
+    let mut pool = pool_at(dir, 4, 0);
+    pool.set_local_budget(0, true, pinned, None);
+    pool.set_cpus_outside_affinity(4, 0);
+    pool
+}
+
+#[test]
+fn a_pinned_compile_starts_beside_a_reservation_that_fits_on_other_cpus() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserving = pinned_pool(dir.path(), 4);
+    let _reservation = reserving.reserve(Some(3), None).unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    assert_eq!(pinned.cpus_outside_affinity, 1);
+    assert!(pinned.try_admit(1, None).unwrap().is_some());
+}
+
+#[test]
+fn a_pinned_compile_waits_for_a_reservation_that_fills_the_cgroup() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserving = pinned_pool(dir.path(), 4);
+    let _reservation = reserving.reserve(Some(4), None).unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pinned
+            .try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    // Four reserved, one of them assumed to sit outside the pin. The pool is
+    // full too, but the reservation is still what fills this ceiling.
+    assert_eq!(
+        state.held_back_by_reservation,
+        Some(HeldBack {
+            cpu: Some((4, 3)),
+            memory: None
+        })
+    );
+}
+
+#[test]
+fn compiles_are_charged_in_full_against_a_pinned_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    let demand = Demand::new("compile", false);
+    let one = record_resources(None, None, 1, 0);
+    let held: Vec<_> = (0..3)
+        .map(|_| {
+            pinned
+                .try_admit_named(one, 1, None, &mut None, Some(&demand))
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pinned
+            .try_admit_state(one, 1, None, &mut state, Some(&demand))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.held_back_by_reservation, None);
+    drop(held);
+}
+
+#[test]
+fn an_unpinned_compile_names_the_reservation_that_holds_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pinned_pool(dir.path(), 4);
+    assert_eq!(pool.cpus_outside_affinity, 0);
+    let _reservation = pool.reserve(Some(4), None).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        state.held_back_by_reservation,
+        Some(HeldBack {
+            cpu: Some((4, 4)),
+            memory: None
+        })
+    );
+}
+
+#[test]
+fn only_marked_reservations_are_discounted_outside_the_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pinned_pool(dir.path(), 3);
+    let demand = Demand::new("compile", false);
+    let one = record_resources(None, None, 1, 0);
+    let compiler = pool
+        .try_admit_named(one, 1, None, &mut None, Some(&demand))
+        .unwrap()
+        .unwrap();
+    let reservation = pool.reserve(Some(1), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    // The reservation sits outside the pin; the compiler does not.
+    assert_eq!(domain_used(&live, pool.pressure_domain, 1).cpu, 1);
+    drop((compiler, reservation));
+
+    let unreadable: Lease =
+        serde_json::from_str(r#"{"version":1,"weight":1,"priority":"normal"}"#).unwrap();
+    assert_eq!(domain_used(&[unreadable], "any", 1).cpu, 1);
+}
+
+#[test]
+fn a_memory_reservation_is_named_as_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, GIB);
+    pool.domain_memory_capacity = 4 * GIB;
+    let _reservation = pool.reserve(None, Some(4 * GIB)).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(Some(1), Some(GIB), 1, GIB);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    let held = state.held_back_by_reservation.take().unwrap();
+    assert_eq!(held.cpu, None);
+    assert_eq!(held.memory, Some((4 * GIB, 4 * GIB)));
+    assert!(held.warning().contains("4.0 GiB of memory"));
+    assert!(!held.warning().contains("cores"));
+}
+
+#[test]
+fn a_gated_attempt_forgets_the_reservation_it_saw_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pinned_pool(dir.path(), 4);
+    let reservation = pool.reserve(Some(4), None).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.held_back_by_reservation.is_some());
+    drop(reservation);
+
+    let _running = pool.reserve(Some(1), None).unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    assert_eq!(state.held_back_by_reservation, None);
+}
+
+#[test]
+fn domain_budgets_that_differ_only_outside_the_pin_are_each_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _reservation = pool.reserve(Some(2), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let one = record_resources(None, None, 1, 0);
+    let record = |ticket, outside| {
+        let mut record = pool.waiting_record(one, 1, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = outside;
+        record
+    };
+    // The same ceiling: only the excluded CPUs tell the two checks apart, and
+    // the second waiter, which the reservation counts against, refuses.
+    let older = [record(1, 2), record(2, 0)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(3, 2)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_pass_accounts_for_the_discount_moving_between_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _small = pool.reserve(Some(1), None).unwrap();
+    let _large = pool.reserve(Some(3), None).unwrap();
+    let mut live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    // The small one first, so that a per-lease discount would fall on it.
+    live.sort_by_key(|lease| lease.cpu);
+    let record = |ticket, cpu| {
+        let resources = record_resources(Some(cpu), None, cpu, 0);
+        let mut record = pool.waiting_record(resources, cpu, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = 2;
+        record
+    };
+    // Once the one-core reservation exits, the other charges one core and the
+    // older request fits, unless a newer compilation has taken its room.
+    let older = [record(1, 3)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(2, 1)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_gated_attempt_still_names_the_reservation_holding_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, GIB);
+    pool.domain_memory_capacity = 4 * GIB;
+    let _reservation = pool.reserve(None, Some(4 * GIB)).unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(Some(1), Some(GIB), 1, GIB);
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    assert_eq!(
+        state.held_back_by_reservation.and_then(|held| held.memory),
+        Some((4 * GIB, 4 * GIB))
+    );
+}
+
+/// Whether starting `charge` cores delays no queued prefix, found by trying
+/// every set of running work, reservations and earlier requests that may have
+/// finished.
+fn delays_nobody(
+    capacity: u64,
+    compiles: &[u64],
+    reservations: &[u64],
+    outside: u64,
+    older: &[u64],
+    charge: u64,
+) -> bool {
+    let charged = |finished: u32| {
+        let running = |items: &[u64], offset: usize| -> u64 {
+            items
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| finished & (1 << (offset + index)) == 0)
+                .map(|(_, cpu)| cpu)
+                .sum()
+        };
+        running(compiles, 0) + running(reservations, compiles.len()).saturating_sub(outside)
+    };
+    if charged(0) + charge > capacity {
+        return false;
+    }
+    let leases = compiles.len() + reservations.len();
+    (0..older.len()).all(|last| {
+        let mut ever_fits = false;
+        for finished in 0..1_u32 << (leases + last) {
+            let queued: u64 = older[..=last]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| finished & (1 << (leases + index)) == 0)
+                .map(|(_, cpu)| cpu)
+                .sum();
+            let used = charged(finished) + queued;
+            if used <= capacity {
+                ever_fits = true;
+                if used + charge > capacity {
+                    return false;
+                }
+            }
+        }
+        ever_fits
+    })
+}
+
+#[test]
+fn passing_beside_reservations_matches_trying_every_completion_order() {
+    const LISTS: [&[u64]; 10] = [
+        &[],
+        &[1],
+        &[2],
+        &[3],
+        &[1, 1],
+        &[1, 3],
+        &[2, 1],
+        &[2, 2],
+        &[2, 3],
+        &[3, 1],
+    ];
+    for capacity in 1..=6 {
+        for (compiles, reservations) in LISTS.iter().flat_map(|a| LISTS.iter().map(move |b| (a, b)))
+        {
+            for older in LISTS.iter().filter(|older| !older.is_empty()) {
+                for (outside, charge) in (1..4).flat_map(|o| (1..4).map(move |c| (o, c))) {
+                    let held: u64 = reservations.iter().sum();
+                    let allowed = pass_beside_reservations(
+                        capacity,
+                        held.saturating_sub(outside),
+                        compiles,
+                        older,
+                        charge,
+                        |_, _| {},
+                    );
+                    // A nextest run gives its cores back one at a time.
+                    let cores = vec![1; held as usize];
+                    let safe = delays_nobody(capacity, compiles, &cores, outside, older, charge);
+                    assert!(
+                        !allowed || safe,
+                        "unsafe pass: {capacity} {compiles:?} {reservations:?} -{outside} {older:?} +{charge}"
+                    );
+                    assert!(
+                        allowed || !safe,
+                        "safe pass refused: {capacity} {compiles:?} {reservations:?} -{outside} {older:?} +{charge}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gated_low_priority_attempt_is_attributed_within_its_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = pool_at(dir.path(), 4, 0);
+    let _reservation = normal.reserve(Some(3), None).unwrap();
+    normal.mark_priority_wait();
+    let mut low = pool_at(dir.path(), 4, 0);
+    low.priority = SchedulerPriority::Low;
+    low.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        low.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    // One core is left for normal work, so three reserved fill the other three.
+    assert_eq!(
+        state.held_back_by_reservation.and_then(|held| held.cpu),
+        Some((3, 3))
+    );
+}
+
+#[test]
+fn an_unreadable_queue_does_not_get_an_attempt_past_the_memory_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, 0);
+    let _running = pool.reserve(Some(1), None).unwrap();
+    let waiters = dir.path().join(WAITERS_DIR);
+    let _ = std::fs::remove_dir_all(&waiters);
+    std::fs::write(&waiters, b"not a directory").unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+}
+
+#[test]
+fn a_reservation_that_shrinks_without_exiting_does_not_open_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _reservation = pool.reserve(Some(4), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let record = |ticket, cpu| {
+        let resources = record_resources(Some(cpu), None, cpu, 0);
+        let mut record = pool.waiting_record(resources, cpu, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = 2;
+        record
+    };
+    // A nextest run can give back one core: the older request then fits,
+    // unless a newer compilation has taken its room.
+    let older = [record(1, 3)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(2, 1)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_request_too_large_for_its_headroom_blames_no_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = pool_at(dir.path(), 8, 0);
+    let _reservation = normal.reserve(Some(1), None).unwrap();
+    normal.mark_priority_wait();
+    let mut low = pool_at(dir.path(), 8, 0);
+    low.priority = SchedulerPriority::Low;
+    low.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let seven = record_resources(None, None, 7, 0);
+    assert!(
+        low.try_admit_state(seven, 7, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.held_back_by_reservation, None);
+}
+
+/// Several builds at once queue a few hundred requests for work that takes
+/// tens of milliseconds each, as build scripts compiling C do. Admission has
+/// to keep pace with the releases, or permits sit free with work queued for
+/// them. When every queued request attempted forty times a second and read
+/// the whole queue under the registrar lock each time, the lock was never
+/// free and the requests at the front seldom got it: each admission from
+/// this queue came after several thousand records had been read, and found
+/// two or three of the other seven permits in use.
+///
+/// Judged by the records read for each admission. How full the pool stays is
+/// what matters, but it follows the machine: a virtual machine with four
+/// cores kept four of the seven in use with the code that keeps six in use
+/// on a workstation. The reading that kept the lock busy is counted the same
+/// on both.
+#[test]
+fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    const PERMITS: u64 = 8;
+    const REQUESTERS: u64 = 200;
+    const WORK: Duration = Duration::from_millis(80);
+    // The first admissions are the requesters all arriving at once, which
+    // says nothing of how full a queue keeps the pool.
+    const SETTLING: u64 = 64;
+    const ADMISSIONS: u64 = 300;
+    /// Tells the requesters to stop and stops counting, however the test
+    /// ends: one that fails must not leave them asking, or its counter
+    /// behind for the tests that run after it.
+    struct Finish {
+        stop: Arc<AtomicBool>,
+        reads: Arc<AtomicU64>,
+    }
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            QUEUE_READS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(_, counted)| !Arc::ptr_eq(counted, &self.reads));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    QUEUE_READS
+        .write()
+        .unwrap()
+        .push((dir.path().join(WAITERS_DIR), reads.clone()));
+    let finish = Finish {
+        stop: stop.clone(),
+        reads: reads.clone(),
+    };
+    let in_use = Arc::new(AtomicU64::new(0));
+    let admitted = Arc::new(AtomicU64::new(0));
+    let others_in_use = Arc::new(AtomicU64::new(0));
+    let requesters: Vec<_> = (0..REQUESTERS)
+        .map(|index| {
+            let (in_use, admitted, others_in_use, stop) = (
+                in_use.clone(),
+                admitted.clone(),
+                others_in_use.clone(),
+                stop.clone(),
+            );
+            let path = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let pool = pool_at(&path, PERMITS, 0);
+                let demand = Demand::new(&format!("work-{index}"), false);
+                while !stop.load(Ordering::Relaxed) {
+                    let permit = pool
+                        .admit_unless_held(&demand, None)
+                        .expect("the pool admits");
+                    let others = in_use.fetch_add(1, Ordering::SeqCst);
+                    let turn = admitted.fetch_add(1, Ordering::SeqCst);
+                    if (SETTLING..ADMISSIONS).contains(&turn) {
+                        others_in_use.fetch_add(others, Ordering::SeqCst);
+                    }
+                    // Once the count is in, the rest only have to get out.
+                    if !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(WORK);
+                    }
+                    in_use.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                }
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    while admitted.load(Ordering::SeqCst) < ADMISSIONS
+        && started.elapsed() < Duration::from_secs(120)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Taken before the requesters are told to stop: what they read and are
+    // admitted for while leaving is not the queue being judged.
+    let admitted = admitted.load(Ordering::SeqCst);
+    let read = reads.load(Ordering::Relaxed);
+    // Said before waiting for the requesters, which would wait for ever on
+    // one whose admission never comes. They are told to stop all the same,
+    // and left to it.
+    assert!(
+        admitted >= ADMISSIONS,
+        "only {admitted} requests were admitted in two minutes"
+    );
+    drop(finish);
+    for requester in requesters {
+        requester.join().unwrap();
+    }
+    let others = others_in_use.load(Ordering::SeqCst) as f64 / (ADMISSIONS - SETTLING) as f64;
+    // Reading the whole queue once for every admission would be `REQUESTERS`
+    // records each. Reading it on every attempt came to 3,500 where this
+    // test was written, and to 9,500 with one core to run on; reading only
+    // as far as each attempt needs comes to about 40 on either.
+    assert!(
+        read / admitted < REQUESTERS,
+        "{} queue records were read for each admission from a queue of {REQUESTERS}, \
+         which found {others:.1} of the other {} permits in use",
+        read / admitted,
+        PERMITS - 1
+    );
+}
+
+/// Admission reads the queue oldest first and stops reading at a refusal.
+/// That is the decision the whole queue would give only if no request
+/// further down can take a refusal back, whatever mix of sizes, builds,
+/// containers, priorities, reservations and older writers it holds.
+#[test]
+fn a_refusal_by_the_oldest_requests_stands_with_the_rest_of_the_queue() {
+    let (mut refused_early, mut refused_late, mut admitted) = (0, 0, 0);
+    for seed in 0..4096_u64 {
+        let mut state = seed + 1;
+        // Half the pools are roomy and lightly limited, so that requests
+        // are also let through.
+        let roomy = seed % 2 == 0;
+        let capacity = if roomy {
+            sim_random(&mut state, 24, 96)
+        } else {
+            sim_random(&mut state, 2, 24)
+        };
+        let least = if roomy { capacity / 2 } else { 1 };
+        let unit = GIB * sim_random(&mut state, 1, 3);
+        let domains: Vec<_> = (0..sim_random(&mut state, 1, 3))
+            .map(|index| {
+                (
+                    format!("domain-{index}"),
+                    sim_random(&mut state, least, capacity),
+                )
+            })
+            .collect();
+        let builds: Vec<_> = (0..sim_random(&mut state, 1, 4))
+            .map(|index| {
+                (
+                    format!("build-{index}"),
+                    sim_random(&mut state, least, capacity),
+                )
+            })
+            .collect();
+        let make_record = |ticket: u64, state: &mut u64| {
+            let domain = &domains[sim_random(state, 0, domains.len() as u64 - 1) as usize];
+            let build = &builds[sim_random(state, 0, builds.len() as u64 - 1) as usize];
+            let weight = sim_random(state, 1, 6);
+            let mut record = sim_request(
+                ticket,
+                0,
+                weight,
+                1,
+                (&domain.0, domain.1),
+                (sim_random(state, 0, 3) > 0).then_some((build.0.as_str(), build.1)),
+            )
+            .record;
+            record.bytes_per_permit = unit;
+            if sim_random(state, 0, 3) > 0 {
+                record.global_capacity = Some(sim_random(state, least, capacity));
+            }
+            // One in four is a record from a version that charged one weight.
+            if sim_random(state, 0, 3) > 0 {
+                record.cpu = Some(sim_random(state, 0, weight));
+                record.memory_bytes = Some(sim_random(state, 0, weight * 2) * unit / 2);
+                record.cpu_cap = Some(sim_random(state, least, capacity));
+                record.mem_cap = Some(sim_random(state, least, capacity) * unit);
+                record.domain_cpu_cap = Some(sim_random(state, least.min(domain.1), domain.1));
+                record.domain_memory_cap =
+                    Some(sim_random(state, least.min(domain.1), domain.1) * unit);
+                record.cpus_outside_affinity = sim_random(state, 0, 3).saturating_sub(1);
+            }
+            if sim_random(state, 0, 4) == 0 {
+                record.priority = "low".into();
+            }
+            record
+        };
+        let live: Vec<_> = (0..sim_random(&mut state, 0, 12))
+            .map(|_| {
+                let mut lease = sim_lease(&make_record(0, &mut state));
+                lease.reservation = sim_random(&mut state, 0, 4) == 0;
+                lease
+            })
+            .collect();
+        let queue: Vec<_> = (1..=sim_random(&mut state, 1, if roomy { 8 } else { 24 }))
+            .map(|ticket| make_record(ticket, &mut state))
+            .collect();
+        let request = make_record(100, &mut state);
+        let whole = admission_decision(capacity, &live, queue.iter(), &request);
+        if whole != AdmissionDecision::Waiting {
+            admitted += 1;
+        }
+        for read in 0..queue.len() {
+            let oldest = admission_decision(capacity, &live, queue[..read].iter(), &request);
+            if oldest == AdmissionDecision::Waiting {
+                assert_eq!(
+                    whole,
+                    AdmissionDecision::Waiting,
+                    "seed {seed}: the oldest {read} of {} requests refuse it and all of them do not",
+                    queue.len()
+                );
+                if read == 0 {
+                    refused_early += 1;
+                } else {
+                    refused_late += 1;
+                }
+                break;
+            }
+        }
+    }
+    // The cases have to include refusals that needed part of the queue, and
+    // requests the whole queue lets through.
+    assert!(refused_early > 100, "{refused_early} refused unread");
+    assert!(
+        refused_late > 100,
+        "{refused_late} refused by part of the queue"
+    );
+    assert!(admitted > 100, "{admitted} admitted");
+}
+
+#[test]
+fn a_queue_records_name_carries_its_ticket() {
+    let named = |name: &str| named_ticket(std::ffi::OsStr::new(name));
+    assert_eq!(named("4021-Ab3dE9xQ-17-t5"), Some(5));
+    assert_eq!(
+        named("4021-Ab3dE9xQ-17-t18446744073709551615"),
+        Some(u64::MAX)
+    );
+    // Records from versions that did not name the ticket, whose process
+    // token can itself begin with the mark's letter.
+    assert_eq!(named("4021-Ab3dE9xQ-17"), None);
+    assert_eq!(named("4021-t3dE9xQ7-17"), None);
+    assert_eq!(named("4021-Ab3dE9xQ-17-t"), None);
+    assert_eq!(named("4021-Ab3dE9xQ-17-t5x"), None);
+    assert_eq!(named("4021-Ab3dE9xQ-17-t99999999999999999999"), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut queued = None;
+    assert!(
+        pool.try_admit_queued(1, None, &mut queued)
+            .unwrap()
+            .is_none()
+    );
+    let entry = queued.as_ref().unwrap();
+    assert_eq!(
+        named_ticket(entry._guard.path.file_name().unwrap()),
+        Some(entry.ticket)
+    );
+    drop(held);
+}
+
+/// What keeps an attempt cheap in a long queue: it lists every record and
+/// reads only the ones it is asked for, never one younger than the request.
+#[test]
+fn a_queue_is_read_only_as_far_as_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..12).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let waiters = dir.path().join(WAITERS_DIR);
+    let tenth = entries[9].as_ref().unwrap().ticket;
+    let unread = |queue: &Queue| {
+        queue
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot.record, Probed::Unread))
+            .count()
+    };
+    let mut queue = Queue::list(&waiters, tenth, false, None, &mut Vec::new()).unwrap();
+    assert_eq!((queue.slots.len(), queue.older, unread(&queue)), (9, 9, 9));
+    assert_eq!(queue.newest, entries[11].as_ref().unwrap().ticket);
+    assert!(!queue.read_oldest(4, None, &mut Vec::new()).unwrap());
+    assert_eq!(unread(&queue), 5);
+    let tickets: Vec<_> = queue.oldest(4).map(|record| record.ticket).collect();
+    let expected: Vec<_> = entries[..4]
+        .iter()
+        .map(|entry| entry.as_ref().unwrap().ticket)
+        .collect();
+    assert_eq!(tickets, expected);
+    assert!(
+        queue
+            .read_oldest(usize::MAX, None, &mut Vec::new())
+            .unwrap()
+    );
+    assert_eq!((unread(&queue), queue.read().count()), (0, 9));
+
+    // A caller that asks about younger requests gets every record read.
+    let whole = Queue::list(&waiters, tenth, true, None, &mut Vec::new()).unwrap();
+    assert_eq!((whole.slots.len(), whole.older, unread(&whole)), (12, 9, 0));
+
+    // A request that left is passed over, and one whose record names a
+    // ticket it does not hold fails the scan, as any unreadable record does.
+    entries[1] = None;
+    let mut queue = Queue::list(&waiters, tenth, false, None, &mut Vec::new()).unwrap();
+    assert_eq!(queue.older, 8);
+    let record = serde_json::to_vec(&Waiting {
+        ticket: 3,
+        ..queue
+            .probe(0, None, &mut Vec::new())
+            .unwrap()
+            .unwrap()
+            .clone()
+    })
+    .unwrap();
+    let _misnamed = pool.lock_record(&waiters, &record, Some(1)).unwrap();
+    let mut queue = Queue::list(&waiters, tenth, false, None, &mut Vec::new()).unwrap();
+    assert!(
+        queue
+            .read_oldest(usize::MAX, None, &mut Vec::new())
+            .is_err()
+    );
+    drop(held);
+}
+
+/// A request far back in the queue sleeps on the record of a request ahead
+/// of it, and has to wake when that request leaves or dies. Not on Windows,
+/// where it looks for the record instead; see `Watch::start`.
+#[cfg(not(windows))]
+#[test]
+fn a_watched_queue_record_reports_when_its_holder_lets_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut ahead = None;
+    assert!(
+        pool.try_admit_queued(1, None, &mut ahead)
+            .unwrap()
+            .is_none()
+    );
+    let path = ahead.as_ref().unwrap()._guard.path.clone();
+    let watch = Watch::start(&path).unwrap();
+    assert!(
+        watch
+            .released
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "the record's holder is still queued"
+    );
+    drop(ahead);
+    assert_eq!(
+        watch.released.recv_timeout(Duration::from_secs(30)),
+        Ok(true)
+    );
+    // A record already removed was let go of too.
+    assert!(wait_for_release(&path));
+    drop(held);
+}
+
+/// Another program can have a record open when its holder removes it: a
+/// virus scanner, or a request watching the record. On Windows the name then
+/// stays in the directory, and nothing can open it, until that program lets
+/// go. A scan that meets it there has met a request that left, and must not
+/// fail over it the way it does over a record it is not allowed to read.
+#[test]
+fn a_record_removed_while_another_program_has_it_open_has_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("watched");
+    std::fs::write(&path, b"{}").unwrap();
+    let open = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // Where removal takes the name away at once, the Windows probe creates
+    // the file it looks for and finds nobody holding it.
+    assert!(matches!(
+        Record::probe(&path, true).unwrap(),
+        Record::Gone | Record::Abandoned(_)
+    ));
+    assert!(scan_leases(&records).unwrap().is_empty());
+    assert!(scan_waiters(&records).unwrap().is_empty());
+    assert!(wait_for_release(&path));
+    drop(open);
+    assert!(departures(Some(&records))(&path));
+
+    // What cannot be opened for another reason is still an error. Windows
+    // refuses a directory the same way it refuses a file being removed.
+    std::fs::create_dir(records.join("directory")).unwrap();
+    assert!(Record::probe(&records.join("directory"), true).is_err());
+    assert!(scan_leases(&records).is_err());
+    assert!(scan_waiters(&records).is_err());
+}
+
+/// A request far back attempts seconds apart. Low-priority work is held back
+/// only while normal-priority requests keep saying that they wait, which
+/// they used to say at each attempt, so a long wait has to say it too.
+#[test]
+fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..QUEUE_FRONT).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    let stamp = dir.path().join(PRIORITY_WAIT_STAMP);
+    assert!(!stamp.exists(), "an attempt alone says nothing");
+
+    // In a queue this long the wait may last eight seconds or more. Nothing
+    // it waits for changes until it has said a second time that it waits,
+    // which it can only have done after sleeping through a look, and then a
+    // request just ahead leaves, which the next look finds. So how often it
+    // said so does not depend on how fast this machine is, short of one that
+    // stalls for those eight seconds.
+    let mut outlook = state.outlook.take().unwrap();
+    assert_eq!(outlook.ahead, QUEUE_FRONT);
+    outlook.queued = 2048;
+    //
+    // By that second time the mark is made to look as old as a wait of
+    // seconds would leave it, too old to hold low-priority work back, and
+    // saying so again is what has to make it fresh.
+    let mut stamped = None;
+    let mut said_waiting = 0;
+    let mut went_stale = false;
+    let mut pacing = Pacing::new();
+    let woke = pacing.wait(Some(&outlook), None, &mut || {
+        said_waiting += 1;
+        if said_waiting == 2 {
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - PRIORITY_WAIT_FRESHNESS * 2)
+                .unwrap();
+            went_stale = !Pool::priority_stamp_is_fresh(&stamp);
+            stamped = Instant::now().checked_sub(PRIORITY_STAMP_INTERVAL);
+            entries[QUEUE_FRONT / 2] = None;
+        }
+        pool.keep_priority_wait_marked(&mut stamped);
+    });
+    assert_eq!(woke, Wake::Nearer);
+    assert_eq!(said_waiting, 2);
+    assert!(went_stale, "the mark was not made old");
+    assert!(
+        Pool::priority_stamp_is_fresh(&stamp),
+        "a long wait let the mark go stale"
+    );
+    drop(held);
+}
+
+#[test]
+fn a_long_wait_ends_when_the_request_is_due_to_be_offered_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..QUEUE_FRONT).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+
+    // In a queue this long the request would go eight seconds or more
+    // without attempting, and say sixteen times or more that it waits.
+    // Its next offer to another machine is due long before that, and the
+    // wait is over by then: after the one look that fits, or none on a
+    // machine too busy to start one in time, with nothing it waits for
+    // having changed.
+    let mut outlook = state.outlook.take().unwrap();
+    assert_eq!(outlook.ahead, QUEUE_FRONT);
+    outlook.queued = 2048;
+    let due = Instant::now() + POLL_MAX;
+    let mut said_waiting = 0;
+    let mut pacing = Pacing::new();
+    let woke = pacing.wait(Some(&outlook), Some(due), &mut || said_waiting += 1);
+    assert_eq!(woke, Wake::Timer);
+    assert!(said_waiting <= 1, "it looked {said_waiting} times");
+    assert!(Instant::now() >= due, "the wait ended early");
+
+    // An offer that is already due leaves no wait at all.
+    let looked = said_waiting;
+    let woke = pacing.wait(Some(&outlook), Some(due), &mut || said_waiting += 1);
+    assert_eq!((woke, said_waiting), (Wake::Timer, looked));
+    drop(entries);
+    drop(held);
+}
+
+#[test]
+fn a_waiting_compilation_comes_back_when_it_owes_an_offer_or_a_warning() {
+    let now = Instant::now();
+    let offer = now + SPILL_RETRY_MAX;
+    let warning = now + RESERVATION_NOTICE;
+    // Work nobody else can take, with no reservation in its way, waits for
+    // as long as the queue has it wait.
+    assert_eq!(next_due(None, None, false), None);
+    assert_eq!(next_due(Some(offer), None, false), Some(offer));
+    // A reservation has to be warned of once it has held the compilation
+    // back for ten seconds, which may end before a wait of twelve does.
+    assert_eq!(next_due(None, Some(now), false), Some(warning));
+    // Whichever is due first ends the wait.
+    assert_eq!(next_due(Some(offer), Some(now), false), Some(offer));
+    assert_eq!(
+        next_due(Some(warning + SPILL_RETRY_MAX), Some(now), false),
+        Some(warning)
+    );
+    // The warning is given once.
+    assert_eq!(next_due(None, Some(now), true), None);
+    assert_eq!(next_due(Some(offer), Some(now), true), Some(offer));
+}
+
+#[test]
+fn a_request_far_back_looks_again_when_a_nearer_one_leaves_out_of_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..10).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let record = |entry: &Option<QueueEntry>| entry.as_ref().unwrap()._guard.path.clone();
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    let attempt = |state: &mut AdmissionState| {
+        assert!(
+            pool.try_admit_state(resources, 1, None, state, None)
+                .unwrap()
+                .is_none()
+        );
+    };
+
+    // Ten older requests are in its way. It counts the nearest eight, and
+    // names them from the nearest to the one it waits to see leave.
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 10));
+    let expected: Vec<_> = entries[2..].iter().rev().map(record).collect();
+    assert_eq!(outlook.blockers, expected);
+
+    // One of the nearer ones is admitted out of turn, as when it passes a
+    // request too large for what is free. The wait ends on the first look
+    // for it, long before the timer of a queue this long.
+    entries[6] = None;
+    let mut outlook = state.outlook.take().unwrap();
+    outlook.queued = 128;
+    let mut pacing = Pacing::new();
+    let mut said_waiting = 0;
+    assert_eq!(
+        pacing.wait(Some(&outlook), None, &mut || said_waiting += 1),
+        Wake::Nearer,
+        "a request that had already left was not looked for"
+    );
+    // It says that it is still waiting before each look, however long the
+    // whole wait is allowed to be.
+    assert_eq!(said_waiting, 1);
+    assert_eq!(
+        pacing.watch.is_some(),
+        cfg!(not(windows)),
+        "the oldest it counted is still queued, and watched where it can be"
+    );
+
+    // Nine are still in its way, so it stays that far back, behind the next
+    // older one, and keeps the watch it has. It is queued itself by now.
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 10));
+    assert_eq!(outlook.blockers.last(), Some(&record(&entries[1])));
+
+    // The watch it kept is on the request it named furthest ahead the first
+    // time, which this attempt counts as a nearer one. When that request
+    // leaves, eight are still in its way: it is not near the front, and
+    // looks again as it does when any other nearer one leaves.
+    entries[2] = None;
+    let mut outlook = state.outlook.take().unwrap();
+    outlook.queued = 128;
+    assert_eq!(
+        pacing.wait(Some(&outlook), None, &mut || ()),
+        Wake::Nearer,
+        "a nearer request that left was taken for the one furthest ahead"
+    );
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 9));
+    assert_eq!(outlook.blockers.last(), Some(&record(&entries[0])));
+
+    // With two more gone it is near the front and names no records.
+    entries[0] = None;
+    entries[1] = None;
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (6, 7));
+    assert!(outlook.blockers.is_empty());
+    drop(held);
+}
+
+#[test]
+fn a_request_that_fits_behind_one_that_does_not_is_known_to_wait_on_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 0);
+    let resources = |weight| record_resources(None, None, weight, pool.bytes_per_permit);
+    let attempt = |weight, state: &mut AdmissionState| {
+        pool.try_admit_state(resources(weight), weight, None, state, None)
+            .unwrap()
+    };
+    let first = pool.try_admit(2, None).unwrap().unwrap();
+    let second = pool.try_admit(2, None).unwrap().unwrap();
+
+    // The oldest request wants the whole pool. One permit is free beside it,
+    // but taking it would leave the pool short when the other lease ends, so
+    // the small request is refused, and only a release can change that.
+    let mut whole = AdmissionState::new(0);
+    assert!(attempt(4, &mut whole).is_none());
+    drop(second);
+    let mut small = AdmissionState::new(0);
+    assert!(attempt(1, &mut small).is_none());
+    let outlook = small.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.room), (1, 2));
+    assert!(outlook.passes);
+    drop(whole);
+    drop(small);
+
+    // The oldest request fits what is free and has not come back for it yet.
+    // The small one is refused the same way, but what it waits for now is
+    // that request's turn.
+    let second = pool.try_admit(2, None).unwrap().unwrap();
+    let mut half = AdmissionState::new(0);
+    assert!(attempt(2, &mut half).is_none());
+    drop(second);
+    let mut small = AdmissionState::new(0);
+    assert!(attempt(1, &mut small).is_none());
+    let outlook = small.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.room), (1, 2));
+    assert!(!outlook.passes);
+    drop(first);
 }

@@ -6,7 +6,11 @@
 use crate::util::parse_duration;
 use bytesize::ByteSize;
 use eyre::{Context, Result, bail};
-use mbx_cache_core::{RemoteCacheMode, S3ConditionalWrites};
+pub(crate) use mbx_cache_cargo::config_file_path;
+use mbx_cache_core::{
+    DEFAULT_S3_COMPRESSION_LEVEL, MAX_S3_COMPRESSION_LEVEL, MIN_S3_COMPRESSION_LEVEL,
+    RemoteCacheMode, S3Compression, S3ConditionalWrites, validate_s3_compression_level,
+};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -18,8 +22,13 @@ const DEFAULT_HTTP_READ_STALL_BUDGET: Duration = Duration::from_secs(90);
 const DEFAULT_HTTP_WRITE_STALL_BUDGET: Duration = Duration::from_secs(30);
 const DEFAULT_HTTP_RETRIES: i64 = 3;
 const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Free space a store write leaves on the cache disk unless `gc.store_reserve_size`
+/// says otherwise.
+const DEFAULT_STORE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// How long a managed target directory may sit unused before collection.
 const DEFAULT_TARGET_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How many builds of each executable a managed target keeps.
+const DEFAULT_MAX_EXECUTABLE_BUILDS: usize = 1;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -81,6 +90,16 @@ const INCREMENTAL_BUDGET: ScaledBudget = ScaledBudget {
     fallback: 20 * GIB,
 };
 
+/// Inputs other machines sent a build server cost only a transfer to replace,
+/// so they get a small share: enough for the sources and dependency metadata of
+/// the workspaces a server builds for, not a second copy of the cache.
+const BUILD_SERVER_BUDGET: ScaledBudget = ScaledBudget {
+    percent: 5,
+    floor: 5 * GIB,
+    ceiling: 50 * GIB,
+    fallback: 20 * GIB,
+};
+
 /// How much free space a sweep keeps on the disks it collects, unless
 /// configured: a tenth of a small disk, but never so much of a large one that
 /// hundreds of gigabytes of free space would still count as running out.
@@ -92,6 +111,33 @@ const MIN_FREE: ScaledBudget = ScaledBudget {
     // just measured, and a disk that cannot be measured cannot be short either.
     fallback: 5 * GIB,
 };
+
+/// The largest part of a disk the default free-space minimum asks for, as a
+/// divisor of its size.
+///
+/// The floor above is more than a small cache volume or tmpfs holds at all. A
+/// disk can never have more free space than its size, so a minimum at or past
+/// that size leaves it short for good, and every sweep then empties the store
+/// a build has just filled. A quarter is what the floor already is of a 20 GiB
+/// disk, so only disks smaller than that get a lower minimum.
+const MIN_FREE_DISK_DIVISOR: u64 = 4;
+
+/// The default `gc.max_growth_size`, as a divisor of the action-store budget.
+///
+/// The budgets are what collection aims for, so what the cache may add to its
+/// disks between two sweeps is sized from one of them. The store's is the one
+/// that is always set, and a tenth of it keeps the overshoot small beside it.
+const MAX_GROWTH_BUDGET_DIVISOR: u64 = 10;
+
+/// The least the default `gc.max_growth_size` is. One clean build of a large
+/// workspace writes a few gigabytes, and a small store budget must not turn
+/// each of those into a sweep.
+const MAX_GROWTH_FLOOR: u64 = 5 * GIB;
+
+/// `gc.max_growth_size` when it is not set, for a store budget of `max_bytes`.
+fn default_max_growth(max_bytes: u64) -> u64 {
+    (max_bytes / MAX_GROWTH_BUDGET_DIVISOR).max(MAX_GROWTH_FLOOR)
+}
 
 impl ScaledBudget {
     fn resolve(self, disk_total_bytes: Option<u64>) -> u64 {
@@ -198,25 +244,97 @@ pub(crate) struct RawConfig {
     /// environment variable wins.
     #[usage(env = "MBX_EAGER_INCREMENTAL", default = false)]
     eager_incremental: bool,
-    /// Use private incremental state for crates whose sources keep changing.
+    /// Carry workspace crates' incremental state inside cached results.
     ///
-    /// A workspace crate qualifies on its first source edit; any other crate
-    /// after three consecutive misses with changed sources. A qualifying
-    /// crate's outputs, and those of crates that link them, stay out of the
-    /// shared cache. Off in CI (`CI` set to `1`, `true`, or `yes`), while
+    /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
+    /// `yes`) and off elsewhere; `true` turns it on anywhere and `false` off
+    /// anywhere. It turns on `eager_incremental`, with the same limits, and
+    /// changes what an eligible crate stores: the result of compiling it
+    /// with private state is stored under a key of its own, with the
+    /// finished incremental session attached. A later build at the same
+    /// workspace path that misses fetches the state of the previous result
+    /// and compiles from it. A hit restores the outputs only, and the state is
+    /// never downloaded unless a compile needs it. State recorded at another
+    /// workspace path is not used. A state that cannot be used never fails the
+    /// build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps
+    /// `learned_incremental` from compiling a workspace crate with state the
+    /// first time, so nothing compiled with state is stored. This may also be
+    /// set in workspace `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_SHARED_INCREMENTAL")]
+    shared_incremental: Option<bool>,
+    /// Let a checkout at another path start from carried incremental state.
+    ///
+    /// rustc normally discards state compiled in another directory. With this
+    /// on, a workspace crate that carries state compiles with
+    /// `-Zremap-cwd-prefix=.`, so its state fits any checkout.
+    ///
+    /// Under `shared_incremental`, which CI turns on, every compile carries
+    /// its state. A local build that leaves `shared_incremental` unset carries
+    /// only the state of crates it compiles unedited: the first edit in another
+    /// checkout starts from the state of the result that checkout restored,
+    /// and edits stay private and store nothing. That needs
+    /// `learned_incremental`, and `eager_incremental` and
+    /// `shared_incremental = false` turn it off.
+    ///
+    /// On stable and beta, mbx sets `RUSTC_BOOTSTRAP=1` for those rustc
+    /// processes only, with language features still refused. Debug info
+    /// records `.` as the working directory, so a debugger started outside the
+    /// checkout needs a source path mapping. With `share_workspace_root` it
+    /// records `${workspace}` instead. rustc also discards state when its
+    /// output directory changes, so these compiles are given `--out-dir`
+    /// relative to the directory rustc runs in. State does not move between
+    /// checkouts when the target directory is outside that directory, or, away
+    /// from Apple platforms, with `split-debuginfo=unpacked`, unless the output
+    /// path is the same. Needs rustc 1.100 or newer; it does nothing for
+    /// Clippy, for a build that sets
+    /// `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a
+    /// `-Z` flag. Results compiled this way have keys of their own. This may
+    /// also be set in workspace `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_SHARED_INCREMENTAL_ANY_PATH", default = false)]
+    shared_incremental_any_path: bool,
+    /// Read the parts of the compiler a build uses into memory in the background.
+    ///
+    /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
+    /// `yes`) and off elsewhere; `true` turns it on anywhere and `false` off
+    /// anywhere. Linux only. At the start of a build, mbx reads the parts of
+    /// the Rust toolchain that earlier builds with the same toolchain used,
+    /// so the compiler does not wait on the disk for them. The first build
+    /// with a toolchain records which parts it used, under `cache_dir`. It
+    /// reads nothing when those parts are already in memory or memory is
+    /// short, and it never fails the build. With a remote cache, storing a
+    /// new record there is given at most three seconds after the build.
+    #[usage(env = "MBX_COMPILER_WARM")]
+    compiler_warm: Option<bool>,
+    /// Use private incremental state for workspace crates and for crates
+    /// whose sources keep changing.
+    ///
+    /// A workspace crate compiles with state the first time a checkout
+    /// compiles it, and that result is stored without the state. From its
+    /// first source edit, its outputs and those of crates that link them stay
+    /// out of the shared cache. Any other crate keeps state after three
+    /// consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while
     /// `incremental` or `eager_incremental` is in effect, and for compilations
     /// selected for verification by `MBX_VERIFY` or `verify_sample_rate`.
     /// Not used for compiles that use LTO or are optimized at any opt-level
     /// above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO
     /// can produce rlibs that do not link. A profile with `lto = "off"` or
     /// `codegen-units = 1` stays eligible; Cargo's default `lto = false` does
-    /// not.
+    /// not, except at opt-level 1 on rustc 1.100 and later, which no longer
+    /// rewrites the previous session in place.
     #[usage(
         key = "learned_incremental",
         env = "MBX_LEARNED_INCREMENTAL",
         default = true
     )]
     _learned_incremental: bool,
+    /// Keep first-build incremental state only for packages selected by Cargo.
+    ///
+    /// With `learned_incremental`, use this to save disk space when you usually
+    /// edit the packages you select with `-p`. The first edit to a workspace
+    /// dependency can take longer because rustc has to create its state then.
+    /// This does not enable incremental compilation or change eager builds.
+    #[usage(env = "MBX_BASELINE_PRIMARY_ONLY", default = false)]
+    baseline_primary_only: bool,
     /// Has no effect; seeding from other checkouts was removed.
     #[usage(env = "MBX_SEED_INCREMENTAL", default = true)]
     seed_incremental: bool,
@@ -243,8 +361,10 @@ pub(crate) struct RawConfig {
     ///
     /// A crate rebuilt in a second checkout then comes out byte-identical, so
     /// its dependents still share. Source paths in debug information and panic
-    /// messages name a placeholder instead. This may also be set in workspace
-    /// `.mbx.toml`; the environment variable wins.
+    /// messages name a placeholder instead. C and C++ that build scripts
+    /// compile are mapped too: with `cl.exe` that also rewrites `__FILE__`,
+    /// while GCC and Clang leave `__FILE__` alone. This may also be set in
+    /// workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_SHARE_WORKSPACE_ROOT", default = false)]
     share_workspace_root: bool,
     /// Restore cached outputs by hard link when the filesystem cannot clone them.
@@ -258,8 +378,80 @@ pub(crate) struct RawConfig {
     /// without mbx in the same target directory can fail with
     /// `output file ... is not writeable`. Disable to give every restored
     /// output a file of its own.
+    ///
+    /// Only one target directory shares a cached file this way. A link has one
+    /// modification time, which a restore sets to now, and Cargo in another
+    /// target directory holding the file would take that for a rebuild. So a
+    /// restore of an output that a target directory already holds copies it.
+    ///
+    /// Of rustc's outputs, only libraries and metadata (`.rlib`, `.rmeta`),
+    /// proc macros, build scripts, and test and bench harnesses are restored
+    /// by link. Binaries, examples, and `cdylib` libraries, which Cargo places
+    /// at `target/<profile>/` for a job to run, ship, strip, or patch, are
+    /// always restored as writable files of their own.
     #[usage(env = "MBX_RESTORE_HARDLINK", default = true)]
     restore_hardlink: bool,
+    /// Machines that compile for this one when all of its own slots are taken.
+    ///
+    /// Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`.
+    /// None by default. A compilation that would have to wait for a
+    /// scheduler slot here is offered to each server in order, and runs on the
+    /// first with a slot free there; otherwise it waits here as before. A
+    /// build on a machine with free slots never uses a server.
+    ///
+    /// mbx runs `ssh <server> mbx build-server` and sends the files the
+    /// compilation reads, each of them once. The server must accept this
+    /// machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH
+    /// command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU
+    /// architecture, and have the same Rust toolchain installed with rustup.
+    /// This machine must run Linux too.
+    /// A server that is unreachable, busy, or lacks the toolchain is skipped
+    /// and the compilation runs here, so a server can never fail a build.
+    ///
+    /// Library crates are sent: ones Cargo downloaded, from a registry or a
+    /// git repository, and the workspace's own crates, in any profile, when
+    /// they compile without incremental state. A local development build
+    /// compiles a workspace crate with that state, so those compiles stay
+    /// here; a release build does not. CI turns on `shared_incremental` by
+    /// default, so a CI build keeps a workspace crate here while that crate
+    /// compiles with shared incremental state. Set `shared_incremental = false`,
+    /// or `MBX_SHARED_INCREMENTAL=0`, when those libraries should be offered
+    /// even then. A unit that compiles without that state can still be
+    /// offered: one whose incremental state is past its budget, and an
+    /// optimized release compile for which mbx does not add incremental
+    /// state. Binaries, tests, proc macros, build scripts, and Clippy runs
+    /// compile here. The scheduler must be enabled (`scheduler.enabled`).
+    #[usage(env = "MBX_BUILD_SERVERS", parse = "list_by_comma")]
+    build_servers: Option<Vec<String>>,
+    /// Store compiler outputs by hard link when the filesystem cannot clone them.
+    ///
+    /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
+    /// `yes`) and off elsewhere; `true` turns it on anywhere and `false` off
+    /// anywhere. Unix only. Filesystems with clone support (APFS, Btrfs, XFS
+    /// with reflink, ZFS) are unaffected: they clone either way. On others,
+    /// ext4 above all, mbx otherwise copies every fresh output into the
+    /// cache, so the target directory and the cache each hold the bytes once.
+    /// With this on, the cached file and the output in the target directory
+    /// are one file on disk, so a cold build takes about half the space.
+    ///
+    /// Off on a developer machine because of what that shared file costs.
+    /// Every freshly compiled output it links becomes read-only. mbx unlinks it before
+    /// a compiler rewrites it, but Cargo run without mbx in the same target
+    /// directory can fail with `output file ... is not writeable`. And another
+    /// checkout restoring the same output gets a copy of it rather than a link
+    /// (see `restore_hardlink`). On a fresh CI runner neither matters, and
+    /// disk space is what runs out.
+    ///
+    /// Only rustc outputs that nobody addresses by path are linked: libraries
+    /// and metadata (`.rlib`, `.rmeta`), proc macros, build-script
+    /// executables, and test and bench harnesses. The binaries, examples, and
+    /// `cdylib` libraries a build ships, which Cargo places at
+    /// `target/<profile>/`, are always copied and stay writable, so a job can
+    /// strip, patch, or sign them in place; so are build-script and C/C++
+    /// outputs, documentation, files mbx writes itself, and any output whose
+    /// file has another name already or belongs to another user.
+    #[usage(env = "MBX_STORE_HARDLINK")]
+    store_hardlink: Option<bool>,
     /// Cache executions of build scripts using Cargo's freshness inputs.
     ///
     /// This may also be set in workspace `.mbx.toml`; the environment
@@ -280,10 +472,12 @@ pub(crate) struct RawConfig {
     /// set in workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_CC", default = true)]
     cc: bool,
-    /// Store C objects that embed absolute paths under checkout-specific keys.
+    /// Store C objects that embed a path of the checkout under checkout-specific keys.
     ///
     /// Disable for disposable worktrees to avoid storing objects that cannot be
-    /// reused at another path. Existing entries may still be restored.
+    /// reused at another path. Existing entries may still be restored. Objects
+    /// that embed only paths outside the checkout, such as a registry source,
+    /// are stored either way: other checkouts reuse them.
     #[usage(env = "MBX_CC_STORE_PATH_SPECIFIC", default = true)]
     cc_store_path_specific: bool,
     /// Set `ZERO_AR_DATE` for build scripts so native archives omit a timestamp.
@@ -318,6 +512,21 @@ pub(crate) struct RawConfig {
     /// compiler shim itself.
     #[usage(env = "MBX_FORWARD_COMPILER_NOTIFICATIONS", default = true)]
     forward_compiler_notifications: bool,
+    /// Cache inside a `rustc-wrapper` the project already sets.
+    ///
+    /// By default mbx defers to a wrapper that is already configured
+    /// (`build.rustc-wrapper`, `RUSTC_WRAPPER`, or `CARGO_BUILD_RUSTC_WRAPPER`),
+    /// because it may do more than cache, and that build is not cached. With
+    /// this on, Cargo still runs mbx's shim, and the shim runs
+    /// `<your wrapper> <mbx shim> <rustc> <arguments>`: your wrapper keeps
+    /// its place (a lock or build slot it holds stays held while mbx restores
+    /// or compiles) and the compilation is cached inside it. The wrapper must
+    /// run its first argument with the remaining ones, as `RUSTC_WRAPPER`
+    /// programs do. It also runs for the compiler queries Cargo makes, and a
+    /// cache hit still passes through it. This may also be set in workspace
+    /// `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_WRAP_EXISTING_WRAPPER", default = false)]
+    wrap_existing_wrapper: bool,
     /// Send dev builds typed as plain `cargo` through blaze.
     ///
     /// When the Cargo shim receives `cargo build`, `run`, `test`, or `check`
@@ -327,12 +536,8 @@ pub(crate) struct RawConfig {
     /// crates itself, so mbx caches none of its builds. The shim runs
     /// `blaze test` with `BLAZE_TESTS=all` unless `BLAZE_TESTS` is set, so a
     /// routed `cargo test` runs every test, as Cargo does; a `blaze test` run
-    /// directly defaults to the tests an edit affects. Releases of blaze from
-    /// before its rename ship `ra-jit` and no `blaze`; with only `ra-jit` on
-    /// `PATH` the shim runs `ra-jit cargo` instead, which runs Cargo when it
-    /// has to, through this shim, so those builds still use the cache. That
-    /// fallback goes away in mbx 2.0. Experimental: Linux and macOS on Apple
-    /// silicon only, where blaze builds.
+    /// directly defaults to the tests an edit affects. Experimental: Linux and
+    /// macOS on Apple silicon only, where blaze builds.
     #[usage(env = "MBX_BLAZE", default = false)]
     blaze: bool,
     /// Style of the savings line printed after a build.
@@ -429,7 +634,10 @@ struct RawScheduler {
     /// Compilers charge their thread counts; test binaries can use learned core
     /// counts. Memory has its own independent budget. This may also be set in
     /// workspace `.mbx.toml`; the environment variable wins.
-    #[usage(env = "MBX_SCHEDULER_CPUS", default_note = "logical CPUs")]
+    #[usage(
+        env = "MBX_SCHEDULER_CPUS",
+        default_note = "the machine's logical CPUs, or a lower CPU quota or cpuset on a parent cgroup; builds in a container are also held to its CPU limit"
+    )]
     cpus: Option<i64>,
     /// CPU cores withheld from `scheduler.cpus` to leave CPUs for other work.
     ///
@@ -446,7 +654,7 @@ struct RawScheduler {
     /// variable wins.
     #[usage(
         env = "MBX_SCHEDULER_MEMORY",
-        default_note = "85% of physical memory, or of the Linux cgroup memory limit if lower"
+        default_note = "85% of physical memory, or of a lower memory limit on a parent cgroup; builds in a Linux cgroup with a memory limit are also held to 85% of that limit"
     )]
     memory: Option<String>,
     /// Priority of this build's compilations in the machine-wide permit pool.
@@ -495,9 +703,9 @@ struct RawScheduler {
 struct RawRemote {
     /// Remote cache URL; its scheme selects the backend.
     ///
-    /// Use `https://` for an mbx cache server or `s3://bucket[/prefix]` for an
-    /// S3-compatible bucket. mbx refuses the `remote.s3_*` settings with any
-    /// other scheme.
+    /// Use `https://` for an mbx cache server, `s3://bucket[/prefix]` for an
+    /// S3-compatible bucket, or `oci://registry/repository` for an OCI registry.
+    /// mbx refuses the `remote.s3_*` settings with any other scheme.
     #[usage(env = "MBX_REMOTE_URL", ty = "url")]
     url: Option<String>,
     /// Namespace that isolates one project's cache, such as `acme/backend`.
@@ -507,20 +715,21 @@ struct RawRemote {
     namespace: Option<String>,
     /// Bearer token for a cache server.
     ///
-    /// An `s3://` remote refuses it. Takes precedence over `remote.token_file`
-    /// and `remote.oidc_audience`.
+    /// An `s3://` remote refuses it. An `oci://` remote uses it as the registry
+    /// token. Takes precedence over `remote.token_file` and `remote.oidc_audience`.
     #[usage(env = "MBX_REMOTE_TOKEN")]
     token: Option<String>,
     /// File containing a bearer token for a cache server.
     ///
-    /// An `s3://` remote refuses it. `remote.token` takes precedence over it,
-    /// and it takes precedence over `remote.oidc_audience`.
+    /// An `s3://` remote refuses it. An `oci://` remote uses it as the registry
+    /// token. `remote.token` takes precedence over it, and it takes precedence
+    /// over `remote.oidc_audience`.
     #[usage(env = "MBX_REMOTE_TOKEN_FILE")]
     token_file: Option<PathBuf>,
     /// GitHub Actions OIDC token audience for authenticating to a cache server.
     ///
-    /// GitHub Actions only; the job needs `id-token: write`. An `s3://` remote
-    /// refuses it.
+    /// GitHub Actions only; the job needs `id-token: write`. An `s3://` or
+    /// `oci://` remote refuses it.
     #[usage(env = "MBX_REMOTE_OIDC_AUDIENCE")]
     oidc_audience: Option<String>,
     /// Remote access mode.
@@ -550,6 +759,13 @@ struct RawRemote {
     /// S3 region; Cloudflare R2 uses `auto`.
     #[usage(env = "MBX_REMOTE_S3_REGION")]
     s3_region: Option<String>,
+    /// Read a public S3 bucket without AWS credentials.
+    ///
+    /// Requests are sent unsigned, and mbx ignores any AWS credentials it could
+    /// have found. The remote is read-only whatever `remote.mode` and
+    /// `remote.trust_writes` say; `write-only` disables it.
+    #[usage(env = "MBX_REMOTE_S3_ANONYMOUS", default = false)]
+    s3_anonymous: bool,
     /// Address S3 buckets in the path rather than the host.
     #[usage(env = "MBX_REMOTE_S3_FORCE_PATH_STYLE")]
     s3_force_path_style: Option<bool>,
@@ -565,6 +781,23 @@ struct RawRemote {
         choices("auto", "required", "off")
     )]
     s3_conditional_writes: String,
+    /// Compression applied to blobs uploaded to an S3 remote cache.
+    ///
+    /// `none` stores blobs uncompressed. `zstd` compresses uploaded blobs and
+    /// sets `Content-Encoding: zstd`. Downloads inspect `Content-Encoding`, so
+    /// uncompressed and zstd-compressed blobs remain readable regardless of
+    /// this setting.
+    #[usage(
+        env = "MBX_REMOTE_S3_COMPRESSION",
+        default = "none",
+        choices("none", "zstd")
+    )]
+    s3_compression: String,
+    /// Zstd compression level for S3 remote cache blobs (1–22).
+    ///
+    /// Only used when `remote.s3_compression` is `zstd`.
+    #[usage(env = "MBX_REMOTE_S3_COMPRESSION_LEVEL", default = 1)]
+    s3_compression_level: i64,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -579,8 +812,9 @@ struct RawTarget {
     /// They then run beside a build instead of waiting for Cargo's target lock.
     #[usage(env = "MBX_TARGET_LANES", default = true)]
     lanes: bool,
-    /// Copy registry build units from another checkout's managed target into
-    /// a profile this checkout has not built yet (Cargo 1.100 or later).
+    /// Copy registry build units (Cargo 1.100 or later) and Cargo's record of
+    /// the compiler's probe answers from another checkout's managed target
+    /// into a profile this checkout has not built yet.
     #[usage(env = "MBX_TARGET_SEED", default = true)]
     seed: bool,
     /// Managed target root: the directory that holds managed targets.
@@ -600,10 +834,29 @@ struct RawTarget {
         default_note = "10% of the target disk, from 10 GiB to 100 GiB; shared budget when `gc.max_total_size` is set"
     )]
     max_size: Option<String>,
-    /// Collect managed targets, and build units inside them, unused this long,
-    /// or `"none"`.
+    /// Collect managed targets, and build units and incremental state in any
+    /// target directory mbx builds into, unused this long, or `"none"`.
     #[usage(env = "MBX_TARGET_MAX_AGE", default = "30d", ty = "duration")]
     max_age: String,
+    /// Builds of each test binary, example, benchmark, and program a target
+    /// directory keeps, or `"none"`.
+    ///
+    /// A change to a package's features, profile, or dependencies links these
+    /// again under a new hash and leaves the previous build behind. Collection keeps this many of the most
+    /// recently used and removes the others once no build has used them for a
+    /// day. Needs Cargo 1.100 or later and a filesystem that records access
+    /// times.
+    #[usage(env = "MBX_TARGET_MAX_EXECUTABLE_BUILDS", default = "1")]
+    max_executable_builds: String,
+    /// Remove units of dependency versions a managed target's `Cargo.lock` no
+    /// longer lists, and the units built against them, without waiting for
+    /// `target.max_age`.
+    ///
+    /// Applies once builds through mbx have succeeded with the lockfile as it
+    /// is for a day, to units untouched for a day, plus a day of slack for
+    /// access times. Needs Cargo 1.100 or later.
+    #[usage(env = "MBX_TARGET_PRUNE_OUTDATED_DEPENDENCIES", default = true)]
+    prune_outdated_dependencies: bool,
     /// Checkouts whose managed targets are never collected for age or size.
     ///
     /// An absolute path covers the checkouts under it; a relative one matches
@@ -611,6 +864,11 @@ struct RawTarget {
     /// directory. When `target.evict_first` also matches a checkout, the entry
     /// that reaches deeper into its path wins, and a tie keeps it. A kept
     /// target is still collected once its checkout is deleted.
+    ///
+    /// A target directory mbx does not manage, such as one `CARGO_TARGET_DIR`
+    /// names, is never removed, and loses no build units or incremental state
+    /// while an entry matches a checkout that builds into it or the directory
+    /// itself.
     #[usage(env = "MBX_TARGET_KEEP", parse = "list_by_comma")]
     keep: Option<Vec<String>>,
     /// Checkouts whose managed targets are collected first when over budget.
@@ -665,6 +923,24 @@ struct RawGc {
     /// Collect learned incremental units unused this long, or `"none"`.
     #[usage(env = "MBX_GC_INCREMENTAL_MAX_AGE", default = "30d", ty = "duration")]
     incremental_max_age: String,
+    /// Size budget for the files other machines sent this one as a build
+    /// server, or `"none"`.
+    ///
+    /// `mbx build-server` keeps what it receives under
+    /// `<cache_dir>/build-server` so later compilations need not receive it
+    /// again. Past this size, the least recently used files go first; a file
+    /// unused for 14 days goes regardless. The server checks after each
+    /// compilation whether it has received enough to be past the budget, and
+    /// then collects to a tenth under it. `mbx gc` and automatic sweeps
+    /// collect to it as well. Removing a file never disturbs a compilation
+    /// that is using it; the next one that needs it receives it again.
+    /// Not part of `gc.max_total_size`. Below `gc.min_free_size`, these files
+    /// are the first thing collected.
+    #[usage(
+        env = "MBX_GC_BUILD_SERVER_MAX_SIZE",
+        default_note = "5% of the cache disk, from 5 GiB to 50 GiB; 20 GiB when `gc.max_total_size` is set"
+    )]
+    build_server_max_size: Option<String>,
     /// Keep finished session event files this long, or `"none"` for no age limit.
     ///
     /// Both event limits apply: whichever removes a session first wins. A
@@ -696,17 +972,65 @@ struct RawGc {
     /// source trees, managed targets, and shared store objects past their
     /// budgets to free the shortfall. Active state and explicitly kept targets
     /// stay, so the disk can remain short.
+    ///
+    /// Each account collects only its own cache, and only when it builds. On
+    /// a machine several accounts share, every collection records its cache
+    /// in `/var/tmp/mbx-caches`, so a collection that leaves the disk short,
+    /// and `mbx doctor`, name the other accounts' caches on that disk and the
+    /// account to run `mbx gc` as.
     #[usage(
         env = "MBX_GC_MIN_FREE_SIZE",
-        default_note = "10% of each disk, from 5 GiB to 50 GiB"
+        default_note = "10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk"
     )]
     min_free_size: Option<String>,
-    /// Minimum interval between automatic sweeps while the disks have room.
+    /// Free space a build leaves on the cache disk when it stores results, or
+    /// `"none"`.
     ///
-    /// While a disk is short of `gc.min_free_size`, the interval is capped at
-    /// five minutes, so sweeps can run that often even when this is longer.
+    /// A result whose copy into the store would leave less free space than
+    /// this is not stored; the build goes on and warns once. On a filesystem
+    /// that clones (APFS, Btrfs), a clone counts as a copy. The exception is a
+    /// compiler output that `store_hardlink` lets the store link or clone: it
+    /// shares its bytes with the target directory, takes no space of its own,
+    /// and is still stored. Unlike `gc.min_free_size`, this collects nothing:
+    /// it only stops the cache from taking the last of a disk a build still
+    /// needs. It covers what a build stores and not all it downloads: objects
+    /// a remote cache sends together in one pack are kept whatever space is
+    /// left.
+    #[usage(env = "MBX_GC_STORE_RESERVE_SIZE", default = "2GiB")]
+    store_reserve_size: String,
+    /// Minimum interval between automatic sweeps while the disks have room
+    /// and the cache has not grown past `gc.max_growth_size`.
+    ///
+    /// While a disk is short of `gc.min_free_size`, or has lost more than
+    /// `gc.max_growth_size` of free space since the last collection, the
+    /// interval is capped at five minutes, so sweeps can run that often even
+    /// when this is longer.
     #[usage(env = "MBX_GC_INTERVAL", default = "1h", ty = "duration")]
     interval: String,
+    /// Free space the disks that hold the cache directory and managed targets
+    /// may lose after a collection before the next automatic sweep is brought
+    /// forward, or `"none"`.
+    ///
+    /// Several builds at once can grow the cache far past its budgets inside
+    /// one `gc.interval`. Each automatic sweep and each `mbx gc` records how
+    /// much space those disks have free when it finishes. Once they have this
+    /// much less, the wait for the next automatic sweep is capped at five
+    /// minutes, the same as below `gc.min_free_size`, and a compilation that
+    /// misses the cache can start it before its build ends. That sweep
+    /// collects to the usual budgets and no further.
+    ///
+    /// The measure is free space, not the cache's own size: it counts managed
+    /// targets, incremental state, and the action store alike, but also
+    /// anything else written to those disks, and it misses growth that only
+    /// refills space freed since the last collection. Outputs that share
+    /// their bytes with the store by hard link or clone take no space and are
+    /// not counted. `"none"` leaves sweeps to `gc.interval` and
+    /// `gc.min_free_size`.
+    #[usage(
+        env = "MBX_GC_MAX_GROWTH_SIZE",
+        default_note = "10% of `gc.max_size`, at least 5 GiB"
+    )]
+    max_growth_size: Option<String>,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -714,11 +1038,16 @@ struct RawGc {
 struct RawHttp {
     /// Connect timeout, and how long a remote cache request may wait for data.
     ///
-    /// A response must begin within this time of its request starting, so an
-    /// upload's whole body has to be sent within it. After that, the clock
-    /// restarts whenever response bytes arrive: a long download keeps going
-    /// while data flows and fails only after this long with none.
+    /// A response must begin within this time of its request starting. After
+    /// that, the clock restarts whenever response bytes arrive: a long
+    /// download keeps going while data flows and fails only after this long
+    /// with none. Blob uploads work the same way in the other direction: they
+    /// may take any length of time while the server keeps accepting data, and
+    /// fail after this long without it accepting more or answering.
     /// `http.download_timeout` caps a whole blob download, retries included.
+    /// A connection to a remote cache gets a tenth less than this to open, and
+    /// at most one second less, so that one which never opens is reported as a
+    /// failed connection and not as a slow response.
     /// Managed linker downloads use this setting only as their connect timeout.
     #[usage(env = "MBX_HTTP_TIMEOUT", default = "30s", ty = "duration")]
     timeout: String,
@@ -727,21 +1056,21 @@ struct RawHttp {
     /// It also caps each whole request mbx makes to download a managed linker.
     #[usage(env = "MBX_HTTP_DOWNLOAD_TIMEOUT", default = "10m", ty = "duration")]
     download_timeout: String,
-    /// Wall-clock time a build may lose to failed reads from a cache server.
+    /// Wall-clock time a build may lose to failed reads from the remote cache.
     ///
     /// Once it is spent, the build stops reading from the remote and compiles
-    /// instead. `0` keeps reading however long it takes. Has no effect on an
-    /// `s3://` remote.
+    /// instead. `0` keeps reading however long it takes. Applies to cache
+    /// servers, `s3://` remotes, and `oci://` remotes alike.
     #[usage(env = "MBX_HTTP_READ_STALL_BUDGET", default = "90s", ty = "duration")]
     read_stall_budget: String,
-    /// Wall-clock time a build may lose to failed uploads to a cache server.
+    /// Wall-clock time a build may lose to failed uploads to the remote cache.
     ///
     /// Each failed attempt (a timeout, a refused connection, a 5xx) counts
     /// against it, including the attempts of uploads already in flight. Once it
     /// is spent, the build stops uploading and finishes without the remote, so
-    /// a server that is down costs about one timeout instead of one per
-    /// uploaded object. `0` keeps uploading however long it takes. Has no
-    /// effect on an `s3://` remote.
+    /// a remote that is down costs about one timeout instead of one per
+    /// uploaded object. `0` keeps uploading however long it takes. Applies to
+    /// cache servers, `s3://` remotes, and `oci://` remotes alike.
     #[usage(env = "MBX_HTTP_WRITE_STALL_BUDGET", default = "30s", ty = "duration")]
     write_stall_budget: String,
     /// How many times to retry a remote cache request after a transient failure.
@@ -762,6 +1091,15 @@ pub struct Config {
     pub incremental: bool,
     /// Seed private workspace incremental state from the first compilation; disabled by default.
     pub eager_incremental: bool,
+    /// Carry incremental state inside cached results. `None` follows CI
+    /// detection; see [`Config::shared_incremental_enabled`].
+    pub shared_incremental: Option<bool>,
+    /// Compile carried incremental state to fit any checkout path; disabled by
+    /// default.
+    pub shared_incremental_any_path: bool,
+    /// Read the compiler into memory in the background at the start of a
+    /// build. `None` follows CI detection; see [`Config::compiler_warm_enabled`].
+    pub compiler_warm: Option<bool>,
     /// Share compilations that read `OUT_DIR` between checkouts.
     ///
     /// Enabled by default. When the source scan finds `OUT_DIR`, rustc receives
@@ -786,6 +1124,13 @@ pub struct Config {
     /// filesystem without clone support it is the only alternative to writing
     /// every restored byte.
     pub restore_hardlink: bool,
+    /// SSH destinations of the machines that take compilations this one would
+    /// have to queue, in the order they are asked.
+    pub build_servers: Vec<String>,
+    /// Store fresh compiler outputs by hard link where the filesystem cannot
+    /// clone them. `None` follows CI detection; see
+    /// [`Config::store_hardlink_enabled`].
+    pub store_hardlink: Option<bool>,
     /// Remap the workspace root so rustc does not record the checkout a
     /// compilation ran in.
     ///
@@ -822,6 +1167,8 @@ pub struct Config {
     /// which the shim would otherwise delay until publication finished. The
     /// bytes are still captured for the cache entry and for verification.
     pub forward_compiler_notifications: bool,
+    /// Cache inside a project's own `rustc-wrapper` instead of deferring to it.
+    pub wrap_existing_wrapper: bool,
     pub remote: RemoteSettings,
     pub http: HttpSettings,
     pub gc: GcSettings,
@@ -879,8 +1226,13 @@ impl Config {
             verify_sample_rate: 0,
             incremental: false,
             eager_incremental: false,
+            shared_incremental: None,
+            shared_incremental_any_path: false,
+            compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            build_servers: Vec::new(),
+            store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
             events: false,
@@ -890,6 +1242,7 @@ impl Config {
             cc_store_path_specific: true,
             ar_determinism: "auto".into(),
             forward_compiler_notifications: true,
+            wrap_existing_wrapper: false,
             remote: Default::default(),
             http: Default::default(),
             gc: Default::default(),
@@ -916,6 +1269,11 @@ pub struct SchedulerSettings {
     pub reserve_cpus: u64,
     /// Independent memory budget; `None` leaves CPU-only scheduling.
     pub memory_bytes: Option<u64>,
+    /// Whether `memory_bytes` is the machine default rather than a configured
+    /// budget. A default always holds builds in a cgroup with a memory limit
+    /// to 85% of that limit; a configured budget that fits the limit applies
+    /// as configured.
+    pub memory_is_default: bool,
     /// Priority of this build's compilations against other builds.
     pub priority: SchedulerPriority,
     /// Whether `cargo test` and `cargo nextest` binaries take permits too.
@@ -949,6 +1307,7 @@ impl Default for SchedulerSettings {
             cpus: 1,
             reserve_cpus: 0,
             memory_bytes: None,
+            memory_is_default: false,
             priority: SchedulerPriority::Normal,
             tests: false,
             pressure: false,
@@ -992,7 +1351,7 @@ impl std::str::FromStr for SchedulerPriority {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RemoteSettings {
     pub url: Option<String>,
     pub namespace: Option<String>,
@@ -1003,8 +1362,54 @@ pub struct RemoteSettings {
     pub trust_writes: bool,
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
+    pub s3_anonymous: bool,
     pub s3_force_path_style: Option<bool>,
     pub s3_conditional_writes: S3ConditionalWrites,
+    pub s3_compression: S3Compression,
+    pub s3_compression_level: i32,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self {
+            url: None,
+            namespace: None,
+            token: None,
+            token_file: None,
+            oidc_audience: None,
+            mode: RemoteCacheMode::default(),
+            trust_writes: false,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_anonymous: false,
+            s3_force_path_style: None,
+            s3_conditional_writes: S3ConditionalWrites::default(),
+            s3_compression: S3Compression::default(),
+            s3_compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
+        }
+    }
+}
+
+impl RemoteSettings {
+    /// The URL's scheme, which picks the backend. Read from the parsed URL,
+    /// which lowercases it, so every reader agrees with how the client is built.
+    pub(crate) fn scheme(&self) -> Option<String> {
+        let url: url::Url = self.url.as_deref()?.trim().parse().ok()?;
+        Some(url.scheme().to_string())
+    }
+
+    /// The mode this build may use, after the write policy and what the remote
+    /// itself allows. `None` when that leaves nothing to do.
+    pub fn effective_mode(&self) -> Option<RemoteCacheMode> {
+        let mode = crate::policy::effective_remote_cache_mode(self.mode, self.trust_writes)?;
+        // With any other scheme the setting is a mistake, which building the
+        // client reports.
+        if !self.s3_anonymous || self.scheme().as_deref() != Some("s3") {
+            return Some(mode);
+        }
+        // Nothing can be published without credentials.
+        mode.reads().then_some(RemoteCacheMode::ReadOnly)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1031,14 +1436,26 @@ pub struct GcSettings {
     pub auto: bool,
     pub max_bytes: u64,
     pub interval: Duration,
+    /// Free space a store write must leave on the cache disk; `None` stores
+    /// regardless.
+    pub store_reserve: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct RetentionSettings {
     pub target_max_bytes: Option<u64>,
     pub target_max_age: Option<Duration>,
+    /// Builds of each executable collection keeps in a managed target;
+    /// `None` keeps all of them until `target_max_age`.
+    pub target_max_executable_builds: Option<usize>,
+    /// Whether collection removes units of dependency versions a managed
+    /// target's lockfile no longer lists ahead of `target_max_age`.
+    pub target_prune_outdated_dependencies: bool,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,
+    /// What a build server may keep of the inputs other machines send it;
+    /// `None` keeps them until they age out.
+    pub build_server_max_bytes: Option<u64>,
     pub events_max_age: Option<Duration>,
     pub events_max_sessions: Option<usize>,
     /// Age past which a compiler version's cached results are collected;
@@ -1050,6 +1467,27 @@ pub(crate) struct RetentionSettings {
     /// Free space below which a sweep collects past the budgets above;
     /// `None` never does.
     pub min_free: Option<MinFree>,
+    /// Free space the cache's disks may lose after a collection before the
+    /// next automatic sweep is brought forward; `None` waits for the interval.
+    pub max_growth_bytes: Option<u64>,
+}
+
+impl RetentionSettings {
+    /// What brings an automatic sweep forward of `gc.interval`.
+    pub(crate) fn sweep_triggers(&self) -> SweepTriggers {
+        SweepTriggers {
+            min_free: self.min_free,
+            max_growth_bytes: self.max_growth_bytes,
+        }
+    }
+
+    /// The units collection removes from a managed target ahead of their age.
+    pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
+        crate::target::EarlyRemoval {
+            max_executable_builds: self.target_max_executable_builds,
+            outdated_dependencies: self.target_prune_outdated_dependencies,
+        }
+    }
 }
 
 /// The free space `gc.min_free_size` asks a sweep to keep.
@@ -1064,10 +1502,24 @@ pub(crate) enum MinFree {
 impl MinFree {
     pub(crate) fn bytes(self, disk_total_bytes: u64) -> u64 {
         match self {
-            Self::ShareOfDisk => MIN_FREE.resolve(Some(disk_total_bytes)),
+            Self::ShareOfDisk => MIN_FREE
+                .resolve(Some(disk_total_bytes))
+                .min(disk_total_bytes / MIN_FREE_DISK_DIVISOR),
+            // A configured size stands whatever the disk holds: the user chose it.
             Self::Bytes(bytes) => bytes,
         }
     }
+}
+
+/// What brings an automatic sweep forward of `gc.interval`: the two disk
+/// measurements a build, and each of its compiler shims, checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SweepTriggers {
+    /// `gc.min_free_size`: a disk with less free space than this is short.
+    pub min_free: Option<MinFree>,
+    /// `gc.max_growth_size`: the free space the disks may lose after a
+    /// collection.
+    pub max_growth_bytes: Option<u64>,
 }
 
 /// The declared default of `events_max_size`.
@@ -1095,6 +1547,7 @@ pub(crate) struct CliSettings {
     pub plain_output: bool,
     /// Whether a churning crate may compile with its own incremental state.
     pub learned_incremental: bool,
+    pub baseline_primary_only: bool,
     pub _seed_incremental: bool,
     pub retired_seed_setting: bool,
     /// A retired global setting was present; only the CLI reports this notice.
@@ -1119,6 +1572,7 @@ impl Default for CliSettings {
             pretty_inspect: false,
             plain_output: false,
             learned_incremental: true,
+            baseline_primary_only: false,
             _seed_incremental: true,
             retired_seed_setting: false,
             removed_incremental_cap: false,
@@ -1218,8 +1672,11 @@ impl Default for RetentionSettings {
         Self {
             target_max_bytes: Some(TARGET_BUDGET.fallback),
             target_max_age: Some(DEFAULT_TARGET_MAX_AGE),
+            target_max_executable_builds: Some(DEFAULT_MAX_EXECUTABLE_BUILDS),
+            target_prune_outdated_dependencies: true,
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
+            build_server_max_bytes: Some(BUILD_SERVER_BUDGET.fallback),
             events_max_age: crate::store::SessionRetention::default().max_age,
             events_max_sessions: crate::store::SessionRetention::default().max_sessions,
             rustc_max_age: None,
@@ -1228,6 +1685,8 @@ impl Default for RetentionSettings {
             // Off, unlike the configured default: whether a disk is short
             // depends on the machine a test happens to run on.
             min_free: None,
+            // Off for the same reason: so does how much its disk has filled.
+            max_growth_bytes: None,
         }
     }
 }
@@ -1238,6 +1697,7 @@ impl Default for GcSettings {
             auto: true,
             max_bytes: STORE_BUDGET.fallback,
             interval: DEFAULT_GC_INTERVAL,
+            store_reserve: Some(DEFAULT_STORE_RESERVE),
         }
     }
 }
@@ -1289,7 +1749,8 @@ impl Config {
             env,
             file,
             crate::util::disk_total_bytes,
-            crate::util::memory_total_bytes,
+            crate::util::shared_pool_memory_bytes,
+            crate::util::shared_pool_cpus,
         )
     }
 
@@ -1298,6 +1759,7 @@ impl Config {
         file: Option<&FileLayer>,
         measure_disk: impl Fn(&Path) -> Option<u64>,
         measure_memory: impl Fn() -> Option<u64>,
+        measure_cpus: impl Fn() -> u64,
     ) -> Result<(Self, CliSettings)> {
         let mut layers = Layers::new().then(env);
         if let Some(file) = file {
@@ -1328,7 +1790,8 @@ impl Config {
             bail!("invalid configuration:\n{problems}");
         }
         let raw = RawConfig::read(&resolved)?;
-        let (config, mut settings) = Self::from_raw_measuring(raw, measure_disk, measure_memory)?;
+        let (config, mut settings) =
+            Self::from_raw_measuring(raw, measure_disk, measure_memory, measure_cpus)?;
         settings.removed_incremental_cap = removed_incremental_cap;
         settings.retired_seed_setting =
             resolved
@@ -1350,6 +1813,7 @@ impl Config {
         raw: RawConfig,
         measure_disk: impl Fn(&Path) -> Option<u64>,
         measure_memory: impl Fn() -> Option<u64>,
+        measure_cpus: impl Fn() -> u64,
     ) -> Result<(Self, CliSettings)> {
         let cache_dir = raw.cache_dir.or_else(default_cache_dir).ok_or_else(|| {
             eyre::eyre!(
@@ -1410,6 +1874,13 @@ impl Config {
             .map(parse_optional_byte_size)
             .transpose()
             .wrap_err(Invalid("gc.incremental_max_size"))?;
+        let build_server_budget = raw
+            .gc
+            .build_server_max_size
+            .as_deref()
+            .map(parse_optional_byte_size)
+            .transpose()
+            .wrap_err(Invalid("gc.build_server_max_size"))?;
         let total_budget = raw
             .gc
             .max_total_size
@@ -1428,6 +1899,9 @@ impl Config {
         let target_disk = (total_budget.is_none() && target_budget.is_none())
             .then(|| measure_disk(&target_root))
             .flatten();
+        let max_store_bytes = store_budget
+            .or(total_budget)
+            .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk));
         let retention = RetentionSettings {
             target_max_bytes: target_budget.unwrap_or_else(|| {
                 total_budget
@@ -1436,6 +1910,11 @@ impl Config {
             }),
             target_max_age: parse_optional_duration(&raw.target.max_age)
                 .wrap_err(Invalid("target.max_age"))?,
+            target_max_executable_builds: parse_max_executable_builds(
+                &raw.target.max_executable_builds,
+            )
+            .wrap_err(Invalid("target.max_executable_builds"))?,
+            target_prune_outdated_dependencies: raw.target.prune_outdated_dependencies,
             incremental_max_bytes: incremental_budget.unwrap_or_else(|| {
                 Some(total_budget.map_or_else(
                     || INCREMENTAL_BUDGET.resolve(store_disk),
@@ -1444,6 +1923,15 @@ impl Config {
             }),
             incremental_max_age: parse_optional_duration(&raw.gc.incremental_max_age)
                 .wrap_err(Invalid("gc.incremental_max_age"))?,
+            // Outside the combined budget, which measures no disk: with one
+            // set, this gets the unmeasured default.
+            build_server_max_bytes: build_server_budget.unwrap_or_else(|| {
+                let disk = match total_budget {
+                    Some(_) => None,
+                    None => store_disk.or_else(|| measure_disk(&cache_dir)),
+                };
+                Some(BUILD_SERVER_BUDGET.resolve(disk))
+            }),
             events_max_age: parse_optional_duration(&raw.gc.events_max_age)
                 .wrap_err(Invalid("gc.events_max_age"))?,
             events_max_sessions: if is_no_limit(&raw.gc.events_max_sessions) {
@@ -1471,6 +1959,12 @@ impl Config {
                     .wrap_err(Invalid("gc.min_free_size"))?
                     .map(MinFree::Bytes),
             },
+            max_growth_bytes: match raw.gc.max_growth_size.as_deref() {
+                None => Some(default_max_growth(max_store_bytes)),
+                Some(value) => {
+                    parse_optional_byte_size(value).wrap_err(Invalid("gc.max_growth_size"))?
+                }
+            },
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw
@@ -1478,6 +1972,18 @@ impl Config {
             .s3_conditional_writes
             .parse()
             .wrap_err(Invalid("remote.s3_conditional_writes"))?;
+        let s3_compression = raw
+            .remote
+            .s3_compression
+            .parse()
+            .wrap_err(Invalid("remote.s3_compression"))?;
+        let s3_compression_level = i32::try_from(raw.remote.s3_compression_level)
+            .ok()
+            .filter(|level| validate_s3_compression_level(*level).is_ok())
+            .ok_or_else(|| {
+                eyre::eyre!("expected {MIN_S3_COMPRESSION_LEVEL}–{MAX_S3_COMPRESSION_LEVEL}")
+                    .wrap_err(Invalid("remote.s3_compression_level"))
+            })?;
         let http = HttpSettings {
             timeout: parse_duration(&raw.http.timeout).wrap_err(Invalid("http.timeout"))?,
             download_timeout: parse_duration(&raw.http.download_timeout)
@@ -1490,10 +1996,10 @@ impl Config {
         };
         let gc = GcSettings {
             auto: raw.gc.auto,
-            max_bytes: store_budget
-                .or(total_budget)
-                .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk)),
+            max_bytes: max_store_bytes,
             interval: parse_duration(&raw.gc.interval).wrap_err(Invalid("gc.interval"))?,
+            store_reserve: parse_optional_byte_size(&raw.gc.store_reserve_size)
+                .wrap_err(Invalid("gc.store_reserve_size"))?,
         };
         let target = TargetSettings {
             views: raw.target.views,
@@ -1508,7 +2014,7 @@ impl Config {
                 .ok_or_else(|| {
                     eyre::eyre!("must be a positive count").wrap_err(Invalid("scheduler.cpus"))
                 })?,
-            None => std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
+            None => measure_cpus().max(1),
         };
         let scheduler_reserve_cpus = u64::try_from(raw.scheduler.reserve_cpus).map_err(|_| {
             eyre::eyre!("must be a non-negative count").wrap_err(Invalid("scheduler.reserve_cpus"))
@@ -1532,6 +2038,7 @@ impl Config {
             cpus: scheduler_cpus,
             reserve_cpus: scheduler_reserve_cpus,
             memory_bytes: scheduler_memory,
+            memory_is_default: raw.scheduler.memory.is_none(),
             priority: raw
                 .scheduler
                 .priority
@@ -1542,6 +2049,17 @@ impl Config {
             suspend: raw.scheduler.suspend,
             cgroup_root: raw.scheduler.cgroup_root,
         };
+        // Checked here rather than when a build picks its linker, so
+        // `mbx settings set` refuses a selector no build could use.
+        crate::managed_linker::validate_selector(&raw.linker.default)
+            .wrap_err(Invalid("linker.default"))?;
+        let linker_profiles = raw.linker.profiles.unwrap_or_default();
+        for (profile, selections) in &linker_profiles {
+            for (target, selection) in selections {
+                crate::managed_linker::validate_selector(selection)
+                    .wrap_err_with(|| format!("invalid linker.profiles.{profile}.{target}"))?;
+            }
+        }
         let config = Self {
             cache_dir,
             shims_dir,
@@ -1550,7 +2068,7 @@ impl Config {
             scheduler,
             linker: LinkerSettings {
                 default: raw.linker.default,
-                profiles: raw.linker.profiles.unwrap_or_default(),
+                profiles: linker_profiles,
             },
             stats_report: raw.stats_report,
             verify: raw.verify,
@@ -1562,8 +2080,19 @@ impl Config {
                 })?,
             incremental: raw.incremental,
             eager_incremental: raw.eager_incremental,
+            shared_incremental: raw.shared_incremental,
+            shared_incremental_any_path: raw.shared_incremental_any_path,
+            compiler_warm: raw.compiler_warm,
             share_out_dir: raw.share_out_dir,
             restore_hardlink: raw.restore_hardlink,
+            build_servers: raw
+                .build_servers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|server| server.trim().to_owned())
+                .filter(|server| !server.is_empty())
+                .collect(),
+            store_hardlink: raw.store_hardlink,
             share_workspace_root: raw.share_workspace_root,
             build_script_execution: raw.build_script_execution,
             events: raw.events,
@@ -1571,6 +2100,7 @@ impl Config {
             cc_store_path_specific: raw.cc_store_path_specific,
             ar_determinism: raw.ar_determinism,
             forward_compiler_notifications: raw.forward_compiler_notifications,
+            wrap_existing_wrapper: raw.wrap_existing_wrapper,
             remote: RemoteSettings {
                 url: raw.remote.url,
                 namespace: raw.remote.namespace,
@@ -1581,8 +2111,11 @@ impl Config {
                 trust_writes: raw.remote.trust_writes,
                 s3_endpoint: raw.remote.s3_endpoint,
                 s3_region: raw.remote.s3_region,
+                s3_anonymous: raw.remote.s3_anonymous,
                 s3_force_path_style: raw.remote.s3_force_path_style,
                 s3_conditional_writes,
+                s3_compression,
+                s3_compression_level,
             },
             http,
         };
@@ -1595,6 +2128,7 @@ impl Config {
                 pretty_inspect: raw.pretty_inspect,
                 plain_output: raw.display == "plain",
                 learned_incremental: raw._learned_incremental,
+                baseline_primary_only: raw.baseline_primary_only,
                 _seed_incremental: raw.seed_incremental,
                 retired_seed_setting: false,
                 removed_incremental_cap: false,
@@ -1697,6 +2231,7 @@ impl Config {
                                 .wrap_err_with(|| {
                                     format!("invalid {}.{setting}", path.display())
                                 })?;
+                            self.scheduler.memory_is_default = false;
                         }
                         "priority" if !environment_contains("MBX_SCHEDULER_PRIORITY") => {
                             let priority = value.as_str().ok_or_else(|| {
@@ -1726,13 +2261,16 @@ impl Config {
                 key,
                 "incremental"
                     | "eager_incremental"
+                    | "shared_incremental"
+                    | "shared_incremental_any_path"
                     | "share_out_dir"
                     | "share_workspace_root"
                     | "build_script_execution"
                     | "cc"
+                    | "wrap_existing_wrapper"
             ) {
                 bail!(
-                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, share_out_dir, share_workspace_root, build_script_execution, cc, linker, and scheduler are allowed",
+                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, shared_incremental, shared_incremental_any_path, share_out_dir, share_workspace_root, build_script_execution, cc, wrap_existing_wrapper, linker, and scheduler are allowed",
                     path.display()
                 );
             }
@@ -1746,6 +2284,15 @@ impl Config {
                 "eager_incremental" if !environment_contains("MBX_EAGER_INCREMENTAL") => {
                     self.eager_incremental = value;
                 }
+                // Verification still turns the mode off, whatever the file says.
+                "shared_incremental" if !environment_contains("MBX_SHARED_INCREMENTAL") => {
+                    self.shared_incremental = Some(value);
+                }
+                "shared_incremental_any_path"
+                    if !environment_contains("MBX_SHARED_INCREMENTAL_ANY_PATH") =>
+                {
+                    self.shared_incremental_any_path = value;
+                }
                 "share_out_dir" if !environment_contains("MBX_SHARE_OUT_DIR") => {
                     self.share_out_dir = value;
                 }
@@ -1758,16 +2305,52 @@ impl Config {
                 "cc" if !environment_contains("MBX_CC") => {
                     self.cc = value;
                 }
+                "wrap_existing_wrapper" if !environment_contains("MBX_WRAP_EXISTING_WRAPPER") => {
+                    self.wrap_existing_wrapper = value;
+                }
                 "incremental"
                 | "eager_incremental"
+                | "shared_incremental"
+                | "shared_incremental_any_path"
                 | "share_out_dir"
                 | "share_workspace_root"
                 | "build_script_execution"
-                | "cc" => {}
+                | "cc"
+                | "wrap_existing_wrapper" => {}
                 _ => unreachable!("workspace policy keys were validated above"),
             }
         }
         Ok(())
+    }
+
+    /// Whether builds carry incremental state inside cached results: as set,
+    /// or in CI when unset, and never while verifying.
+    pub fn shared_incremental_enabled(&self) -> bool {
+        self.shared_incremental_enabled_in(crate::policy::is_ci())
+    }
+
+    fn shared_incremental_enabled_in(&self, ci: bool) -> bool {
+        self.shared_incremental.unwrap_or(ci) && !self.verify
+    }
+
+    /// Whether builds read the compiler into memory in the background: as
+    /// set, or in CI when unset.
+    pub fn compiler_warm_enabled(&self) -> bool {
+        self.compiler_warm_enabled_in(crate::policy::is_ci())
+    }
+
+    fn compiler_warm_enabled_in(&self, ci: bool) -> bool {
+        self.compiler_warm.unwrap_or(ci)
+    }
+
+    /// Whether fresh compiler outputs are stored by hard link where they
+    /// cannot be cloned: as set, or in CI when unset.
+    pub fn store_hardlink_enabled(&self) -> bool {
+        self.store_hardlink_enabled_in(crate::policy::is_ci())
+    }
+
+    fn store_hardlink_enabled_in(&self, ci: bool) -> bool {
+        self.store_hardlink.unwrap_or(ci)
     }
 
     /// Where cached actions and blobs live.
@@ -1921,6 +2504,17 @@ fn checkout_patterns(entries: Option<&[String]>, home: Option<PathBuf>) -> Resul
         .collect()
 }
 
+fn parse_max_executable_builds(value: &str) -> Result<Option<usize>> {
+    if is_no_limit(value) {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<usize>()
+        .map(Some)
+        .wrap_err_with(|| format!("{value:?} is not a count of builds or \"none\""))
+}
+
 fn parse_optional_duration(value: &str) -> Result<Option<Duration>> {
     if is_no_limit(value) {
         return Ok(None);
@@ -2018,11 +2612,6 @@ fn repair_hint(origin: &usage_config::Origin, key: &str, unknown: bool) -> Optio
     }
 }
 
-/// The global configuration file, which `mbx settings` edits.
-pub(crate) fn config_file_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("mbx").join("config.toml"))
-}
-
 /// Every setting mbx declares.
 pub(crate) fn settings_registry() -> usage_config::Registry {
     RawConfig::SETTINGS_REGISTRY
@@ -2089,6 +2678,7 @@ mod tests {
         EmptyEnvironment,
         NonUnicodeEnvironment,
         NoEnvironmentWithFile,
+        XdgConfigFile,
         ValidEnvironment,
         Default,
     }
@@ -2100,6 +2690,7 @@ mod tests {
                 Self::EmptyEnvironment => "empty-environment",
                 Self::NonUnicodeEnvironment => "non-unicode-environment",
                 Self::NoEnvironmentWithFile => "no-environment-with-file",
+                Self::XdgConfigFile => "xdg-config-file",
                 Self::ValidEnvironment => "valid-environment",
                 Self::Default => "default",
             }
@@ -2150,7 +2741,7 @@ mod tests {
             std::fs::write(&path, contents).unwrap();
             FileLayer::at(path, FileScope::Global)
         });
-        Config::from_layers_measuring(&env, file.as_ref(), measure_disk, || Some(32 * GIB))
+        Config::from_layers_measuring(&env, file.as_ref(), measure_disk, || Some(32 * GIB), || 8)
     }
 
     /// Compare the two public cache-root resolution paths in a child process
@@ -2182,10 +2773,12 @@ mod tests {
         use std::os::unix::ffi::OsStringExt as _;
 
         let home = tempfile::tempdir().unwrap();
-        let config_home = if cfg!(target_os = "macos") {
-            home.path().join("Library/Application Support")
+        let use_xdg_config =
+            !cfg!(target_os = "macos") || matches!(case, CacheRootCase::XdgConfigFile);
+        let config_home = if use_xdg_config {
+            home.path().join("xdg config")
         } else {
-            home.path().join(".config")
+            home.path().join("Library/Application Support")
         };
         let platform_cache_home = if cfg!(target_os = "macos") {
             home.path().join("Library/Caches")
@@ -2207,7 +2800,7 @@ mod tests {
                 Some(file_cache.clone()),
                 Some(file_cache.clone()),
             ),
-            CacheRootCase::NoEnvironmentWithFile => {
+            CacheRootCase::NoEnvironmentWithFile | CacheRootCase::XdgConfigFile => {
                 (None, Some(file_cache.clone()), Some(file_cache.clone()))
             }
             CacheRootCase::ValidEnvironment => (
@@ -2246,14 +2839,14 @@ mod tests {
                 "--test-threads=1",
             ])
             .env(CACHE_ROOT_TEST_CASE, case.label())
-            .env("HOME", home.path());
+            .env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME");
 
-        if cfg!(target_os = "macos") {
-            // macOS dirs follow HOME rather than the XDG overrides.
-        } else {
-            command
-                .env("XDG_CONFIG_HOME", &config_home)
-                .env("XDG_CACHE_HOME", &platform_cache_home);
+        if use_xdg_config {
+            command.env("XDG_CONFIG_HOME", &config_home);
+        }
+        if !cfg!(target_os = "macos") {
+            command.env("XDG_CACHE_HOME", &platform_cache_home);
         }
         if let Some(environment) = environment {
             command.env("MBX_CACHE_DIR", environment);
@@ -2418,6 +3011,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn cache_root_uses_xdg_config_when_cache_environment_is_absent() {
+        assert_cache_root_resolvers_match(
+            "cache_root_uses_xdg_config_when_cache_environment_is_absent",
+            CacheRootCase::XdgConfigFile,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cache_root_uses_valid_environment_before_file_config() {
         assert_cache_root_resolvers_match(
             "cache_root_uses_valid_environment_before_file_config",
@@ -2537,6 +3139,11 @@ mod tests {
             config.remote.s3_conditional_writes,
             S3ConditionalWrites::Auto
         );
+        assert_eq!(config.remote.s3_compression, S3Compression::None);
+        assert_eq!(
+            config.remote.s3_compression_level,
+            DEFAULT_S3_COMPRESSION_LEVEL
+        );
         assert_eq!(config.http.timeout, DEFAULT_HTTP_TIMEOUT);
         assert_eq!(config.http.download_timeout, DEFAULT_HTTP_DOWNLOAD_TIMEOUT);
         assert_eq!(config.http.retries, DEFAULT_HTTP_RETRIES);
@@ -2571,6 +3178,11 @@ mod tests {
             "a combined budget stays opt-in"
         );
         assert_eq!(retention.min_free, Some(MinFree::ShareOfDisk));
+        assert_eq!(
+            retention.max_growth_bytes,
+            Some(5 * GIB),
+            "a tenth of the 20GiB store budget is under the floor"
+        );
     }
 
     #[test]
@@ -2580,6 +3192,33 @@ mod tests {
         assert_eq!(share.bytes(256 * GIB), 25 * GIB);
         assert_eq!(share.bytes(4_096 * GIB), 50 * GIB, "the ceiling");
         assert_eq!(MinFree::Bytes(GIB).bytes(4_096 * GIB), GIB);
+    }
+
+    #[test]
+    fn the_default_free_space_minimum_fits_a_disk_smaller_than_its_floor() {
+        let share = MinFree::ShareOfDisk;
+        assert_eq!(
+            share.bytes(4 * GIB),
+            GIB,
+            "a 4 GiB cache volume can never have 5 GiB free"
+        );
+        assert_eq!(share.bytes(16 * GIB), 4 * GIB);
+        assert_eq!(
+            share.bytes(20 * GIB),
+            5 * GIB,
+            "the floor stands from 20 GiB up"
+        );
+        for total in [1, 4_096, GIB, 4 * GIB, 5 * GIB, 6 * GIB, 19 * GIB] {
+            assert!(
+                share.bytes(total) < total,
+                "a {total}-byte disk must be able to meet its own minimum"
+            );
+        }
+        assert_eq!(
+            MinFree::Bytes(5 * GIB).bytes(4 * GIB),
+            5 * GIB,
+            "a configured size stands"
+        );
     }
 
     #[test]
@@ -2593,6 +3232,105 @@ mod tests {
         let error = configured_retention(None, &[("MBX_GC_MIN_FREE_SIZE", "lots")]).unwrap_err();
         assert!(
             format!("{error:#}").contains("gc.min_free_size"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_growth_limit_follows_the_store_budget_and_can_be_set_or_turned_off() {
+        assert_eq!(default_max_growth(300 * GIB), 30 * GIB);
+        assert_eq!(default_max_growth(50 * GIB), 5 * GIB);
+        assert_eq!(default_max_growth(GIB), 5 * GIB, "the floor");
+
+        let (config, retention) =
+            configured_retention(None, &[("MBX_GC_MAX_SIZE", "300GiB")]).unwrap();
+        assert_eq!(config.gc.max_bytes, 300 * GIB);
+        assert_eq!(retention.max_growth_bytes, Some(30 * GIB));
+        // A combined budget is the store's when the store has none of its own.
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_total_size = \"100GiB\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(10 * GIB));
+
+        let (_, retention) = configured_retention(
+            None,
+            &[
+                ("MBX_GC_MAX_SIZE", "300GiB"),
+                ("MBX_GC_MAX_GROWTH_SIZE", "8GiB"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(8 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_growth_size = \"2GiB\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(2 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_growth_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, None);
+        let (_, retention) =
+            configured_retention(None, &[("MBX_GC_MAX_GROWTH_SIZE", "none")]).unwrap();
+        assert_eq!(retention.max_growth_bytes, None);
+        // The free-space minimum is a separate setting.
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmin_free_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(5 * GIB));
+
+        let error = configured_retention(None, &[("MBX_GC_MAX_GROWTH_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.max_growth_size"),
+            "{error:#}"
+        );
+        assert_eq!(
+            retention.sweep_triggers(),
+            SweepTriggers {
+                min_free: None,
+                max_growth_bytes: Some(5 * GIB),
+            }
+        );
+    }
+
+    #[test]
+    fn the_store_reserve_defaults_to_two_gib_and_can_be_set_or_turned_off() {
+        let (config, _) = configured_retention(None, &[]).unwrap();
+        assert_eq!(config.gc.store_reserve, Some(2 * GIB));
+        let (config, _) =
+            configured_retention(None, &[("MBX_GC_STORE_RESERVE_SIZE", "512MiB")]).unwrap();
+        assert_eq!(config.gc.store_reserve, Some(512 * 1024 * 1024));
+        let (config, _) =
+            configured_retention(Some("[gc]\nstore_reserve_size = \"none\""), &[]).unwrap();
+        assert_eq!(config.gc.store_reserve, None);
+        // The sweep's free-space minimum is a separate setting.
+        let (config, _) = configured_retention(None, &[("MBX_GC_MIN_FREE_SIZE", "8GiB")]).unwrap();
+        assert_eq!(config.gc.store_reserve, Some(2 * GIB));
+        let error =
+            configured_retention(None, &[("MBX_GC_STORE_RESERVE_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.store_reserve_size"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_build_server_budget_scales_with_the_cache_disk_and_can_be_set_or_turned_off() {
+        let (_, retention) = configured_retention(None, &[]).unwrap();
+        assert_eq!(
+            retention.build_server_max_bytes,
+            Some(20 * GIB),
+            "5% of a 400GiB disk"
+        );
+        for (disk, budget) in [(40 * GIB, 5 * GIB), (1800 * GIB, 50 * GIB)] {
+            let (_, settings) = configured_measuring(None, &[], |_| Some(disk)).unwrap();
+            assert_eq!(settings.retention.build_server_max_bytes, Some(budget));
+        }
+        let (_, retention) =
+            configured_retention(None, &[("MBX_GC_BUILD_SERVER_MAX_SIZE", "8GiB")]).unwrap();
+        assert_eq!(retention.build_server_max_bytes, Some(8 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nbuild_server_max_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.build_server_max_bytes, None);
+        let error =
+            configured_retention(None, &[("MBX_GC_BUILD_SERVER_MAX_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.build_server_max_size"),
             "{error:#}"
         );
     }
@@ -2859,6 +3597,11 @@ mod tests {
             assert_eq!(settings.retention.max_total_bytes, Some(total));
             assert_eq!(settings.retention.target_max_bytes, None);
             assert_eq!(settings.retention.incremental_max_bytes, Some(incremental));
+            assert_eq!(
+                settings.retention.build_server_max_bytes,
+                Some(BUILD_SERVER_BUDGET.fallback),
+                "build-server inputs are outside the total"
+            );
             assert_eq!(settings.retention.min_free, Some(MinFree::ShareOfDisk));
             assert_eq!(
                 settings.retention.target_max_age,
@@ -3057,6 +3800,102 @@ incremental_max_size = "none"
         assert!(!config.eager_incremental);
     }
 
+    #[test]
+    fn shared_incremental_follows_ci_unless_set_and_is_off_while_verifying() {
+        let unset = configured(None, &[]).unwrap();
+        assert!(unset.shared_incremental_enabled_in(true));
+        assert!(!unset.shared_incremental_enabled_in(false));
+        for value in ["1", "true"] {
+            let config = configured(None, &[("MBX_SHARED_INCREMENTAL", value)]).unwrap();
+            assert!(config.shared_incremental_enabled_in(false), "{value}");
+        }
+        for value in ["0", "false"] {
+            let config = configured(None, &[("MBX_SHARED_INCREMENTAL", value)]).unwrap();
+            assert!(!config.shared_incremental_enabled_in(true), "{value}");
+        }
+        let file = configured(Some("shared_incremental = false"), &[]).unwrap();
+        assert!(!file.shared_incremental_enabled_in(true));
+        let verifying = configured(
+            None,
+            &[("MBX_SHARED_INCREMENTAL", "1"), ("MBX_VERIFY", "1")],
+        )
+        .unwrap();
+        assert!(!verifying.shared_incremental_enabled_in(true));
+
+        // A workspace file can set it, the environment wins, and verifying
+        // still turns it off.
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(".mbx.toml"),
+            "shared_incremental = true",
+        )
+        .unwrap();
+        let mut config = configured(None, &[]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap();
+        assert!(config.shared_incremental_enabled_in(false));
+        let mut config = configured(None, &[("MBX_SHARED_INCREMENTAL", "0")]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |name| name == "MBX_SHARED_INCREMENTAL")
+            .unwrap();
+        assert!(!config.shared_incremental_enabled_in(true));
+        let mut config = configured(None, &[("MBX_VERIFY", "1")]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap();
+        assert!(!config.shared_incremental_enabled_in(true));
+    }
+
+    #[test]
+    fn compiler_warm_follows_ci_unless_set() {
+        let unset = configured(None, &[]).unwrap();
+        assert!(unset.compiler_warm_enabled_in(true));
+        assert!(!unset.compiler_warm_enabled_in(false));
+        for value in ["1", "true"] {
+            let config = configured(None, &[("MBX_COMPILER_WARM", value)]).unwrap();
+            assert!(config.compiler_warm_enabled_in(false), "{value}");
+        }
+        for value in ["0", "false"] {
+            let config = configured(None, &[("MBX_COMPILER_WARM", value)]).unwrap();
+            assert!(!config.compiler_warm_enabled_in(true), "{value}");
+        }
+        let file = configured(Some("compiler_warm = false"), &[]).unwrap();
+        assert!(!file.compiler_warm_enabled_in(true));
+        let file = configured(Some("compiler_warm = true"), &[]).unwrap();
+        assert!(file.compiler_warm_enabled_in(false));
+
+        // A machine setting, not a workspace one: a checked-in `.mbx.toml`
+        // cannot set it.
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(".mbx.toml"), "compiler_warm = true").unwrap();
+        let mut config = configured(None, &[]).unwrap();
+        assert!(
+            config
+                .apply_workspace_policy_with(directory.path(), |_| false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn store_hardlink_follows_ci_unless_set() {
+        let unset = configured(None, &[]).unwrap();
+        assert!(unset.store_hardlink_enabled_in(true));
+        assert!(!unset.store_hardlink_enabled_in(false));
+        for value in ["1", "true"] {
+            let config = configured(None, &[("MBX_STORE_HARDLINK", value)]).unwrap();
+            assert!(config.store_hardlink_enabled_in(false), "{value}");
+        }
+        for value in ["0", "false"] {
+            let config = configured(None, &[("MBX_STORE_HARDLINK", value)]).unwrap();
+            assert!(!config.store_hardlink_enabled_in(true), "{value}");
+        }
+        let file = configured(Some("store_hardlink = false"), &[]).unwrap();
+        assert!(!file.store_hardlink_enabled_in(true));
+        let file = configured(Some("store_hardlink = true"), &[]).unwrap();
+        assert!(file.store_hardlink_enabled_in(false));
+    }
+
     /// Retired values still parse so existing configuration remains valid.
     #[test]
     fn retired_seed_incremental_accepts_config_and_environment() {
@@ -3196,6 +4035,43 @@ incremental_max_size = "none"
     }
 
     #[test]
+    fn a_workspace_may_opt_in_to_caching_inside_its_own_wrapper() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(".mbx.toml"),
+            "wrap_existing_wrapper = true\n",
+        )
+        .unwrap();
+
+        let mut config = configured(None, &[]).unwrap();
+        assert!(!config.wrap_existing_wrapper);
+        config
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap();
+        assert!(config.wrap_existing_wrapper);
+
+        // The environment variable wins, whatever the file says.
+        let mut config = configured(None, &[]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |name| {
+                name == "MBX_WRAP_EXISTING_WRAPPER"
+            })
+            .unwrap();
+        assert!(!config.wrap_existing_wrapper);
+
+        std::fs::write(
+            directory.path().join(".mbx.toml"),
+            "wrap_existing_wrapper = \"yes\"\n",
+        )
+        .unwrap();
+        let error = configured(None, &[])
+            .unwrap()
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap_err();
+        assert!(error.to_string().contains("must be a boolean"));
+    }
+
+    #[test]
     fn linkers_are_selected_by_profile_and_target() {
         let file = r#"
 [linker]
@@ -3232,6 +4108,26 @@ default = "rust-lld"
             Some("wild@0.10.0".into()),
             "Cargo's debug profile inherits dev"
         );
+    }
+
+    #[test]
+    fn linker_selectors_are_checked_when_the_configuration_loads() {
+        let refused = |file| format!("{:#}", configured(Some(file), &[]).unwrap_err());
+        assert_eq!(
+            refused("[linker]\ndefault = \"__invalid__\""),
+            "invalid linker.default: unknown linker selector `__invalid__`; use system, rust-lld, path:<executable>, or mold|wild@<version>"
+        );
+        assert_eq!(
+            refused("[linker]\ndefault = \"mold@latest\""),
+            "invalid linker.default: managed linker `mold` must name an exact version"
+        );
+        assert_eq!(
+            refused("[linker.profiles.release]\nx86_64-unknown-linux-gnu = \"mold\""),
+            "invalid linker.profiles.release.x86_64-unknown-linux-gnu: unknown linker selector `mold`; use system, rust-lld, path:<executable>, or mold|wild@<version>"
+        );
+        // The global file belongs to the user, so it may name an executable.
+        let config = configured(Some("[linker]\ndefault = \"path:/opt/bin/ld\""), &[]).unwrap();
+        assert_eq!(config.linker.default, "path:/opt/bin/ld");
     }
 
     #[test]
@@ -3341,6 +4237,7 @@ default = "rust-lld"
         )
         .unwrap();
         let mut config = configured(None, &[("MBX_SCHEDULER", "false")]).unwrap();
+        assert!(config.scheduler.memory_is_default);
 
         config
             .apply_workspace_policy_with(directory.path(), |name| name == "MBX_SCHEDULER")
@@ -3351,6 +4248,7 @@ default = "rust-lld"
         assert_eq!(config.scheduler.reserve_cpus, 2);
         assert_eq!(config.scheduler.permits(), 6);
         assert_eq!(config.scheduler.memory_bytes, Some(6 * GIB));
+        assert!(!config.scheduler.memory_is_default);
         assert_eq!(config.scheduler.priority, SchedulerPriority::Low);
         assert!(config.scheduler.tests);
     }
@@ -3486,6 +4384,71 @@ default = "rust-lld"
     }
 
     #[test]
+    fn an_anonymous_s3_remote_is_read_only_even_where_writes_are_trusted() {
+        for (mode, effective) in [
+            ("read-write", Some(RemoteCacheMode::ReadOnly)),
+            ("read-only", Some(RemoteCacheMode::ReadOnly)),
+            ("write-only", None),
+        ] {
+            let config = configured(
+                None,
+                &[
+                    ("MBX_REMOTE_URL", "s3://cache-bucket"),
+                    ("MBX_REMOTE_MODE", mode),
+                    ("MBX_REMOTE_TRUST_WRITES", "true"),
+                    ("MBX_REMOTE_S3_ANONYMOUS", "true"),
+                ],
+            )
+            .unwrap();
+            assert_eq!(config.remote.effective_mode(), effective, "{mode}");
+        }
+
+        let trusted = configured(None, &[("MBX_REMOTE_TRUST_WRITES", "true")]).unwrap();
+        assert!(!trusted.remote.s3_anonymous);
+        assert_eq!(
+            trusted.remote.effective_mode(),
+            Some(RemoteCacheMode::ReadWrite)
+        );
+    }
+
+    #[test]
+    fn s3_compression_settings_parse_and_validate() {
+        let config = configured(
+            Some("[remote]\ns3_compression = \"zstd\"\ns3_compression_level = 6\n"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(config.remote.s3_compression, S3Compression::Zstd);
+        assert_eq!(config.remote.s3_compression_level, 6);
+
+        let env_config = configured(
+            Some("[remote]\ns3_compression = \"none\"\ns3_compression_level = 1\n"),
+            &[
+                ("MBX_REMOTE_S3_COMPRESSION", "zstd"),
+                ("MBX_REMOTE_S3_COMPRESSION_LEVEL", "19"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(env_config.remote.s3_compression, S3Compression::Zstd);
+        assert_eq!(env_config.remote.s3_compression_level, 19);
+
+        let bad_mode = configured(Some("[remote]\ns3_compression = \"gzip\"\n"), &[]).unwrap_err();
+        assert!(
+            format!("{bad_mode:#}").contains("s3_compression"),
+            "{bad_mode:#}"
+        );
+
+        for bad_level in ["0", "-1", "23"] {
+            let err =
+                configured(None, &[("MBX_REMOTE_S3_COMPRESSION_LEVEL", bad_level)]).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<Invalid>().map(|invalid| invalid.0),
+                Some("remote.s3_compression_level")
+            );
+        }
+    }
+
+    #[test]
     fn retired_setting_does_not_hide_an_invalid_values_repair_hint() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
@@ -3590,10 +4553,7 @@ default = "rust-lld"
     fn the_scheduler_defaults_on_with_most_of_the_measured_memory() {
         let config = configured(None, &[]).unwrap();
         assert!(config.scheduler.enabled);
-        assert_eq!(
-            config.scheduler.cpus,
-            std::thread::available_parallelism().unwrap().get() as u64
-        );
+        assert_eq!(config.scheduler.cpus, 8);
         // 85% of the 32GiB the test harness reports.
         assert_eq!(
             config.scheduler.memory_bytes,
@@ -3653,6 +4613,35 @@ default = "rust-lld"
     }
 
     #[test]
+    fn machine_defaults_do_not_use_the_process_cpu_budget() {
+        let env = EnvLayer::new([] as [(String, String); 0]);
+        let machine_cpus = std::thread::available_parallelism().unwrap().get() as u64 + 17;
+        let (config, _) = Config::from_layers_measuring(
+            &env,
+            None,
+            |_| None,
+            || Some(128 * GIB),
+            || machine_cpus,
+        )
+        .unwrap();
+        assert_eq!(config.scheduler.cpus, machine_cpus);
+        assert_eq!(config.scheduler.memory_bytes, Some(128 * GIB / 100 * 85));
+        assert!(config.scheduler.memory_is_default);
+
+        let env = EnvLayer::new([("MBX_SCHEDULER_MEMORY".to_string(), "24GiB".to_string())]);
+        let (config, _) = Config::from_layers_measuring(
+            &env,
+            None,
+            |_| None,
+            || Some(128 * GIB),
+            || machine_cpus,
+        )
+        .unwrap();
+        assert_eq!(config.scheduler.memory_bytes, Some(24 * GIB));
+        assert!(!config.scheduler.memory_is_default);
+    }
+
+    #[test]
     fn a_disabled_scheduler_needs_no_memory_measurement() {
         let env = EnvLayer::new([("MBX_SCHEDULER".to_string(), "false".to_string())]);
         let (config, _) = Config::from_layers_measuring(
@@ -3660,6 +4649,7 @@ default = "rust-lld"
             None,
             |_| None,
             || panic!("a disabled scheduler must not probe memory"),
+            || 8,
         )
         .unwrap();
         assert!(!config.scheduler.enabled);
@@ -3671,6 +4661,8 @@ default = "rust-lld"
         assert!(spec.contains(r#"file "<config directory>/mbx/config.toml""#));
         assert!(spec.contains(r#"env "MBX_GC_MAX_SIZE""#));
         assert!(spec.contains(r#"prop "gc.max_size""#));
+        assert!(spec.contains(r#"env "MBX_GC_MAX_GROWTH_SIZE""#));
+        assert!(spec.contains("10% of `gc.max_size`, at least 5 GiB"));
         assert!(spec.contains(r#"prop "target.max_size""#));
         assert!(spec.contains(r#"env "MBX_TARGET_MAX_AGE""#));
         assert!(spec.contains(r#"default="30d""#));
@@ -3683,6 +4675,24 @@ default = "rust-lld"
         // The declared log default is the filter the logger actually installs.
         assert!(spec.contains(&format!(r#"default="{}""#, crate::logging::DEFAULT_FILTER)));
     }
+    #[test]
+    fn executable_build_limit_parses_defaults_files_and_environment() {
+        let (_, retention) = configured_retention(None, &[]).unwrap();
+        assert_eq!(retention.target_max_executable_builds, Some(1));
+        let (_, retention) =
+            configured_retention(Some("[target]\nmax_executable_builds = 3"), &[]).unwrap();
+        assert_eq!(retention.target_max_executable_builds, Some(3));
+        let (_, retention) = configured_retention(
+            Some("[target]\nmax_executable_builds = 3"),
+            &[("MBX_TARGET_MAX_EXECUTABLE_BUILDS", "none")],
+        )
+        .unwrap();
+        assert_eq!(retention.target_max_executable_builds, None);
+        assert!(
+            configured_retention(None, &[("MBX_TARGET_MAX_EXECUTABLE_BUILDS", "some")]).is_err()
+        );
+    }
+
     #[test]
     fn session_retention_settings_parse_defaults_files_and_environment() {
         let (_, retention) = configured_retention(None, &[]).unwrap();

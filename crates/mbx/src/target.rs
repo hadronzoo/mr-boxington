@@ -29,14 +29,18 @@
 //! without waiting, before they move a directory aside, so a view in use is
 //! never removed. The file sits beside the directory for the same reason as
 //! the record, and because Windows refuses to rename a directory while a file
-//! inside it is open. It is never deleted: a command may have opened it but
-//! not yet locked it, and unlinking it then would let that command lock a file
-//! nobody else can find. Cargo's own `.cargo-lock` and the record refresh at
+//! inside it is open. Unlinking it while a command has opened it but not yet
+//! locked it would let that command lock a file nobody else can find, so every
+//! command holds `<root>/v1/.coordination` shared from before it opens a lock
+//! file until it has locked it. Collection removes the lock file of a view
+//! whose directory and record are both gone only while holding that file
+//! exclusively, and only after taking the lock file itself exclusively
+//! (`prune_unused_locks`). Cargo's own `.cargo-lock` and the record refresh at
 //! placement still count as in use, for a build that runs Cargo directly
 //! through the `target` link and so takes no lease. A program started from
 //! `target/` by hand takes none either; a budget collection finds it by
 //! asking the operating system which processes run, map or hold open files
-//! inside a view (see [`crate::target_processes`]). A collection also keeps the
+//! inside a view (see `crate::target_processes`). A collection also keeps the
 //! view that a `target` link in its own working directory names, because a
 //! build step that collects and then builds holds no lease between the two.
 
@@ -77,6 +81,17 @@ struct ViewRecord {
     version: u8,
     workspace_root: PathBuf,
     updated_secs: u64,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
+}
+
+impl ViewRecord {
+    /// Whether the checkout is still on disk, or may be on a volume that is
+    /// not mounted now.
+    fn checkout_is_live(&self, root: &Path) -> bool {
+        crate::store::recorded_checkout_is_live(root, &self.workspace_root, self.volume.as_deref())
+    }
 }
 
 /// Checkouts whose managed targets collection treats apart from the rest:
@@ -105,18 +120,29 @@ pub(crate) enum Standing {
 
 impl Precedence {
     pub(crate) fn standing(&self, workspace_root: &Path) -> Standing {
+        self.standing_among(&[workspace_root])
+    }
+
+    /// Where a checkout known by several spellings stands: the deepest keep
+    /// and the deepest evict entry across all of them, compared once, so the
+    /// answer does not depend on which spelling still resolves.
+    pub(crate) fn standing_among(&self, spellings: &[&Path]) -> Standing {
         if self.keep.is_empty() && self.evict_first.is_empty() {
             return Standing::Normal;
         }
         // Recorded as the build found it, which may be through a symlink the
         // configured entry was written without, or the other way round.
-        let resolved = std::fs::canonicalize(workspace_root).ok();
+        let resolved: Vec<PathBuf> = spellings
+            .iter()
+            .filter_map(|spelling| std::fs::canonicalize(spelling).ok())
+            .collect();
         let deepest = |entries: &[PathBuf]| {
-            deepest_match(entries, workspace_root).max(
-                resolved
-                    .as_deref()
-                    .and_then(|resolved| deepest_match(entries, resolved)),
-            )
+            spellings
+                .iter()
+                .copied()
+                .chain(resolved.iter().map(PathBuf::as_path))
+                .filter_map(|spelling| deepest_match(entries, spelling))
+                .max()
         };
         let keep = deepest(&self.keep);
         let evict = deepest(&self.evict_first);
@@ -189,8 +215,8 @@ pub(crate) struct CollectionOutcome {
     /// Selected for removal, then found in use by a running command, or
     /// claimed by a build that started after the selection was made.
     pub kept_active_views: u64,
-    /// Units no build had used for the age limit, removed from target
-    /// directories that were kept.
+    /// Units no build will use again, and crates' incremental state left
+    /// behind, removed from target directories that were kept.
     pub removed_units: u64,
     /// Logical bytes of those units, not counted in `removed_bytes`, plus any
     /// an interrupted collection had already moved aside. The latter adds
@@ -311,12 +337,32 @@ impl ViewLease {
     /// These reservations keep commands from using outputs while they are
     /// being moved, restored, or removed.
     pub(crate) fn acquire(root: &Path, workspace_root: &Path) -> Result<Self> {
-        let path = view_lock_path(&view_dir(root, workspace_root));
-        let file =
-            open_view_lock(&path).wrap_err_with(|| format!("could not open {}", path.display()))?;
-        file.lock_shared()
-            .wrap_err_with(|| format!("could not lock {}", path.display()))?;
+        Self::share(&view_lock_path(&view_dir(root, workspace_root)))
+    }
+
+    /// Take a shared lock on the lock file at `path`, waiting for it.
+    pub(crate) fn share(path: &Path) -> Result<Self> {
+        let opened = open_gated_lock(path, true)
+            .wrap_err_with(|| format!("could not open {}", path.display()))?
+            .expect("waited for the gate");
+        let locked = opened
+            .file
+            .lock_shared()
+            .wrap_err_with(|| format!("could not lock {}", path.display()));
+        let file = opened.finish();
+        locked?;
         Ok(Self { _file: file })
+    }
+
+    /// Whether the lock file this lease holds is still the one at `path`,
+    /// and not one removed from there since it was opened.
+    #[cfg(unix)]
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        match (self._file.metadata(), std::fs::metadata(path)) {
+            (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+            _ => false,
+        }
     }
 }
 
@@ -353,20 +399,158 @@ fn view_lock_path(directory: &Path) -> PathBuf {
     directory.with_extension("lock")
 }
 
+/// Name of the file that coordinates opening lock files with removing them.
+/// It has no extension, so nothing listing `.lock` files mistakes it for one.
+const COORDINATION: &str = ".coordination";
+
+/// A lock file opened for use, with the coordination lock held shared until
+/// the lease on it has been taken (or given up on).
+struct OpenedLock {
+    file: std::fs::File,
+    /// Absent when the coordination file could not be had; see
+    /// [`open_gated_lock`].
+    gate: Option<std::fs::File>,
+}
+
+impl OpenedLock {
+    /// The lock file, once the caller has locked it or failed to.
+    fn finish(self) -> std::fs::File {
+        if let Some(gate) = &self.gate {
+            let _ = gate.unlock();
+        }
+        self.file
+    }
+}
+
 /// Open a view's lock file, creating it and its parent when missing.
+///
+/// Holds the directory's coordination file shared while it does, and hands it
+/// back for the caller to release once its lock is taken: collection removes
+/// an unused lock file only with that file held exclusively, so a file opened
+/// here is never unlinked before it is locked.
 ///
 /// Never truncated: the file holds nothing, and on Windows a write to a file
 /// another process has locked fails.
-fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
+fn open_gated_lock(path: &Path, wait: bool) -> std::io::Result<Option<OpenedLock>> {
+    let parent = path.parent();
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::OpenOptions::new()
+    // A directory this process cannot create the coordination file in is one
+    // it cannot create a lock file in either, so a lock opened without the
+    // gate is one whose directory no other process can have gated for it. An
+    // existing coordination file is used even when it can only be read, and one
+    // that cannot be opened at all fails the open.
+    let gate_path = parent.unwrap_or(Path::new(".")).join(COORDINATION);
+    let gate = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)
+        .open(&gate_path)
+        // One this process may read but not write still takes a lock.
+        .or_else(|_| std::fs::File::open(&gate_path));
+    let gate = match gate {
+        Ok(gate) => Some(gate),
+        // A coordination file that exists and cannot be opened may still be
+        // taken by a collector that can, so no lock is opened without it.
+        Err(error) if std::fs::symlink_metadata(&gate_path).is_ok() => return Err(error),
+        Err(_) => None,
+    };
+    if let Some(gate) = &gate {
+        if wait {
+            gate.lock_shared()?;
+        } else {
+            match gate.try_lock_shared() {
+                Ok(()) => {}
+                // A sweep is removing lock files. A caller that does not wait
+                // for the view does not wait for that either.
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    Ok(Some(OpenedLock { file, gate }))
+}
+
+/// [`open_gated_lock`] for a caller that does not lock the file: the gate is
+/// let go at once.
+#[cfg(test)]
+fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    open_gated_lock(path, true).map(|opened| opened.expect("waited for").finish())
+}
+
+/// Remove the lock files of managed targets that no longer exist.
+///
+/// A lock file is unused when neither the view directory nor its record is
+/// there. Each is removed with the coordination file held exclusively and the
+/// lock file itself taken exclusively, both without waiting: anything else
+/// holding either, or an error, leaves the file for the next sweep.
+pub(crate) fn prune_unused_locks(root: &Path) {
+    let directory = views_root(root);
+    let Ok(listing) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    let candidates: Vec<PathBuf> = listing
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "lock"))
+        .filter(|path| view_is_absent(path))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(gate) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(COORDINATION))
+    else {
+        return;
+    };
+    if gate.try_lock().is_err() {
+        return;
+    }
+    for path in candidates {
+        // Judged again now that no command can be opening a lock file.
+        if !view_is_absent(&path) {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        // Closed before the unlink: Windows may not remove an open file.
+        let _ = file.unlock();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = gate.unlock();
+}
+
+/// Whether the view a lock file belongs to has neither directory nor record.
+fn view_is_absent(lock: &Path) -> bool {
+    let view = lock.with_extension("");
+    matches!(
+        std::fs::symlink_metadata(&view),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && matches!(
+        std::fs::symlink_metadata(lock.with_extension("json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Take a view's lease exclusively, without waiting.
@@ -375,9 +559,16 @@ fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
 /// command is using the view, or that the lock could not be taken for another
 /// reason; either way the view must be left alone.
 fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
-    let path = view_lock_path(directory);
-    let file = match open_view_lock(&path) {
-        Ok(file) => file,
+    try_reserve_lock(&view_lock_path(directory), directory)
+}
+
+/// [`try_reserve_view`] for the lease of `directory` kept in the lock file at
+/// `path`.
+pub(crate) fn try_reserve_lock(path: &Path, directory: &Path) -> Option<ViewLease> {
+    let opened = match open_gated_lock(path, false) {
+        Ok(Some(opened)) => opened,
+        // A sweep is pruning lock files; the view is left alone this time.
+        Ok(None) => return None,
         Err(error) => {
             log::warn!(
                 "could not tell whether {} is in use: {error}",
@@ -386,7 +577,9 @@ fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
             return None;
         }
     };
-    match file.try_lock() {
+    let locked = opened.file.try_lock();
+    let file = opened.finish();
+    match locked {
         Ok(()) => Some(ViewLease { _file: file }),
         Err(std::fs::TryLockError::WouldBlock) => None,
         Err(std::fs::TryLockError::Error(error)) => {
@@ -406,10 +599,15 @@ fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
 /// at once. A lock that cannot be checked counts as held, as it does for
 /// [`try_reserve_view`], so the preview says what a real run would do.
 fn view_in_use(directory: &Path) -> bool {
+    lock_in_use(&view_lock_path(directory))
+}
+
+/// [`view_in_use`] for the lease kept in the lock file at `path`.
+pub(crate) fn lock_in_use(path: &Path) -> bool {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(view_lock_path(directory))
+        .open(path)
     {
         Ok(file) => file,
         Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
@@ -429,6 +627,43 @@ fn retire_view(directory: &Path) -> std::io::Result<PathBuf> {
     Ok(aside)
 }
 
+// Try to keep a usable target path, but never sacrifice reclamation when
+// replacement allocation fails: the next mbx build can recreate the directory.
+fn retire_with_placeholder(
+    directory: &Path,
+    placeholder: bool,
+    create: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let aside = retire_view(directory)?;
+    if placeholder
+        && let Err(error) = create(directory)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        log::warn!(
+            "could not create target placeholder {}: {error}; continuing collection and retrying once the old outputs are gone",
+            directory.display()
+        );
+    }
+    Ok(aside)
+}
+
+// Reacquire ownership after deletion: a concurrent clean may have removed
+// the record while the old outputs were being reclaimed.
+fn retry_placeholder(directory: &Path, record_path: &Path) {
+    if read_view_record(record_path).is_some()
+        && let Some(_reservation) = try_reserve_view(directory)
+        && read_view_record(record_path).is_some()
+        && !directory.exists()
+        && let Err(error) = std::fs::create_dir(directory)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        log::debug!(
+            "could not create target placeholder {} after collection: {error}",
+            directory.display()
+        );
+    }
+}
+
 /// Remove the `target` link in a checkout when it points at that checkout's
 /// own managed view and the view is gone.
 ///
@@ -442,7 +677,8 @@ pub fn remove_dangling_link(root: &Path, workspace_root: &Path) -> Result<bool> 
     let directory = view_dir(root, workspace_root);
     let link = workspace_root.join("target");
     if directory.try_exists()?
-        || !std::fs::read_link(&link).is_ok_and(|destination| destination == directory)
+        || !std::fs::read_link(&link)
+            .is_ok_and(|destination| same_link_target(&destination, &directory))
     {
         return Ok(false);
     }
@@ -453,7 +689,8 @@ pub fn remove_dangling_link(root: &Path, workspace_root: &Path) -> Result<bool> 
     // Re-read under the reservation: only the link this checkout's own view
     // owns may go, and a placement for another root could have replaced it.
     if directory.try_exists()?
-        || !std::fs::read_link(&link).is_ok_and(|destination| destination == directory)
+        || !std::fs::read_link(&link)
+            .is_ok_and(|destination| same_link_target(&destination, &directory))
     {
         return Ok(false);
     }
@@ -505,7 +742,8 @@ pub fn remove_workspace(root: &Path, workspace_root: &Path) -> Result<RemoveOutc
             .ok_or(error)
     })?;
     let link = workspace_root.join("target");
-    if std::fs::read_link(&link).is_ok_and(|destination| destination == directory) {
+    if std::fs::read_link(&link).is_ok_and(|destination| same_link_target(&destination, &directory))
+    {
         remove_link(&link)?;
     }
     drop(reservation);
@@ -535,7 +773,8 @@ pub fn can_remove_existing(
     config.target.views
         && !requested
         && target_dir == workspace_root.join("target")
-        && std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::symlink_metadata(target_dir)
+            .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
 }
 
 /// Replace a confirmed existing target directory without risking its outputs.
@@ -562,7 +801,9 @@ fn migrate_existing_with(
     requested: bool,
     place_target: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<MigrationOutcome> {
-    if !std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    if !std::fs::symlink_metadata(target_dir)
+        .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
+    {
         eyre::bail!(
             "{} is no longer a real target directory, so it was not migrated",
             target_dir.display()
@@ -663,7 +904,9 @@ fn adopt_existing_with(
     place_target: impl FnOnce() -> Option<PathBuf>,
     _lease: &ViewLease,
 ) -> Result<AdoptionOutcome> {
-    if !std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    if !std::fs::symlink_metadata(target_dir)
+        .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
+    {
         eyre::bail!(
             "{} is no longer a real target directory, so it was not adopted",
             target_dir.display()
@@ -679,6 +922,21 @@ fn adopt_existing_with(
             config.target.root.display()
         );
     }
+    // A build with views off recorded this directory as one mbx does not
+    // manage. A collection cleaning it holds Cargo's locks as a build does,
+    // and the directory's lease with them, so asking for the lease waits for
+    // it to finish. A command with views off that is still running a test or
+    // a program from here holds the lease long after Cargo's lock, and the
+    // directory stays where that command expects it. Held alone until the
+    // directory has moved, the lease keeps the next collection out: Cargo's
+    // locks are let go before the rename, and a collection that started then
+    // would remove by a path that has come to lead into the view.
+    let Ok(_plain_lease) = crate::target_plain::lease_alone(&config.target.root, target_dir) else {
+        eyre::bail!(
+            "another command is using {}, so it was not adopted",
+            target_dir.display()
+        );
+    };
     // A build writing here would keep writing at this path after the rename,
     // with nothing at it any more.
     let Some(build_locks) = cargo_locks(target_dir)? else {
@@ -766,8 +1024,9 @@ fn move_into_view(target_dir: &Path, managed: &Path) -> Result<()> {
 fn restore_backup(target_dir: &Path, managed: &Path, backup: &Path) -> Result<()> {
     match std::fs::symlink_metadata(target_dir) {
         Ok(metadata)
-            if metadata.file_type().is_symlink()
-                && std::fs::read_link(target_dir).is_ok_and(|link| link == managed) =>
+            if is_directory_link(target_dir, &metadata)
+                && std::fs::read_link(target_dir)
+                    .is_ok_and(|link| same_link_target(&link, managed)) =>
         {
             remove_link(target_dir).wrap_err("could not remove the failed managed link")?;
         }
@@ -796,7 +1055,8 @@ pub(crate) fn placement_candidate(
     let managed = view_dir(&config.target.root, workspace_root);
     match std::fs::read_link(target_dir) {
         Ok(existing) => {
-            existing == managed || replaceable_managed_link(&existing, &managed, workspace_root)
+            same_link_target(&existing, &managed)
+                || replaceable_managed_link(&existing, &managed, workspace_root)
         }
         Err(_) => !target_dir.exists(),
     }
@@ -973,6 +1233,9 @@ fn place_with(
 /// mbx's implementation detail: it applies to this checkout while leaving the
 /// project's `.gitignore` untouched.
 fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
+    if target_dir == workspace_root.join("target") && target_explicitly_ignored(workspace_root) {
+        return Ok(());
+    }
     let ignored = Command::new("git")
         .current_dir(workspace_root)
         .env_remove("GIT_DIR")
@@ -1052,6 +1315,53 @@ fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Only prove a literal match in the closest .gitignore. Leave directory
+// patterns, negated globs and anything ambiguous to Git.
+fn target_explicitly_ignored(workspace: &Path) -> bool {
+    let path = workspace.join(".gitignore");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+    {
+        return false;
+    }
+    let Ok(rules) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for rule in rules.lines().rev() {
+        if matches!(rule, "/target" | "target") {
+            return true;
+        }
+        if negation_may_match_target(rule) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a `.gitignore` rule is a `!` negation that could plausibly match
+/// `target`, so we must defer to `git check-ignore`.
+///
+/// A negation is skipped only when it has no backslash escapes and its
+/// normalized first path segment is a non-empty literal (no glob characters
+/// `*`, `?`, `[`, `]`, and not `.` or `..`) that differs from `"target"` even
+/// case-insensitively.
+fn negation_may_match_target(rule: &str) -> bool {
+    let Some(pattern) = rule.strip_prefix('!') else {
+        return false;
+    };
+    if pattern.contains('\\') {
+        return true;
+    }
+    let pattern = pattern.trim_end_matches([' ', '\r']);
+    let rest = pattern.strip_prefix('/').unwrap_or(pattern);
+    let first = rest.split('/').next().unwrap_or("");
+    first.is_empty()
+        || matches!(first, "." | "..")
+        || first.contains(['*', '?', '[', ']'])
+        || first.eq_ignore_ascii_case("target")
+}
+
 fn gitignore_path(path: &Path) -> Result<String> {
     let path = path.to_string_lossy().replace('\\', "/");
     if path.contains(['\n', '\r']) {
@@ -1078,7 +1388,7 @@ enum Link {
 #[derive(Default)]
 struct ReplacedViewLocks {
     /// Cargo's build locks in the old view.
-    _cargo: Vec<fslock::LockFile>,
+    _cargo: CargoLocks,
     /// The old view's lease, held exclusively.
     _reservation: Option<ViewLease>,
 }
@@ -1106,7 +1416,7 @@ fn lock_replaced_view(
     let Ok(existing) = std::fs::read_link(target_dir) else {
         return Ok(ReplacedViewLocks::default());
     };
-    if existing == managed
+    if same_link_target(&existing, managed)
         || !replaceable_managed_link(&existing, managed, workspace_root)
         || !existing.parent().is_some_and(Path::exists)
     {
@@ -1129,6 +1439,9 @@ fn lock_replaced_view(
     })
 }
 
+/// Acquired locks paired with the profiles they actually protect.
+pub(crate) type CargoLocks = Vec<(PathBuf, fslock::LockFile)>;
+
 /// Take every Cargo lock in a target directory, or report that one is held.
 ///
 /// `None` means a build is running there. The locks come back held for the
@@ -1142,7 +1455,7 @@ fn lock_replaced_view(
 /// the output directories Cargo fills a profile with hold thousands of entries
 /// and never a lock, so those are not entered. The same names above a lock
 /// are entered: a custom profile may be called `deps`.
-fn cargo_locks(directory: &Path) -> Result<Option<Vec<fslock::LockFile>>> {
+pub(crate) fn cargo_locks(directory: &Path) -> Result<Option<CargoLocks>> {
     let mut pending = vec![(directory.to_path_buf(), 0)];
     let mut locks = Vec::new();
     while let Some((directory, depth)) = pending.pop() {
@@ -1162,7 +1475,7 @@ fn cargo_locks(directory: &Path) -> Result<Option<Vec<fslock::LockFile>>> {
                 if !lock.try_lock()? {
                     return Ok(None);
                 }
-                locks.push(lock);
+                locks.push((directory.clone(), lock));
                 is_profile = true;
             } else if kind.is_dir() && depth < 3 {
                 children.push((entry.file_name(), entry.path()));
@@ -1180,7 +1493,7 @@ fn cargo_locks(directory: &Path) -> Result<Option<Vec<fslock::LockFile>>> {
 
 /// Whether a directory name is one Cargo creates inside a profile directory
 /// for outputs, beside the lock rather than above one.
-fn is_profile_output_dir(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_profile_output_dir(name: &std::ffi::OsStr) -> bool {
     matches!(
         name.to_str(),
         Some("deps" | "build" | "incremental" | "examples" | ".fingerprint" | "doc")
@@ -1191,9 +1504,8 @@ fn is_profile_output_dir(name: &std::ffi::OsStr) -> bool {
 ///
 /// A missing link is not fatal on its own -- cargo is told where to write
 /// either way -- but it is refused rather than forced when something real is
-/// already there, and Windows only allows a symlink to be created by a
-/// privileged or developer-mode process, where the honest answer is to leave
-/// the outputs where cargo would have put them.
+/// already there. Windows falls back to an NTFS junction when it refuses a
+/// symlink for lack of privilege.
 fn link_view(target_dir: &Path, managed: &Path, workspace_root: &Path) -> Result<Link> {
     link_view_with(target_dir, managed, workspace_root, || {})
 }
@@ -1207,7 +1519,7 @@ fn link_view_with(
     let replaced = match std::fs::read_link(target_dir) {
         // Already pointing where it should. Re-linking would race a concurrent
         // build for no gain.
-        Ok(existing) if existing == managed => return Ok(Link::Existing),
+        Ok(existing) if same_link_target(&existing, managed) => return Ok(Link::Existing),
         Ok(existing) if replaceable_managed_link(&existing, managed, workspace_root) => {
             // This is one of our links, but no longer the view this checkout
             // should use. That happens after a checkout moves, its old view is
@@ -1238,7 +1550,8 @@ fn link_view_with(
     before_link();
     if let Err(error) = symlink_dir(managed, target_dir) {
         if error.kind() == std::io::ErrorKind::AlreadyExists
-            && std::fs::read_link(target_dir).is_ok_and(|destination| destination == managed)
+            && std::fs::read_link(target_dir)
+                .is_ok_and(|destination| same_link_target(&destination, managed))
         {
             return Ok(Link::Existing);
         }
@@ -1326,19 +1639,22 @@ fn replaceable_managed_link(existing: &Path, managed: &Path, workspace_root: &Pa
         && view_key(&record.workspace_root) == name
     {
         return record.workspace_root == workspace_root
-            || !crate::store::checkout_is_live_on(
-                managed.parent().unwrap_or(managed),
-                &record.workspace_root,
-            );
+            || !record.checkout_is_live(managed.parent().unwrap_or(managed));
     }
     // A collector removes the record and directory together. With neither
     // left, a digest-shaped dangling link under this root is safe to recover;
     // a directory with a missing or corrupt record is not evidence of ours to
     // move, and uncertainty must leave it alone.
-    existing.parent() == managed.parent() && matches!(existing.try_exists(), Ok(false))
+    existing
+        .parent()
+        .zip(managed.parent())
+        .is_some_and(|(existing_parent, managed_parent)| {
+            same_link_target(existing_parent, managed_parent)
+        })
+        && matches!(existing.try_exists(), Ok(false))
 }
 
-/// Unlink a directory symlink without following it.
+/// Unlink a directory symlink or junction without following it.
 ///
 /// Windows unlinks one with `remove_dir` -- it removes the link, never what the
 /// link points at -- while `remove_file` refuses. Unix is the other way round.
@@ -1353,6 +1669,96 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether `metadata` describes a symlink (or, on Windows, a directory
+/// junction). On Windows, unrelated reparse points such as cloud-files
+/// placeholders also carry `FILE_ATTRIBUTE_REPARSE_POINT`, so we confirm with
+/// `std::fs::read_link(path)`, which succeeds only for symlinks and mount
+/// points (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`).
+pub(crate) fn is_directory_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && std::fs::read_link(path).is_ok())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Whether `metadata` from `symlink_metadata` describes a real directory
+/// rather than a symlink or Windows NTFS junction.
+///
+/// On Windows, `symlink_metadata(junction).is_dir()` is `true` while
+/// `is_symlink()` is `false`, so callers checking for an ordinary directory
+/// must exclude directory links while leaving unrelated reparse-point
+/// directories (such as cloud-files placeholders) intact.
+pub(crate) fn is_real_dir(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    metadata.is_dir() && !is_directory_link(path, metadata)
+}
+
+/// Whether two link target paths refer to the same location.
+///
+/// On Windows, `std::fs::read_link` on a junction can return a `\\?\` verbatim
+/// prefix (or differ in drive/path case) relative to the plain path passed when
+/// creating the junction.
+fn same_link_target(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let a_utf16: Vec<u16> = a.as_os_str().encode_wide().collect();
+        let b_utf16: Vec<u16> = b.as_os_str().encode_wide().collect();
+        same_windows_path_utf16(&a_utf16, &b_utf16)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+#[cfg(any(windows, test))]
+fn same_windows_path_utf16(a: &[u16], b: &[u16]) -> bool {
+    normalize_windows_path_utf16(a) == normalize_windows_path_utf16(b)
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_path_utf16(units: &[u16]) -> Vec<u16> {
+    let mut normalized: Vec<u16> = units
+        .iter()
+        .map(|&unit| {
+            let unit = if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            };
+            if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+                unit + (b'a' - b'A') as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    if starts_with_ascii_ignore_case(&normalized, br"\\?\UNC\")
+        || starts_with_ascii_ignore_case(&normalized, br"\??\UNC\")
+    {
+        let mut unc = vec![b'\\' as u16, b'\\' as u16];
+        unc.extend_from_slice(&normalized[8..]);
+        normalized = unc;
+    } else if starts_with_ascii_ignore_case(&normalized, br"\\?\")
+        || starts_with_ascii_ignore_case(&normalized, br"\??\")
+    {
+        normalized = normalized[4..].to_vec();
+    }
+    while normalized.len() > 3 && normalized.last() == Some(&(b'\\' as u16)) {
+        normalized.pop();
+    }
+    normalized
+}
+
 #[cfg(unix)]
 fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(source, link)
@@ -1360,7 +1766,290 @@ fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(source, link)
+    let result = std::os::windows::fs::symlink_dir(source, link);
+    junction_on_privilege_error(source, link, result)
+}
+
+#[cfg(windows)]
+fn junction_on_privilege_error(
+    source: &Path,
+    link: &Path,
+    result: std::io::Result<()>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    match result {
+        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {}
+        result => return result,
+    }
+
+    // Stage the reparse point on the same volume. A failed junction creation
+    // can leave an ordinary directory behind, and a concurrent build must
+    // never see that directory at the final target path.
+    let parent = link
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let staging = tempfile::Builder::new()
+        .prefix(".mbx-target-link-")
+        .tempdir_in(parent.unwrap_or_else(|| Path::new(".")))?;
+    let staged_link = staging.path().join("link");
+    create_junction(source, &staged_link)?;
+    if let Err(error) = move_without_replacing(&staged_link, link) {
+        let _ = remove_link(&staged_link);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Atomically move `from` to `to` without replacing an existing destination.
+///
+/// Unlike `std::fs::rename` (which sets `ReplaceIfExists = TRUE` on Windows
+/// and can overwrite an existing junction), `MoveFileW` fails with
+/// `ERROR_ALREADY_EXISTS` if `to` already exists. Both paths are resolved to
+/// verbatim (`\\?\`) wide strings so moves past `MAX_PATH` (260 chars) succeed.
+#[cfg(windows)]
+fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let abs = std::path::absolute(path)?;
+        let raw_utf16: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        windows_verbatim_wide_nul(&raw_utf16)
+    };
+    let from_wide = encode(from)?;
+    let to_wide = encode(to)?;
+    let ok = unsafe { MoveFileW(from_wide.as_ptr(), to_wide.as_ptr()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Format an absolute Windows UTF-16 path as a NUL-terminated verbatim
+/// (`\\?\` or `\\?\UNC\`) path for direct Win32 API calls like `MoveFileW`.
+#[cfg(any(windows, test))]
+fn windows_verbatim_wide_nul(raw_utf16: &[u16]) -> std::io::Result<Vec<u16>> {
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    if raw_utf16.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains an interior NUL",
+        ));
+    }
+    let normalized: Vec<u16> = raw_utf16
+        .iter()
+        .map(|&unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    let mut wide = if starts_with_ascii_ignore_case(&normalized, br"\\?\")
+        || starts_with_ascii_ignore_case(&normalized, br"\\.\")
+    {
+        normalized
+    } else if starts_with_ascii_ignore_case(&normalized, br"\??\UNC\") {
+        let mut out = VERBATIM_UNC.to_vec();
+        out.extend_from_slice(&normalized[8..]);
+        out
+    } else if starts_with_ascii_ignore_case(&normalized, br"\??\") {
+        let mut out = VERBATIM_PREFIX.to_vec();
+        out.extend_from_slice(&normalized[4..]);
+        out
+    } else if starts_with_ascii_ignore_case(&normalized, br"\\") {
+        let mut out = VERBATIM_UNC.to_vec();
+        out.extend_from_slice(&normalized[2..]);
+        out
+    } else {
+        let mut out = VERBATIM_PREFIX.to_vec();
+        out.extend_from_slice(&normalized);
+        out
+    };
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+pub(crate) fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+
+    // `std::path::absolute` preserves non-existent targets (unlike
+    // `canonicalize`), matching symlink creation before the view exists.
+    let abs_target = std::path::absolute(target)?;
+    let raw_utf16: Vec<u16> = abs_target
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    let buffer = junction_reparse_buffer(
+        &raw_utf16,
+        IO_REPARSE_TAG_MOUNT_POINT,
+        MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize,
+    )?;
+    let buffer_len = u32::try_from(buffer.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction reparse buffer exceeds u32::MAX",
+        )
+    })?;
+
+    std::fs::create_dir(link)?;
+    let set_result = (|| -> std::io::Result<()> {
+        let dir = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)?;
+        let mut bytes_returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                dir.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer_len,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if set_result.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    set_result
+}
+
+#[cfg(any(windows, test))]
+fn junction_reparse_buffer(
+    target_utf16: &[u16],
+    reparse_tag: u32,
+    max_buffer_size: usize,
+) -> std::io::Result<Vec<u8>> {
+    let (substitute_utf16, print_utf16) = junction_reparse_names(target_utf16);
+    let too_long = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path exceeds maximum NTFS reparse buffer size",
+        )
+    };
+    let sub_bytes = substitute_utf16.len().checked_mul(2).ok_or_else(too_long)?;
+    let print_bytes = print_utf16.len().checked_mul(2).ok_or_else(too_long)?;
+    let print_offset = sub_bytes.checked_add(2).ok_or_else(too_long)?;
+    let path_buf_len = print_offset
+        .checked_add(print_bytes)
+        .and_then(|length| length.checked_add(2))
+        .ok_or_else(too_long)?;
+    // REPARSE_DATA_BUFFER header (8 bytes) + mount point header (8 bytes) + path buffer.
+    let reparse_data_length = 8usize.checked_add(path_buf_len).ok_or_else(too_long)?;
+    let total_len = 8usize
+        .checked_add(reparse_data_length)
+        .ok_or_else(too_long)?;
+    if total_len > max_buffer_size {
+        return Err(too_long());
+    }
+    let reparse_data_length_u16 = u16::try_from(reparse_data_length).map_err(|_| too_long())?;
+    let sub_bytes_u16 = u16::try_from(sub_bytes).map_err(|_| too_long())?;
+    let print_offset_u16 = u16::try_from(print_offset).map_err(|_| too_long())?;
+    let print_bytes_u16 = u16::try_from(print_bytes).map_err(|_| too_long())?;
+
+    let mut buffer = Vec::with_capacity(total_len);
+    buffer.extend_from_slice(&reparse_tag.to_le_bytes());
+    buffer.extend_from_slice(&reparse_data_length_u16.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buffer.extend_from_slice(&sub_bytes_u16.to_le_bytes()); // SubstituteNameLength
+    buffer.extend_from_slice(&print_offset_u16.to_le_bytes()); // PrintNameOffset
+    buffer.extend_from_slice(&print_bytes_u16.to_le_bytes()); // PrintNameLength
+    for unit in substitute_utf16 {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    for unit in print_utf16 {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buffer)
+}
+
+#[cfg(any(windows, test))]
+fn starts_with_ascii_ignore_case(haystack: &[u16], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack
+            .iter()
+            .zip(prefix.iter())
+            .all(|(&unit, &byte)| u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(&byte)))
+}
+
+#[cfg(any(windows, test))]
+fn junction_reparse_names(target_utf16: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+    const NT_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'?' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    if starts_with_ascii_ignore_case(target_utf16, br"\??\UNC\") {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[8..]);
+        let mut print = UNC_PREFIX.to_vec();
+        print.extend_from_slice(&target_utf16[8..]);
+        (sub, print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\??\") {
+        let print = target_utf16[4..].to_vec();
+        (target_utf16.to_vec(), print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\\?\UNC\") {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[8..]);
+        let mut print = UNC_PREFIX.to_vec();
+        print.extend_from_slice(&target_utf16[8..]);
+        (sub, print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\\?\") {
+        let mut sub = NT_PREFIX.to_vec();
+        sub.extend_from_slice(&target_utf16[4..]);
+        let print = target_utf16[4..].to_vec();
+        (sub, print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\\") {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[2..]);
+        (sub, target_utf16.to_vec())
+    } else {
+        let mut sub = NT_PREFIX.to_vec();
+        sub.extend_from_slice(target_utf16);
+        (sub, target_utf16.to_vec())
+    }
 }
 
 /// Mark an existing managed view as used when this build wrote into it.
@@ -1376,6 +2065,16 @@ fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
 /// view for this workspace or a child of it gets nothing. A checkout that has
 /// genuinely gone back to its own `target/` still expires on schedule.
 pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) {
+    finish_managed(config, workspace_root, target_dir, None);
+}
+
+/// Refresh a leased view, recording its built lockfile only on success.
+pub(crate) fn finish_managed(
+    config: &Config,
+    workspace_root: &Path,
+    target_dir: &Path,
+    built_lockfile: Option<&str>,
+) {
     let record_path = view_record_path(&config.target.root, workspace_root);
     if !record_path.exists() {
         return;
@@ -1392,57 +2091,34 @@ pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) 
     if !written.starts_with(&expected) {
         return;
     }
+    if let Some(lockfile) = built_lockfile
+        && let Err(error) = crate::target_outdated::record_build(&expected, lockfile)
+    {
+        log::debug!("the built lockfile was not recorded: {error}");
+    }
     if let Err(error) = record_view(&config.target.root, workspace_root) {
         log::debug!("the managed target record was not refreshed: {error}");
     }
 }
 
-/// Whether `target_dir`, or a directory it lies in, is a link to this
-/// checkout's view, which collection may since have removed.
-///
-/// Read link by link, not by comparing paths: the environment may spell the
-/// checkout through a symbolic link its workspace root does not.
-pub(crate) fn links_to_view(config: &Config, workspace_root: &Path, target_dir: &Path) -> bool {
-    let managed = view_dir(&config.target.root, workspace_root);
-    target_dir
-        .ancestors()
-        .any(|directory| std::fs::read_link(directory).is_ok_and(|existing| existing == managed))
+fn is_placeholder(root: &Path, record: &ViewRecord, directory: &Path) -> bool {
+    // Emptiness first: it is local, while checking the checkout can touch a
+    // slow network mount.
+    is_empty_dir(directory) && record.checkout_is_live(root)
 }
 
-/// Recreate this checkout's view, and its record, when a command is about to
-/// write through a link to it that collection left dangling.
-///
-/// A command that names the link itself, as `CARGO_TARGET_DIR=$PWD/target`
-/// does, or a directory inside it, as `$PWD/target/<part>` does, is not
-/// placed. A build step of several such commands holds no lease between them.
-/// Collection may take the view in that gap, and Cargo then fails on the
-/// dangling link with "Not a directory" or "File exists". The caller's lease
-/// keeps collection out until the command ends.
-pub(crate) fn restore_linked_view(
-    config: &Config,
-    workspace_root: &Path,
-    target_dir: &Path,
-    _lease: &ViewLease,
-) {
-    let managed = view_dir(&config.target.root, workspace_root);
-    if !links_to_view(config, workspace_root, target_dir) || managed.exists() {
-        return;
-    }
-    let restored = std::fs::create_dir_all(&managed)
-        .map_err(Into::into)
-        .and_then(|()| record_view(&config.target.root, workspace_root));
-    if let Err(error) = restored {
-        log::warn!(
-            "could not restore the collected target directory {}: {error:#}",
-            managed.display()
-        );
-    }
+fn is_empty_dir(directory: &Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Summarize the managed target directories under `root`.
 pub fn stats(root: &Path) -> Result<ViewStats> {
     let mut directories = views(root)?
         .into_iter()
+        // An empty recorded directory holds nothing to count, whether it is
+        // a placeholder or not; telling which would mean reaching the
+        // checkout, which can sit on a slow mount.
+        .filter(|(_, directory)| !is_empty_dir(directory))
         .map(|(_, directory)| directory)
         .collect::<Vec<_>>();
     let untracked = untracked_views(root)?;
@@ -1482,6 +2158,7 @@ pub(crate) fn collect(
         root,
         max_bytes,
         max_age,
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         dry_run,
@@ -1496,7 +2173,9 @@ pub(crate) enum RunningPrograms {
     Spare,
     /// Treat it like any other. A disk short of `gc.min_free_size` outranks
     /// a binary someone started from `target/` by hand: builds failing with
-    /// "No space left on device" is the worse outcome.
+    /// "No space left on device" is the worse outcome. Only views are
+    /// treated so; a target directory mbx does not manage is spared either
+    /// way.
     Ignore,
 }
 
@@ -1525,11 +2204,26 @@ impl<'a> Running<'a> {
 
     fn holds(&mut self, directory: &Path) -> bool {
         self.own.iter().any(|own| own == directory)
-            || (self.programs == RunningPrograms::Spare
-                && self
-                    .scanned
-                    .get_or_insert_with(|| crate::target_processes::scan(&views_root(self.root)))
-                    .holds(directory))
+            || (self.programs == RunningPrograms::Spare && self.scanned().holds(directory))
+    }
+
+    /// [`Running::holds`] for a target directory mbx does not manage, asked
+    /// whatever `programs` says. A low-disk collection gives such a
+    /// directory no budget to meet: it takes from it only what the hourly
+    /// collection would, so sparing a program there costs the disk nothing
+    /// but an hour.
+    fn holds_plain(&mut self, directory: &Path) -> bool {
+        self.scanned().holds_directory(directory)
+    }
+
+    /// One walk answers for the views and for the plain target directories.
+    fn scanned(&mut self) -> &crate::target_processes::InUse {
+        self.scanned.get_or_insert_with(|| {
+            crate::target_processes::scan_with(
+                &views_root(self.root),
+                &crate::target_plain::directories(self.root),
+            )
+        })
     }
 }
 
@@ -1557,45 +2251,79 @@ fn refused_while_open(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// Which units collection removes ahead of `target.max_age` from a target that
+/// stays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EarlyRemoval {
+    /// Builds of each executable to keep; `None` keeps all of them.
+    pub max_executable_builds: Option<usize>,
+    /// Remove units of dependency versions the lockfile no longer lists.
+    pub outdated_dependencies: bool,
+}
+
+impl From<Option<usize>> for EarlyRemoval {
+    fn from(max_executable_builds: Option<usize>) -> Self {
+        Self {
+            max_executable_builds,
+            outdated_dependencies: false,
+        }
+    }
+}
+
 /// [`collect`], keeping the checkouts `precedence` keeps and taking the ones
-/// it evicts first ahead of the rest.
+/// it evicts first ahead of the rest, and removing from a target that stays
+/// the units `early` selects.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_by(
     root: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
+    early: impl Into<EarlyRemoval>,
     precedence: &Precedence,
     programs: RunningPrograms,
     dry_run: bool,
 ) -> Result<CollectionOutcome> {
-    collect_with(
+    let now = now_secs();
+    let outcome = collect_with(
         root,
         max_bytes,
         max_age,
+        early,
         precedence,
         programs,
         dry_run,
-        now_secs(),
+        now,
+        |_| {},
+        |_| {},
         || {},
         |_| {},
         || {},
-    )
+    );
+    if !dry_run {
+        prune_unused_locks(root);
+    }
+    outcome
 }
 
 /// [`collect`] with the sweep's clock, and with hooks where a build can
 /// arrive: between selecting views and removing them, while a selected view is
 /// reserved but before it is checked for use, and between removing a directory
 /// and its record. `while_reserved` gets the view directory. Tests stand in for
-/// that build, and pass a fixed `now` so the ages they set up do not shift
+/// that build. `before_cargo_locks` also covers a plain build finishing as
+/// compilation locks are acquired. Tests pass a fixed `now` so ages do not shift
 /// while the sweep runs.
 #[allow(clippy::too_many_arguments)]
 fn collect_with(
     root: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
+    early: impl Into<EarlyRemoval>,
     precedence: &Precedence,
     programs: RunningPrograms,
     dry_run: bool,
     now: u64,
+    mut before_cargo_locks: impl FnMut(&Path),
+    mut before_unit_pruning: impl FnMut(&Path),
     before_removal: impl FnOnce(),
     mut while_reserved: impl FnMut(&Path),
     mut after_removal: impl FnMut(),
@@ -1624,8 +2352,28 @@ fn collect_with(
     // A record is refreshed by builds only, so a program run from `target/`
     // between them, by a hook or a link on `PATH`, would otherwise leave its
     // target ranked as unused as one nobody has touched since.
-    let runs_tracked = (max_bytes.is_some() || max_age.is_some())
+    let early = early.into();
+    let unit_limits = crate::target_units::UnitLimits {
+        max_age,
+        max_executable_builds: early.max_executable_builds,
+    };
+    let prunes_units = unit_limits.any() || early.outdated_dependencies;
+    // Ages come from access times, so without them only the lockfile can say
+    // that a unit is unused.
+    let runs_tracked = (max_bytes.is_some() || prunes_units)
         && crate::target_units::access_times_tracked(&views_root(root));
+    // What a compiler that is gone built goes whether or not the filesystem
+    // says when it was last used, and so does incremental state, which is
+    // dated by its writes. Only the rules that go by a unit's last use need
+    // `runs_tracked`.
+    // Which compilers are installed is asked here and not in a build: it
+    // runs each of them once. What this collection sees for itself decides,
+    // never the record alone, and a preview records nothing.
+    let compilers = if unit_limits.any() {
+        crate::compilers::refresh(root, now, !dry_run)
+    } else {
+        crate::compilers::Compilers::none()
+    };
     for (record_path, directory) in views(root)? {
         total_views += 1;
         let Some(record) = read_view_record(&record_path) else {
@@ -1634,25 +2382,39 @@ fn collect_with(
             ledger.measure(&directory, &HashSet::new());
             continue;
         };
+        // A recorded empty directory is a stable placeholder, not a live
+        // view. Keep its ownership record so abandonment can collect it.
+        if is_placeholder(root, &record, &directory) {
+            total_views -= 1;
+            continue;
+        }
         let files = ledger.measure(&directory, &HashSet::new());
         let last_run = runs_tracked
             .then(|| crate::target_units::last_run(&directory))
             .flatten()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_secs());
+        let written = crate::target_units::WriteTimes::read(&directory);
+        let last_write = written
+            .latest()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_secs().min(now));
         entries.push((
             record_path,
             directory,
             // When the target was last used, which is what age and the
             // budget's order go by.
-            record.updated_secs.max(last_run.min(now)),
+            record.updated_secs.max(last_run.min(now)).max(last_write),
             files,
-            crate::store::checkout_is_live_on(root, &record.workspace_root),
+            record.checkout_is_live(root),
             precedence.standing(&record.workspace_root),
             // When a build last claimed it, which tells a build arriving
             // during the removal apart.
             record.updated_secs,
             false,
+            // Keep the uncapped, subsecond timestamp for the reservation
+            // recheck: plain Cargo never refreshes the record.
+            (written, false),
         ));
     }
     // A directory whose record is gone names no checkout, so none can be
@@ -1687,6 +2449,7 @@ fn collect_with(
             // clock was read must still count as newer.
             seen,
             true,
+            (crate::target_units::WriteTimes::default(), false),
         ));
     }
     // A file a view still links stays counted there; a deletion that stops
@@ -1706,13 +2469,14 @@ fn collect_with(
     };
     // Before the budget is weighed, so a checkout's unused units go ahead of
     // a whole directory somebody may still be using.
-    if let Some(max_age) = max_age
+    if prunes_units
         && entries.iter().any(|entry| {
             entry.4 && !entry.7 && entry.5 != Standing::Keep && !expired(entry.2, entry.5)
         })
-        && runs_tracked
     {
-        for (_, directory, updated, files, live, standing, built, untracked) in &mut entries {
+        for (record_path, directory, updated, files, live, standing, built, untracked, written) in
+            &mut entries
+        {
             // A kept target keeps what it holds: one built for a bisect or a
             // release and left alone is exactly one whose units look unused.
             // One without a record is taken whole or not at all.
@@ -1722,7 +2486,20 @@ fn collect_with(
             // So does one only its programs' runs keep: no build has read its
             // fingerprints, so every unit looks unused, a library the program
             // loads from `deps/` or `build/` included.
-            if expired(*built, *standing) {
+            // A plain Cargo build writes without refreshing the record, but it
+            // read the fingerprints all the same.
+            let wrote = written
+                .0
+                .latest()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_secs().min(now));
+            if expired((*built).max(wrote), *standing) {
+                continue;
+            }
+            // With only the lockfile's rule on and no access times, there is
+            // nothing to judge a target by until a build records its
+            // lockfile, so no lock is taken for it.
+            if !runs_tracked && !unit_limits.any() && !crate::target_outdated::recorded(directory) {
                 continue;
             }
             // A program run from `target/` by hand takes no lease, but its
@@ -1749,7 +2526,10 @@ fn collect_with(
             };
             // Cargo's locks keep a build that starts meanwhile from reading a
             // fingerprint whose outputs are leaving.
-            let _locks = if dry_run {
+            if !dry_run {
+                before_cargo_locks(directory);
+            }
+            let locks = if dry_run {
                 None
             } else {
                 match cargo_locks(directory) {
@@ -1764,13 +2544,60 @@ fn collect_with(
                     }
                 }
             };
-            let units = crate::target_units::prune(
-                directory,
-                max_age,
+            // Remember any completed plain Cargo build before pruning, even
+            // if the cleanup then removes its newest directory. Its activity
+            // must survive cleanup removing the directory that recorded it.
+            let activity = crate::target_units::WriteTimes::read(directory);
+            written.1 |= activity.changed_since(&written.0);
+            if let Some(time) = activity
+                .latest()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            {
+                *updated = (*updated).max(time.as_secs().min(now));
+            }
+            // Prune only profiles whose actual Cargo locks we acquired.
+            // A later profile is neither pruned nor timestamp-restored.
+            let profiles = crate::target_units::profiles(directory)
+                .into_iter()
+                .filter(|profile| {
+                    locks
+                        .as_ref()
+                        .is_none_or(|locks| locks.iter().any(|(locked, _)| locked == profile))
+                })
+                .collect::<Vec<_>>();
+            before_unit_pruning(directory);
+            // Read under the locks, so no build is partway through changing
+            // which lockfile this target was built with.
+            let settled = (UNIX_EPOCH + Duration::from_secs(now))
+                .checked_sub(crate::target_units::SUPERSEDED_GRACE);
+            let locked = early
+                .outdated_dependencies
+                .then(|| read_view_record(record_path).zip(settled))
+                .flatten()
+                .and_then(|(record, settled)| {
+                    crate::target_outdated::LockedPackages::built(
+                        directory,
+                        &record.workspace_root,
+                        settled,
+                    )
+                });
+            let units = crate::target_units::prune_by(
+                &profiles,
+                unit_limits,
+                &compilers,
+                crate::target_units::Scope {
+                    access_times: runs_tracked,
+                    managed: true,
+                    locked: locked.as_ref(),
+                },
                 UNIX_EPOCH + Duration::from_secs(now),
                 dry_run,
                 &mut ledger,
             );
+            // Keep the original snapshot: a new profile can appear while
+            // pruning, and its Cargo lock was not in the earlier lock scan.
+            // Existing-directory mtimes are restored by prune; removed paths
+            // do not count as new activity in the retirement comparison.
             // The view no longer holds what went, so removing it later must
             // not count those files again.
             files.forget(&units.removal);
@@ -1780,6 +2607,23 @@ fn collect_with(
             outcome.deleted_files += units.removal.deleted_files;
         }
     }
+    // The target directories mbx does not manage lose their unused units
+    // too. They are never removed whole and count toward no budget.
+    let plain = crate::target_plain::collect(
+        root,
+        unit_limits,
+        &compilers,
+        crate::target_plain::Guards {
+            precedence,
+            running: &mut |directory| running.holds_plain(directory),
+        },
+        UNIX_EPOCH + Duration::from_secs(now),
+        dry_run,
+    );
+    outcome.removed_units += plain.removed_units;
+    outcome.removed_unit_bytes += plain.removal.release.logical;
+    outcome.released_bytes += plain.removal.release.physical;
+    outcome.deleted_files += plain.removal.deleted_files;
     // A budget weighs each view by what removing it would free given the
     // views selected before it, released from a copy of the ledger: a file
     // two views link frees nothing until both are selected, and then counts
@@ -1787,7 +2631,7 @@ fn collect_with(
     let mut projection = max_bytes.map(|_| ledger.clone());
     let mut remaining = ledger.total();
     let mut selected = HashSet::new();
-    for (record_path, _, updated, files, live, standing, _, _) in &entries {
+    for (record_path, _, updated, files, live, standing, _, _, _) in &entries {
         if !live || expired(*updated, *standing) {
             selected.insert(record_path.clone());
             if let Some(projection) = &mut projection {
@@ -1823,7 +2667,7 @@ fn collect_with(
     }
 
     before_removal();
-    for (record_path, directory, _, files, live, _, updated, untracked) in entries {
+    for (record_path, directory, _, files, live, _, updated, untracked, written) in entries {
         if !selected.contains(&record_path) {
             continue;
         }
@@ -1872,9 +2716,14 @@ fn collect_with(
             while_reserved(&directory);
             Some(reservation)
         };
+        let mut retirement_locks = None;
         if !dry_run {
-            let claimed_since = read_view_record(&record_path)
-                .is_some_and(|record| recently_claimed(root, &record, updated, now));
+            // A checkout that was missing at the selection may be back by now,
+            // moved or mounted again. The next sweep weighs its view anew.
+            let claimed_since = read_view_record(&record_path).is_some_and(|record| {
+                recently_claimed(root, &record, updated, now)
+                    || (!live && record.checkout_is_live(root))
+            });
             // Before Cargo's locks are taken: releasing them truncates the
             // lock files, which would date this sweep's own touch as a build.
             // Selected on the age it had then. A build that took no lease can
@@ -1882,43 +2731,55 @@ fn collect_with(
             // and an age that cannot be read again is no age: next sweep.
             let changed_since =
                 untracked && newest_modification(&directory).is_none_or(|secs| secs > updated);
-            let in_use = match cargo_locks(&directory) {
-                Ok(locks) => locks.is_none(),
+            before_cargo_locks(&directory);
+            let (in_use, written_since) = match cargo_locks(&directory) {
+                Ok(Some(locks)) => {
+                    retirement_locks = Some(locks);
+                    // Directory mtimes are unaffected by opening Cargo's lock
+                    // files. Read them while the acquired locks exclude builds,
+                    // so a build completing during lock acquisition counts too.
+                    (
+                        false,
+                        !untracked
+                            && (written.1
+                                || crate::target_units::WriteTimes::read(&directory)
+                                    .changed_since(&written.0)),
+                    )
+                }
+                Ok(None) => (true, false),
                 Err(error) => {
                     log::warn!(
                         "could not tell whether {} is in use: {error}",
                         directory.display()
                     );
-                    true
+                    (true, false)
                 }
             };
             // A build that placed it meanwhile has written the record it
             // lacked, and is no longer an orphan to take.
             let recorded_since = untracked && record_path.exists();
-            if claimed_since || in_use || recorded_since || changed_since {
+            if claimed_since || in_use || recorded_since || changed_since || written_since {
                 outcome.kept_active_views += 1;
                 continue;
             }
         }
-        // Moved aside in one step, under the reservation, before its files
-        // go. The record goes under it too: a command that arrives meanwhile
-        // waits in its shared lock, and must find neither the directory nor a
-        // record when it gets through, or the record it then writes could be
-        // the one taken here, leaving its new directory invisible to every
-        // later collection. It waits for no longer than a rename and an
-        // unlink, then places a fresh view, the same as it would after the
-        // removal finished; the directory moved aside is not at any path it
-        // looks at, and its files are deleted after the release so that
-        // command does not wait for the deletion.
-        //
-        // Holding Cargo's lock instead would not keep a build out: unlinking
-        // the lock file frees it, and Cargo simply creates another. Windows
-        // refuses the rename while anything inside is open, which is the same
-        // answer.
+        // Retire and mkdir the replacement under the exclusive reservation.
+        // Keep Cargo locks through this on Unix. Windows forbids renaming a
+        // directory with open files: close our own handles immediately before
+        // the rename, which still refuses a concurrent Cargo writer's handles.
+        // Delete only the renamed tree, never the replacement path.
+        #[cfg(windows)]
+        drop(retirement_locks.take());
+        let mut placeholder_failed = false;
         let aside = if dry_run {
             Ok(None)
         } else {
-            retire_view(&directory).map(Some)
+            retire_with_placeholder(&directory, live && !untracked, |path| {
+                let created = std::fs::create_dir(path);
+                placeholder_failed = created.is_err();
+                created
+            })
+            .map(Some)
         };
         let aside = match aside {
             Ok(aside) => {
@@ -1959,6 +2820,7 @@ fn collect_with(
                 continue;
             }
         };
+        let placeholder = !dry_run && live && !untracked && aside.is_some();
         if !dry_run {
             after_removal();
         }
@@ -1975,6 +2837,7 @@ fn collect_with(
                 || directory.exists());
         if !dry_run
             && !superseded
+            && !placeholder
             && let Err(error) = std::fs::remove_file(&record_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -1983,6 +2846,7 @@ fn collect_with(
                 record_path.display()
             );
         }
+        drop(retirement_locks);
         drop(reservation);
         if let Some(aside) = aside {
             // Each file is credited once it is gone. Should the deletion
@@ -1992,6 +2856,13 @@ fn collect_with(
             // disk until then stays in what remains.
             let removal = crate::disk_usage::remove_measured_tree(&aside, &mut ledger, &files);
             outcome.credit_views(&removal);
+            // A full disk can refuse the placeholder until the old outputs
+            // are gone. Try once more now that they are, but only under a
+            // fresh reservation and while the record still names this
+            // checkout: `mbx clean` may have removed both meanwhile.
+            if placeholder && placeholder_failed {
+                retry_placeholder(&directory, &record_path);
+            }
         }
     }
     outcome.remaining_bytes = ledger.total();
@@ -2036,8 +2907,7 @@ fn recently_claimed(root: &Path, record: &ViewRecord, updated: u64, now: u64) ->
     if record.updated_secs > updated {
         return true;
     }
-    now.saturating_sub(record.updated_secs) <= RECENTLY_CLAIMED
-        && crate::store::checkout_is_live_on(root, &record.workspace_root)
+    now.saturating_sub(record.updated_secs) <= RECENTLY_CLAIMED && record.checkout_is_live(root)
 }
 
 /// Where a view goes while its files are removed.
@@ -2170,6 +3040,7 @@ fn record_view(root: &Path, workspace_root: &Path) -> Result<()> {
         version: VIEW_RECORD_VERSION,
         workspace_root: workspace_root.to_path_buf(),
         updated_secs: now_secs(),
+        volume: crate::store::checkout_volume(root, workspace_root),
     };
     let mut contents = serde_json::to_vec(&record)?;
     contents.push(b'\n');

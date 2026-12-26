@@ -21,13 +21,16 @@
 
 use crate::{
     ActionDiagnostic, BlobPackLimits, BlobSource, BlobUpload, CacheDigest, RemoteActionResult,
-    RemoteCacheClient,
+    RemoteCacheClient, is_remote_unreachable,
+    reachability::{failed_as_unreachable, was_unsent_after_a_failed_request},
+    was_skipped_as_unreachable,
 };
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt, stream};
 use log::warn;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -139,6 +142,13 @@ pub(crate) trait UploadSink: Send + Sync {
     fn record_blob_pack_uploaded(&self, blobs: u64);
     /// Record an upload that did not publish, having already been reported.
     fn record_upload_failure(&self);
+    /// Record an upload that was not attempted because the remote cache is
+    /// unreachable, which was reported once when that was found.
+    fn record_upload_skipped(&self);
+    /// Record a request that was sent and failed without being the outcome of
+    /// one upload: a pack, or asking what the server accepts. The uploads it
+    /// was for are each recorded on their own.
+    fn record_request_failure(&self);
 }
 
 enum QueuedUpload {
@@ -149,7 +159,13 @@ enum QueuedUpload {
     },
     ActionResult {
         result: RemoteActionResult,
+        /// The local copy of the action descriptor, read for its kind and
+        /// schema before the upload. `None` when the CAS does not hold it.
+        descriptor: Option<PathBuf>,
         prerequisites: Vec<UploadTicket>,
+        /// Records for this action that can no longer be restored, any of
+        /// which the upload overwrites.
+        broken: Vec<RemoteActionResult>,
         done: tokio::sync::oneshot::Sender<UploadOutcome>,
     },
 }
@@ -294,6 +310,8 @@ impl UploadQueue {
     pub(crate) fn queue_action_result(
         &self,
         result: &RemoteActionResult,
+        descriptor: Option<PathBuf>,
+        broken: Vec<RemoteActionResult>,
         connection: &ConnectionUploads,
     ) {
         let mut prerequisites = connection.prerequisites();
@@ -319,7 +337,9 @@ impl UploadQueue {
             .insert(result.action.clone(), ticket);
         self.push(QueuedUpload::ActionResult {
             result: result.clone(),
+            descriptor,
             prerequisites,
+            broken,
             done,
         });
     }
@@ -443,12 +463,15 @@ impl Inner {
             return self.run_phase(blobs).await;
         }
         // A negotiation this cannot complete is not worth failing the uploads
-        // over; individual requests still publish everything.
-        let limits = self
-            .remote
-            .blob_pack_upload_limits()
-            .await
-            .unwrap_or_default();
+        // over; individual requests still publish everything, and each reports
+        // what stops it.
+        let limits = match self.remote.blob_pack_upload_limits().await {
+            Ok(limits) => limits,
+            Err(error) => {
+                self.note_outage_found_by(&error);
+                None
+            }
+        };
         let Some(limits) = limits else {
             return self.run_phase(blobs).await;
         };
@@ -489,7 +512,7 @@ impl Inner {
                 let _ = member.done.send(UploadOutcome::Skipped);
             }
         }
-        if present.len() < 2 || self.remote.writes_abandoned() {
+        if present.len() < 2 || self.remote.writes_abandoned() || self.remote.is_unreachable() {
             self.upload_members(present).await;
             return;
         }
@@ -509,9 +532,13 @@ impl Inner {
             };
             self.remote.put_blob_pack(&uploads).await
         };
-        // An attempt that tripped the budget is already reported; its members
-        // fail fast below without a second warning.
-        if self.remote.writes_abandoned() && receipt.is_err() {
+        // An attempt that tripped the budget, or found the remote unreachable,
+        // is already reported; its members fail fast below without a second
+        // warning.
+        if let Err(error) = &receipt
+            && (self.remote.writes_abandoned() || is_remote_unreachable(error))
+        {
+            self.note_outage_found_by(error);
             return self.upload_members(present).await;
         }
         match receipt {
@@ -556,12 +583,74 @@ impl Inner {
             }
             QueuedUpload::ActionResult {
                 result,
+                descriptor,
                 prerequisites,
+                broken,
                 done,
             } => {
-                let outcome = self.upload_action_result(&result, prerequisites).await;
+                let outcome = self
+                    .upload_action_result(&result, descriptor.as_deref(), prerequisites, &broken)
+                    .await;
                 let _ = done.send(outcome);
             }
+        }
+    }
+
+    /// Whether this session is not publishing right now, in which case the
+    /// upload being considered is counted as not published.
+    ///
+    /// Either reason was reported once when it arose: the remote became
+    /// unreachable, or failed uploads spent their budget. Repeating it per
+    /// object would bury that line.
+    fn stopped(&self) -> bool {
+        if self.remote.is_unreachable() {
+            self.sink.record_upload_skipped();
+            true
+        } else if self.remote.writes_abandoned() {
+            self.sink.record_upload_failure();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Count the request behind `error` as failed if it was sent and showed
+    /// the remote to be unreachable.
+    ///
+    /// This is for a request that is not one upload: a pack, or asking what
+    /// the server accepts. Its failure gets no warning beyond the outage's and
+    /// the uploads it was for are then recorded as not sent, so without this
+    /// the request that found the outage would be counted nowhere. One that
+    /// was refused unsent is not a request, and is left to those uploads.
+    fn note_outage_found_by(&self, error: &eyre::Report) {
+        if failed_as_unreachable(error) {
+            self.sink.record_request_failure();
+        }
+    }
+
+    /// Whether `error` is an upload failing because publishing stopped while
+    /// it was under way, in which case it is counted as not published.
+    fn stopped_by(&self, error: &eyre::Report) -> bool {
+        if was_unsent_after_a_failed_request(error) {
+            // Asking what the server accepts ahead of this upload is what
+            // showed the outage. That request was sent, and the upload was
+            // not.
+            self.sink.record_request_failure();
+            self.sink.record_upload_skipped();
+            true
+        } else if was_skipped_as_unreachable(error) {
+            self.sink.record_upload_skipped();
+            true
+        } else if is_remote_unreachable(error) {
+            // The upload whose failed connection showed the outage. It was
+            // attempted, and the outage's own warning reports it.
+            self.sink.record_upload_failure();
+            true
+        } else if self.remote.writes_abandoned() {
+            self.sink.record_upload_failure();
+            true
+        } else {
+            false
         }
     }
 
@@ -577,10 +666,7 @@ impl Inner {
             self.sink.record_upload_failure();
             return UploadOutcome::Skipped;
         }
-        // Reported once when the budget ran out; repeating it per object would
-        // bury that line.
-        if self.remote.writes_abandoned() {
-            self.sink.record_upload_failure();
+        if self.stopped() {
             return UploadOutcome::Failed;
         }
         let _permit = match self.transfers.acquire().await {
@@ -591,8 +677,7 @@ impl Inner {
             Ok(permit) => permit,
             Err(_) => return UploadOutcome::Failed,
         };
-        if self.remote.writes_abandoned() {
-            self.sink.record_upload_failure();
+        if self.stopped() {
             return UploadOutcome::Failed;
         }
         let upload = BlobUpload {
@@ -605,8 +690,7 @@ impl Inner {
                 UploadOutcome::Uploaded
             }
             Err(error) => {
-                if self.remote.writes_abandoned() {
-                    self.sink.record_upload_failure();
+                if self.stopped_by(&error) {
                     return UploadOutcome::Failed;
                 }
                 if missing_source(&error) {
@@ -630,14 +714,15 @@ impl Inner {
     async fn upload_action_result(
         &self,
         result: &RemoteActionResult,
+        descriptor: Option<&Path>,
         prerequisites: Vec<UploadTicket>,
+        broken: &[RemoteActionResult],
     ) -> UploadOutcome {
         for prerequisite in prerequisites {
             if !prerequisite.await.published() {
-                // The budget running out is what failed the blob, and that was
-                // reported once already.
-                if self.remote.writes_abandoned() {
-                    self.sink.record_upload_failure();
+                // Publishing having stopped is what failed the blob, and that
+                // was reported once already.
+                if self.stopped() {
                     return UploadOutcome::Failed;
                 }
                 // The server validates an action result against the blobs it
@@ -650,6 +735,28 @@ impl Inner {
                 return UploadOutcome::Skipped;
             }
         }
+        // The server reads the descriptor's kind and schema and rejects a
+        // schema newer than it knows, so an upload it would refuse is not sent.
+        let schema = match descriptor.map(Path::to_path_buf) {
+            // A slow CAS read must not hold a runtime worker.
+            Some(path) => tokio::task::spawn_blocking(move || action_schema(&path))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(ActionSchema { kind, version }) = schema {
+            match self.remote.accepts_action_schema(&kind, version).await {
+                Ok(true) => {}
+                Ok(false) => return UploadOutcome::Skipped,
+                // Asking found the remote unreachable, which is the only
+                // failure that stops the upload, and has been reported.
+                Err(error) => {
+                    self.stopped_by(&error);
+                    return UploadOutcome::Failed;
+                }
+            }
+        }
         let _permit = match self.transfers.acquire().await {
             Ok(permit) => permit,
             Err(_) => return UploadOutcome::Failed,
@@ -658,18 +765,21 @@ impl Inner {
             Ok(permit) => permit,
             Err(_) => return UploadOutcome::Failed,
         };
-        if self.remote.writes_abandoned() {
-            self.sink.record_upload_failure();
+        if self.stopped() {
             return UploadOutcome::Failed;
         }
-        match self.remote.put_action_result(result).await {
+        let put = if broken.is_empty() {
+            self.remote.put_action_result(result).await
+        } else {
+            self.remote.replace_action_result(result, broken).await
+        };
+        match put {
             Ok(()) => {
                 self.sink.record_action_uploaded();
                 UploadOutcome::Uploaded
             }
             Err(error) => {
-                if self.remote.writes_abandoned() {
-                    self.sink.record_upload_failure();
+                if self.stopped_by(&error) {
                     return UploadOutcome::Failed;
                 }
                 warn!(
@@ -681,6 +791,20 @@ impl Inner {
             }
         }
     }
+}
+
+/// The fields a cache server reads from an action descriptor to choose its
+/// validator.
+#[derive(Deserialize)]
+struct ActionSchema {
+    kind: String,
+    version: u8,
+}
+
+/// The kind and schema an action descriptor declares, or `None` for a
+/// descriptor that is gone or does not declare both.
+fn action_schema(path: &Path) -> Option<ActionSchema> {
+    serde_json::from_slice(&crate::local::read_untouched(path).ok()?).ok()
 }
 
 fn ticket_channel() -> (tokio::sync::oneshot::Sender<UploadOutcome>, UploadTicket) {

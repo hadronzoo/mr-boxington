@@ -108,6 +108,7 @@ fn coloured_test_results_count_as_they_arrive() {
 /// toolchain selectors and placement configuration do not hide the Cargo verb.
 #[test]
 fn argument_injection_preserves_command_and_program_arguments() {
+    const FORMAT: &str = "--message-format=json,json-diagnostic-rendered-ansi";
     let args = vec![
         "run".into(),
         "--bin=server".into(),
@@ -118,12 +119,33 @@ fn argument_injection_preserves_command_and_program_arguments() {
         cargo_arguments(&args),
         [
             "run",
-            "--bin=server",
             "--message-format=json,json-diagnostic-rendered-ansi",
+            "--bin=server",
             "--",
             "--message-format=custom"
         ]
     );
+    // `cargo run` passes everything from the first positional argument on to
+    // the program, with or without a `--`, so the flag must precede it.
+    for (args, expected) in [
+        (vec!["run", "tui"], vec!["run", FORMAT, "tui"]),
+        (
+            vec!["run", "--release", "tui", "--flag"],
+            vec!["run", FORMAT, "--release", "tui", "--flag"],
+        ),
+        (
+            vec!["run", "tui", "--", "--flag"],
+            vec!["run", FORMAT, "tui", "--", "--flag"],
+        ),
+        (
+            vec!["+stable", "r", "tui"],
+            vec!["+stable", "r", FORMAT, "tui"],
+        ),
+    ] {
+        let args: Vec<String> = args.into_iter().map(Into::into).collect();
+        assert!(eligible(&args), "{args:?}");
+        assert_eq!(cargo_arguments(&args), expected, "{args:?}");
+    }
     assert!(eligible(&args));
     let prefixed = vec!["+stable".into(), "test".into(), "--".into(), "works".into()];
     assert!(eligible(&prefixed));
@@ -873,4 +895,81 @@ fn block_height_stays_within_half_the_terminal() {
     assert_eq!(block_height(30), 15);
     assert_eq!(block_height(42), 21);
     assert_eq!(block_height(200), 27);
+}
+
+/// Feed ConPTY reads to a build-mode decoder, flushing after each as an idle
+/// reader does, and return what reached the frame.
+fn decode_reads(model: &mut Model, reads: &[&[u8]]) -> Vec<u8> {
+    let mut screen = Screen {
+        frame: drawn_frame(),
+        diagnostics: crate::logging::Capture::start(),
+    };
+    let mut decoder = Decoder::default();
+    let mut proxy = false;
+    for bytes in reads {
+        decoder
+            .feed(
+                bytes,
+                model,
+                &mut screen,
+                Mode::Build,
+                &mut proxy,
+                &AgentStats::default,
+            )
+            .unwrap();
+        decoder
+            .flush_partial(&mut screen, model.build_finished)
+            .unwrap();
+    }
+    assert!(decoder.pending.is_empty() && !decoder.partial);
+    let held = std::mem::take(&mut screen.frame.held);
+    screen.commit();
+    held
+}
+
+#[test]
+fn conpty_progress_erases_do_not_become_blank_rows() {
+    let mut model = Model::new(&["build".into()]);
+    // Captured from ConPTY: the erase and its CR arrive in separate reads.
+    let held = decode_reads(&mut model, &[b"\x1b[4096X\x1b[4096C", b"\r"]);
+    assert!(held.is_empty(), "{held:?}");
+}
+
+#[test]
+fn conpty_startup_sequences_do_not_expose_the_first_json_line() {
+    let mut model = Model::new(&["build".into()]);
+    let held = decode_reads(
+        &mut model,
+        &[
+            b"\x1b[?9001h\x1b[?1004h",
+            b"\x1b[m\x1b]0;W:\\cargo\\bin\\cargo.EXE\x07\x1b[?25h",
+            b"{\"reason\":\"build-finished\",\"success\":true}\r\n",
+        ],
+    );
+    assert_eq!(model.build_ok, Some(true));
+    // Only the LF that the swallowed CR leaves behind may remain.
+    assert!(matches!(held.as_slice(), b"" | b"\n"), "{held:?}");
+}
+
+#[test]
+fn a_first_json_line_split_after_startup_sequences_is_still_read() {
+    let mut model = Model::new(&["build".into()]);
+    let held = decode_reads(
+        &mut model,
+        &[
+            b"\x1b[m\x1b]0;cargo.EXE\x07\x1b[?25h{\"reason\":\"build-",
+            b"finished\",\"success\":true}\r\n",
+        ],
+    );
+    assert_eq!(model.build_ok, Some(true));
+    assert!(matches!(held.as_slice(), b"" | b"\n"), "{held:?}");
+}
+
+#[test]
+fn control_only_output_is_told_apart_from_readable_output() {
+    assert!(is_control_only(b"\x1b[4096X\x1b[4096C\r"));
+    assert!(is_control_only(b"\x1b]0;title\x1b\\"));
+    for output in [&b"\r\n"[..], b"   ", b"50%\r", b"\x1b[32mok\x1b[m\r"] {
+        assert!(!is_control_only(output), "{output:?}");
+    }
 }

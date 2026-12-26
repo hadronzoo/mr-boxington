@@ -1,13 +1,14 @@
 use super::cache::{
-    GcActionStoreReport, GcGeneratedReport, GcIncrementalReport, GcReport, GcTargetReport,
-    print_json,
+    GcActionStoreReport, GcBuildServerReport, GcGeneratedReport, GcIncrementalReport, GcReport,
+    GcTargetReport, print_json,
 };
-use crate::config::{Config, MinFree, RetentionSettings};
+use crate::build_server::inputs as build_server;
+use crate::config::{Config, RetentionSettings, SweepTriggers};
 use crate::{store, target};
 use bytesize::ByteSize;
 use eyre::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// Where the collector a build started leaves what it freed, for the next
@@ -26,10 +27,17 @@ const SWEEP_LOG: &str = "gc/v1/sweep.log";
 /// an explicit `mbx gc` waits its turn.
 const COLLECTOR_LOCK: &str = "gc/v1/collector.lock";
 
+/// Where a finished collection leaves how much space the cache's disks had
+/// free, for builds to measure what they have lost since. See [`FreeSpace`].
+pub(super) const SWEEP_FREE_SPACE: &str = "gc/v1/last-sweep-free";
+
 /// The longest a build waits between sweeps while a disk is short of
-/// `gc.min_free_size`. Several builds at once can fill a disk well inside the
-/// usual hour, and a sweep that finds nothing left to free costs a walk in a
-/// detached process, not time on a build.
+/// `gc.min_free_size`, or has lost more than `gc.max_growth_size` of free
+/// space since the last collection. Several builds at once can fill a disk
+/// well inside the usual hour, and a sweep that finds nothing left to free
+/// costs a walk in a detached process, not time on a build. It is also the
+/// least those sweeps wait for one another, so a burst of builds cannot start
+/// a collector after every one of them.
 pub(super) const LOW_DISK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// A low-disk sweep may need several passes over one tier, because links and
@@ -104,9 +112,16 @@ pub(super) fn run(
     if !dry_run {
         collector.lock()?;
     }
+    // Outside every combined budget: what a build server keeps for other
+    // machines is held to its own. First, so the limits below see the disk
+    // it gave back.
+    let build_server = collect_build_server_first(config, retention, dry_run);
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
-    let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let (incremental_limit, incremental_budget) =
+        incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let incremental_disk =
+        incremental_disk(config, retention, low_disk.is_some(), incremental_budget);
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
@@ -124,7 +139,7 @@ pub(super) fn run(
         retention.incremental_max_age,
         dry_run,
         // A short disk takes the last hour's units too.
-        low_disk.is_none(),
+        incremental_disk,
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     ) {
@@ -157,14 +172,18 @@ pub(super) fn run(
         reserved_bytes,
         &mut low_disk,
     );
-    // First, ahead of the removals it explains, all of which print below.
+    // Printed first, ahead of the removals it explains, but with them: after
+    // everything is collected and the free space recorded, because printing
+    // to a closed pipe ends the run.
+    let mut low_disk_notice = Vec::new();
     if let Some(disk) = &low_disk
         && !json
     {
-        println!("{}", disk.describe(dry_run));
+        low_disk_notice.push(disk.describe(dry_run));
         if dry_run {
-            println!(
+            low_disk_notice.push(
                 "a real run measures the disk again after each step, so it may remove fewer target directories"
+                    .to_owned(),
             );
         }
     }
@@ -172,6 +191,7 @@ pub(super) fn run(
         &config.target.root,
         target_budget,
         retention.target_max_age,
+        retention.target_early_removal(),
         &retention.target_precedence,
         running_programs,
         dry_run,
@@ -193,6 +213,7 @@ pub(super) fn run(
     if !dry_run {
         crate::scheduler::prune_flights(&config.cache_dir);
         crate::scheduler::prune_test_history(&config.cache_dir);
+        prune_probe_records(config);
     }
     // The stale-compiler pass runs first and deletes for real, so a budget
     // sweep that fails afterwards must still get credit for what it freed.
@@ -238,16 +259,19 @@ pub(super) fn run(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            let mut freed_bytes = incremental.removed_bytes + generated.removed_bytes;
+            let mut freed_bytes = incremental.removed_bytes
+                + generated.removed_bytes
+                + build_server
+                    .as_ref()
+                    .map_or(0, |outcome| outcome.removed_bytes);
+            let mut target_lines = Vec::new();
             match pruned {
                 Ok(pruned) => {
                     // Credit what the targets gave back even though the store
                     // sweep failed: those bytes are gone from the disk either way.
                     freed_bytes = freed_bytes.saturating_add(pruned.freed_bytes());
                     if !json {
-                        for line in target_removals(&pruned, dry_run) {
-                            println!("{line}");
-                        }
+                        target_lines = target_removals(&pruned, dry_run);
                     }
                 }
                 Err(prune_error) => {
@@ -268,14 +292,33 @@ pub(super) fn run(
                 .saturating_add(stale_bytes);
             freed_bytes = freed_bytes.saturating_add(low_disk.freed_target_bytes);
             record_collection(&store, low_store_bytes, freed_bytes, dry_run);
+            if !dry_run {
+                // Before the report, as below: printing to a closed pipe ends
+                // the run, and the targets and private state are already gone.
+                record_free_space(config);
+            }
             if !json {
+                for line in low_disk_notice.into_iter().chain(target_lines) {
+                    println!("{line}");
+                }
                 print_incremental_removals(&incremental, dry_run);
                 print_generated_removals(&generated, dry_run);
+                print_build_server_removals(build_server.as_ref(), dry_run);
                 for line in low_disk.lines {
                     println!("{line}");
                 }
             }
             if !dry_run {
+                // What the store holds is unknown, so its record stays as it
+                // was; what the build server holds is not.
+                if let Some(bytes) =
+                    build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref())
+                {
+                    build_server::record_holding(
+                        &build_server::state_dir(&config.cache_dir),
+                        bytes,
+                    );
+                }
                 warn_if_still_low(config, retention);
             }
             return Err(error);
@@ -298,6 +341,11 @@ pub(super) fn run(
         .map_or(0, target::CollectionOutcome::freed_bytes)
         .saturating_add(incremental.removed_bytes)
         .saturating_add(generated.removed_bytes)
+        .saturating_add(
+            build_server
+                .as_ref()
+                .map_or(0, |outcome| outcome.removed_bytes),
+        )
         .saturating_add(low_disk.freed_target_bytes);
     record_collection(
         &store,
@@ -305,8 +353,24 @@ pub(super) fn run(
         target_freed_bytes,
         dry_run,
     );
+    if !dry_run {
+        // What the disks have free now is what later builds measure growth
+        // from: without this, the space this run freed would hide as much
+        // growth from them until the next automatic sweep. Recorded before
+        // the report, which a failed target collection or a closed pipe ends
+        // early with everything else already removed.
+        record_free_space(config);
+    }
     let final_non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);
+    if !dry_run {
+        record_holdings(
+            config,
+            report_outcome.remaining_bytes,
+            final_non_store_bytes,
+            build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
+        );
+    }
     if let Some(warning) = total_budget_warning(
         retention,
         final_non_store_bytes.map(|bytes| report_outcome.remaining_bytes.saturating_add(bytes)),
@@ -323,6 +387,7 @@ pub(super) fn run(
             max_total_bytes: retention.max_total_bytes,
             target_max_bytes: retention.target_max_bytes,
             incremental_max_bytes: retention.incremental_max_bytes,
+            build_server_max_bytes: retention.build_server_max_bytes,
             dry_run,
             action_store: GcActionStoreReport {
                 removed_objects: report_outcome.removed_objects,
@@ -336,13 +401,21 @@ pub(super) fn run(
             targets: low_disk.target_report(&pruned),
             incremental: merged_incremental_report(&incremental, low_disk.incremental.as_ref()),
             generated: merged_generated_report(&generated, low_disk.generated.as_ref()),
+            build_server: merged_build_server_report(
+                build_server.as_ref(),
+                low_disk.build_server.as_ref(),
+            ),
         })?;
     } else {
+        for line in low_disk_notice {
+            println!("{line}");
+        }
         print_gc_store_outcome(&report_outcome, dry_run);
         // This collection is independent of the managed-target walk below,
         // so report it even if that walk failed.
         print_incremental_removals(&incremental, dry_run);
         print_generated_removals(&generated, dry_run);
+        print_build_server_removals(build_server.as_ref(), dry_run);
         let pruned = pruned?;
         for line in target_removals(&pruned, dry_run) {
             println!("{line}");
@@ -407,6 +480,122 @@ fn merged_generated_report(
         remaining_directories: last.remaining_directories,
         remaining_bytes: last.remaining_bytes,
     }
+}
+
+pub(super) fn merged_build_server_report(
+    initial: Option<&build_server::PruneOutcome>,
+    low_disk: Option<&build_server::PruneOutcome>,
+) -> GcBuildServerReport {
+    let mut total = initial.cloned().unwrap_or_default();
+    if let Some(low_disk) = low_disk {
+        total.add(low_disk);
+    }
+    GcBuildServerReport {
+        removed_inputs: total.removed_inputs,
+        removed_sandboxes: total.removed_sandboxes,
+        removed_bytes: total.removed_bytes,
+        remaining_inputs: total.remaining_inputs,
+        remaining_bytes: total.remaining_bytes,
+    }
+}
+
+/// [`collect_build_server_with`] to a fixed limit.
+#[cfg(test)]
+pub(super) fn collect_build_server(
+    config: &Config,
+    max_bytes: Option<u64>,
+    dry_run: bool,
+) -> Option<build_server::PruneOutcome> {
+    collect_build_server_with(config, dry_run, |_| max_bytes)
+}
+
+/// What build-server inputs to record for other accounts: the size the last
+/// collection left, but only once it saw every input. Unknown or partial, the
+/// earlier record stands rather than a figure too small.
+pub(super) fn build_server_holding(
+    initial: Option<&build_server::PruneOutcome>,
+    low_disk: Option<&build_server::PruneOutcome>,
+) -> Option<u64> {
+    low_disk
+        .or(initial)
+        .filter(|outcome| outcome.unlisted == 0)
+        .map(|outcome| outcome.remaining_bytes)
+}
+
+/// Collect what this machine keeps as a build server: inputs past their age
+/// or the size `limit` gives, least recently used first, and sandboxes that
+/// processes which died left. `None` on a machine that has never served.
+///
+/// A real run waits for a server that is collecting them already, so what it
+/// reports is what is there, and asks for the limit only then, so a prune
+/// that finished meanwhile does not skew what the limit measures. A failure
+/// is logged and counts as nothing freed.
+fn collect_build_server_with(
+    config: &Config,
+    dry_run: bool,
+    limit: impl FnOnce(&Path) -> Option<u64>,
+) -> Option<build_server::PruneOutcome> {
+    let state = build_server::state_dir(&config.cache_dir);
+    if !state.is_dir() {
+        return None;
+    }
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(build_server::lock(&state, true)?)
+    };
+    let max_bytes = limit(&state);
+    match build_server::collect(
+        &state,
+        max_bytes,
+        Some(build_server::INPUT_RETENTION),
+        dry_run,
+    ) {
+        Ok(outcome) => {
+            if outcome.unlisted > 0 {
+                log::warn!(
+                    "{} build-server input directories under {} could not be listed; what they hold is not counted{}",
+                    outcome.unlisted,
+                    state.display(),
+                    if dry_run { "" } else { " or collected" }
+                );
+            }
+            Some(outcome)
+        }
+        Err(error) => {
+            log::warn!("build-server inputs were not collected: {error:#}");
+            build_server::stats(&state)
+        }
+    }
+}
+
+fn print_build_server_removals(outcome: Option<&build_server::PruneOutcome>, dry_run: bool) {
+    for line in build_server_removal_lines(outcome, dry_run) {
+        println!("{line}");
+    }
+}
+
+/// One line describing what a sweep freed of a build server's inputs.
+pub(super) fn build_server_removal_lines(
+    outcome: Option<&build_server::PruneOutcome>,
+    dry_run: bool,
+) -> Vec<String> {
+    let Some(outcome) = outcome.filter(|outcome| outcome.removed_anything()) else {
+        return Vec::new();
+    };
+    let verb = if dry_run { "would remove" } else { "removed" };
+    let sandboxes = match outcome.removed_sandboxes {
+        0 => String::new(),
+        1 => " and 1 abandoned sandbox".to_owned(),
+        count => format!(" and {count} abandoned sandboxes"),
+    };
+    vec![format!(
+        "{verb} {} build-server inputs{sandboxes} ({} logical); {} inputs ({} logical) remain",
+        outcome.removed_inputs,
+        ByteSize::b(outcome.removed_bytes).display().iec(),
+        outcome.remaining_inputs,
+        ByteSize::b(outcome.remaining_bytes).display().iec(),
+    )]
 }
 
 pub(super) fn merged_target_report(
@@ -776,14 +965,15 @@ pub(super) struct Sweep {
     pub(super) lines: Vec<String>,
 }
 
-/// Keep the store inside its budget, at most once per configured interval.
+/// Keep the store inside its budget, at most once per [`sweep_interval`].
 ///
 /// A sweep that fails is logged and forgotten: the build that scheduled it
 /// is already over, and its exit status is the build's answer, not the
 /// collector's. What it freed is returned so the lifetime totals can count it.
 /// The caller holds the collector lock across the due check, body, and stamp.
-/// Only a returning body records completion: a collector killed when a
-/// sandboxed build exits leaves the next build free to retry.
+/// Only a returning body records completion, and with it the free space
+/// growth is measured from: a collector killed when a sandboxed build exits
+/// leaves the next build free to retry.
 pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Sweep {
     if !config.gc.auto {
         return Sweep::default();
@@ -797,11 +987,28 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
     if let Err(error) = store::record_sweep(&store) {
         log::warn!("failed to record the completed sweep: {error}");
     }
+    record_free_space(config);
     sweep
 }
 
 /// Run every collection belonging to one automatic sweep.
-fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
+/// Forget remembered Cargo lookups for checkouts that no longer exist.
+fn prune_probe_records(config: &Config) {
+    let store = config.store_dir();
+    // A lookup does not say which volume its checkout was on, so the checkout's
+    // own record does. This runs before the store sweep removes that record.
+    let volumes = store::checkout_volumes(&store);
+    mbx_cache_cargo::prune_probe_records(
+        &config.cache_dir,
+        |path| {
+            let volume = path.ancestors().find_map(|root| volumes.get(root));
+            store::recorded_checkout_is_live(&store, path, volume.and_then(Option::as_deref))
+        },
+        false,
+    );
+}
+
+pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
     #[cfg(test)]
     if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
         eprintln!("sweep body entered");
@@ -810,8 +1017,16 @@ fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
     let mut sweep = Sweep::default();
+    let build_server = collect_build_server_first(config, retention, false);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
-    sweep.delta.freed_target_bytes = pruned.freed_bytes;
+    sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
+        build_server
+            .as_ref()
+            .map_or(0, |outcome| outcome.removed_bytes),
+    );
+    sweep
+        .lines
+        .extend(build_server_removal_lines(build_server.as_ref(), false));
     sweep.lines.extend(pruned.removals);
     let non_store_bytes = pruned.remaining_bytes.or_else(|| {
         let target_bytes = target::stats(&config.target.root).ok()?.bytes;
@@ -829,6 +1044,7 @@ fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
+    prune_probe_records(config);
     let selection = store::CompilerSelection {
         max_age: retention.rustc_max_age,
         release: None,
@@ -888,8 +1104,49 @@ fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
         log::warn!("{warning}");
         sweep.lines.push(warning);
     }
+    record_holdings(
+        config,
+        report_outcome.remaining_bytes,
+        non_store_bytes,
+        build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
+    );
     warn_if_still_low(config, retention);
     sweep
+}
+
+/// Leave a record of what this cache occupies after a collection, for other
+/// accounts on the machine whose collections find their disk still short.
+/// See [`crate::shared_disk`].
+fn record_holdings(
+    config: &Config,
+    store_bytes: u64,
+    non_store_bytes: Option<u64>,
+    build_server_bytes: Option<u64>,
+) {
+    let Some(root) = crate::shared_disk::root() else {
+        return;
+    };
+    if let Some(bytes) = build_server_bytes {
+        // A record of its own, which a server's own prune keeps current.
+        build_server::record_holding(&build_server::state_dir(&config.cache_dir), bytes);
+    }
+    let mut cache_bytes = store_bytes;
+    let mut targets = None;
+    if let Some(non_store) = non_store_bytes {
+        if crate::util::same_disk(&config.cache_dir, &config.target.root) {
+            cache_bytes = cache_bytes.saturating_add(non_store);
+        } else {
+            // Targets on a disk of their own count against that disk.
+            let target_bytes = target::stats(&config.target.root).map_or(0, |stats| stats.bytes);
+            cache_bytes = cache_bytes.saturating_add(non_store.saturating_sub(target_bytes));
+            targets = crate::shared_disk::Holding::at(&config.target.root, target_bytes);
+        }
+    }
+    let holdings: Vec<_> = crate::shared_disk::Holding::at(&config.cache_dir, cache_bytes)
+        .into_iter()
+        .chain(targets)
+        .collect();
+    crate::shared_disk::record(&root, &holdings);
 }
 
 /// Begin the sweep log again for the collector holding the sweep lock.
@@ -916,7 +1173,9 @@ fn start_sweep_log(store: &Path) {
 /// lifetime totals are updated by the collector itself.
 ///
 /// The due check here is unlocked, so two builds finishing together may both
-/// start a collector; the collector lock lets exactly one sweep.
+/// start a collector; the collector lock lets exactly one sweep. It reads the
+/// sweep stamp, the free space the last collection recorded, and the disks:
+/// nothing it does walks the cache.
 /// A collector that cannot be started sweeps in this process instead, as
 /// builds always did, so a machine where spawning fails is still collected.
 pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
@@ -924,7 +1183,9 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
         return;
     }
     let store = config.store_dir();
-    if !store::sweep_is_due(&store, sweep_interval(config, retention)) {
+    if !store::sweep_is_due(&store, config.gc.interval.min(LOW_DISK_INTERVAL))
+        || !store::sweep_is_due(&store, sweep_interval(config, retention))
+    {
         return;
     }
     if let Err(error) = spawn_collector(config) {
@@ -935,15 +1196,19 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
     }
 }
 
-/// Start a detached collector after a real compiler miss finds a disk short.
+/// Start a detached collector after a real compiler miss finds a disk short
+/// of `gc.min_free_size`, or the cache's disks more than `gc.max_growth_size`
+/// fuller than the last collection left them.
 ///
+/// A build that runs for an hour, or a dozen that overlap, would otherwise
+/// reach neither check until one of them ended.
 /// The probes and spawner are parameters so the decision stays cheap to test;
 /// the shim supplies the real functions and swallows every failure at its
 /// boundary. The collector checks whether a sweep is due under its lock, so
 /// concurrent shims can race here without sweeping in the foreground.
-pub(crate) fn schedule_low_disk_sweep(
+pub(crate) fn schedule_sweep_after_compile(
     config: &Config,
-    min_free: MinFree,
+    triggers: SweepTriggers,
     disk_space: &dyn Fn(&Path) -> Option<crate::util::DiskSpace>,
     spawn: &dyn Fn(&Config) -> Result<()>,
 ) {
@@ -951,23 +1216,41 @@ pub(crate) fn schedule_low_disk_sweep(
         return;
     }
 
-    let is_short = |path: &Path| {
-        disk_space(path).is_some_and(|space| space.available < min_free.bytes(space.total))
-    };
-    let cache_short = is_short(&config.cache_dir);
-    let target_short = config.target.views
-        && !crate::util::same_disk(&config.cache_dir, &config.target.root)
-        && is_short(&config.target.root);
-    if !(cache_short || target_short) {
-        return;
-    }
-
     let interval = config.gc.interval.min(LOW_DISK_INTERVAL);
     if !store::sweep_is_due(&config.store_dir(), interval) {
         return;
     }
+    let cache = disk_space(&config.cache_dir);
+    // `None` when the two cannot be compared. A target root that may be a
+    // disk of its own is still probed for being short: asking that of one
+    // disk twice changes no answer.
+    let same_disk = crate::util::same_disk_if_known(&config.cache_dir, &config.target.root);
+    let targets = (config.target.views && same_disk != Some(true))
+        .then(|| disk_space(&config.target.root))
+        .flatten();
+    let short = triggers.min_free.is_some_and(|min_free| {
+        [cache, targets]
+            .into_iter()
+            .flatten()
+            .any(|space| space.available < min_free.bytes(space.total))
+    });
+    // The recorded free space is read only for a disk with room: a short one
+    // is due whatever it has lost.
+    let grown = || {
+        grown_past(config, triggers.max_growth_bytes, || FreeSpace {
+            cache: cache.map(|space| space.available),
+            // As `FreeSpace::measure` has it: only a disk known to be apart.
+            targets: targets
+                .filter(|_| same_disk == Some(false))
+                .map(|space| space.available),
+        })
+    };
+    if !(short || grown()) {
+        return;
+    }
+
     if let Err(error) = spawn(config) {
-        log::debug!("the low-disk collector could not be started: {error:#}");
+        log::debug!("the collector could not be started after a compilation: {error:#}");
     }
 }
 
@@ -1005,10 +1288,10 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
                     .append(true)
                     .open(&log_path)
                 {
-                    Ok(log) => Stdio::from(log),
+                    Ok(log) => Some(log),
                     Err(error) => {
                         log::debug!("failed to open {}: {error}", log_path.display());
-                        Stdio::null()
+                        None
                     }
                 }
             }
@@ -1020,7 +1303,7 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
                         .expect("the sweep log has a parent")
                         .display()
                 );
-                Stdio::null()
+                None
             }
         };
     let mut command = Command::new(executable);
@@ -1032,13 +1315,8 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
         // an mbx command even when current_exe() is a hardlink named cargo;
         // removing the mode alone would still let argv[0] select the shim.
         .env("MBX_CARGO_SHIM_MODE", "0")
-        .env_remove("MBX_CARGO_SHIM_PATH")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr);
-    detach(&mut command);
-    command.spawn().wrap_err("failed to start the collector")?;
-    Ok(())
+        .env_remove("MBX_CARGO_SHIM_PATH");
+    crate::detached::spawn(&mut command, stderr).wrap_err("failed to start the collector")
 }
 
 pub(super) fn collector_lock(store: &Path) -> Result<fslock::LockFile> {
@@ -1047,29 +1325,14 @@ pub(super) fn collector_lock(store: &Path) -> Result<fslock::LockFile> {
     Ok(fslock::LockFile::open(&path)?)
 }
 
-/// Keep the collector out of the terminal's process group, so the interrupt
-/// that stops the next build does not stop a sweep halfway through.
-#[cfg(unix)]
-fn detach(command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-#[cfg(windows)]
-fn detach(command: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-}
-
 /// The sweep a build scheduled: `mbx gc --automatic`.
 ///
 /// Records the throttle stamp after the sweep returns, counts what it freed
 /// toward the lifetime totals, and leaves the description for the next build.
 /// A panic hook also records the stamp before an abort, so crashes wait their
 /// turn while collectors killed by a sandbox exiting can retry on the next
-/// build. Its own stderr is the sweep log.
+/// build, and the free space with it, as every sweep that stamps does. Its
+/// own stderr is the sweep log.
 pub(super) fn run_automatic(config: &Config, retention: &RetentionSettings) -> Result<()> {
     let store = config.store_dir();
     let mut collector = collector_lock(&store)?;
@@ -1086,8 +1349,14 @@ pub(super) fn run_automatic(config: &Config, retention: &RetentionSettings) -> R
         std::panic::take_hook().into();
     let chained = std::sync::Arc::clone(&previous);
     let panic_store = store.clone();
+    let panic_config = config.clone();
     std::panic::set_hook(Box::new(move |info| {
         let _ = store::record_sweep(&panic_store);
+        // With the stamp, as a sweep that returns leaves them: growth is
+        // measured from whatever this one freed before it stopped, and a
+        // record older than the stamp would keep counting growth the crashed
+        // sweep was started for, and repeat the crash every few minutes.
+        record_free_space(&panic_config);
         chained(info);
     }));
     let sweep = sweep_store(config, retention);
@@ -1201,7 +1470,10 @@ pub(super) fn prune_targets(
     // slowest, so callers keep this inside the store sweep's throttle.
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, store_reserve);
-    let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let (incremental_limit, incremental_budget) =
+        incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let incremental_disk =
+        incremental_disk(config, retention, low_disk.is_some(), incremental_budget);
     let mut accounting_complete = true;
     let generated = collect_generated_first(
         config,
@@ -1216,7 +1488,7 @@ pub(super) fn prune_targets(
         retention.incremental_max_age,
         false,
         // A short disk takes the last hour's units too.
-        low_disk.is_none(),
+        incremental_disk,
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     );
@@ -1254,6 +1526,7 @@ pub(super) fn prune_targets(
         &config.target.root,
         target_budget,
         retention.target_max_age,
+        retention.target_early_removal(),
         &retention.target_precedence,
         running_programs,
         false,
@@ -1293,16 +1566,21 @@ pub(super) fn prune_targets(
 
 #[derive(Debug, Default)]
 pub(super) struct LowDiskCollection {
+    pub(super) build_server: Option<build_server::PruneOutcome>,
     incremental: Option<crate::incremental::PruneOutcome>,
     generated: Option<crate::out_dir::PruneOutcome>,
     pub(super) targets: Option<target::CollectionOutcome>,
     store: Option<store::GcOutcome>,
     freed_target_bytes: u64,
+    /// Whether `lines` already says what the store kept for pending exports,
+    /// so a later round over the same store does not say it again.
+    reported_kept_exports: bool,
     pub(super) lines: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
 enum LowDiskTier {
+    BuildServer,
     Incremental,
     Generated,
     Targets,
@@ -1320,12 +1598,17 @@ enum LowDiskTier {
 /// only files the store still links frees nothing on paper or on disk, and
 /// the next one reaches candidates that do. The shared store is last because
 /// every checkout pays for a miss there.
+///
+/// A build server's inputs are first: losing one costs a client a transfer of
+/// a source file or some metadata over the network, where every other tier
+/// costs a compilation.
 pub(super) fn collect_low_disk(
     config: &Config,
     retention: &RetentionSettings,
 ) -> LowDiskCollection {
     let mut collection = LowDiskCollection::default();
     for tier in [
+        LowDiskTier::BuildServer,
         LowDiskTier::Incremental,
         LowDiskTier::Generated,
         LowDiskTier::Targets,
@@ -1349,6 +1632,9 @@ fn collect_low_disk_tier(
             return;
         };
         let progressed = match tier {
+            LowDiskTier::BuildServer => {
+                collect_low_disk_build_server(config, shortfall, collection)
+            }
             LowDiskTier::Incremental => {
                 collect_low_disk_incremental(config, retention, shortfall, collection)
             }
@@ -1372,11 +1658,47 @@ fn low_disk_for_tier(
     tier: LowDiskTier,
 ) -> Option<LowDisk> {
     match tier {
-        LowDiskTier::Incremental | LowDiskTier::Generated | LowDiskTier::Store => {
-            low_disk(retention, &config.cache_dir)
-        }
+        LowDiskTier::BuildServer
+        | LowDiskTier::Incremental
+        | LowDiskTier::Generated
+        | LowDiskTier::Store => low_disk(retention, &config.cache_dir),
         LowDiskTier::Targets => low_disk(retention, &config.target.root),
     }
+}
+
+fn collect_low_disk_build_server(
+    config: &Config,
+    shortfall: u64,
+    collection: &mut LowDiskCollection,
+) -> bool {
+    let state = build_server::state_dir(&config.cache_dir);
+    if !state.is_dir() {
+        return false;
+    }
+    let mut measured = true;
+    let Some(outcome) = collect_build_server_with(config, false, |state| {
+        let usage = build_server::listable(state).map(|stats| stats.remaining_bytes);
+        measured = usage.is_some();
+        // Unmeasured, take nothing: collecting to zero would take everything.
+        Some(usage.map_or(u64::MAX, |usage| usage.saturating_sub(shortfall)))
+    }) else {
+        return false;
+    };
+    if !measured {
+        log::warn!("build-server inputs could not be measured during low-disk collection");
+    }
+    let progressed = outcome.removed_anything();
+    collection.freed_target_bytes = collection
+        .freed_target_bytes
+        .saturating_add(outcome.removed_bytes);
+    collection
+        .lines
+        .extend(build_server_removal_lines(Some(&outcome), false));
+    match &mut collection.build_server {
+        Some(total) => total.add(&outcome),
+        None => collection.build_server = Some(outcome),
+    }
+    progressed
 }
 
 fn collect_low_disk_incremental(
@@ -1394,13 +1716,17 @@ fn collect_low_disk_incremental(
         return false;
     };
     let limit = usage.saturating_sub(shortfall);
+    // State that was in use during the sweep before this one may be over the
+    // budget too.
+    let store_reserve = occupied_store_budget(config, retention, config.gc.max_bytes);
+    let budget = incremental_budget(retention, store_reserve);
     // The disk is short: the last hour's units go too.
     let outcome = match crate::incremental::collect(
         &root,
         Some(limit),
         retention.incremental_max_age,
         false,
-        false,
+        incremental_disk(config, retention, true, budget),
         retention.incremental_max_bytes,
     ) {
         Ok(outcome) => outcome,
@@ -1475,11 +1801,15 @@ pub(super) fn collect_low_disk_targets(
     let limit = usage.saturating_sub(shortfall);
     // A short disk outranks a program running from a target, the same as it
     // outranks a target built a moment ago (jdx/mr-boxington#872): only a
-    // lease or Cargo's lock keeps a view here.
+    // lease or Cargo's lock keeps a view here. That is decided for views,
+    // which mbx owns and this collection removes whole. A target directory
+    // mbx does not manage loses the same units as in any other collection,
+    // and a program running from it still keeps it.
     let outcome = match target::collect_by(
         &config.target.root,
         Some(limit),
         retention.target_max_age,
+        retention.target_early_removal(),
         &retention.target_precedence,
         target::RunningPrograms::Ignore,
         false,
@@ -1512,13 +1842,49 @@ fn collect_low_disk_store(
         return false;
     };
     let limit = usage.saturating_sub(shortfall);
-    let outcome = match store::gc_with_sessions(&store, limit, retention.sessions()) {
-        Ok(outcome) => outcome,
+    // A CI job's results wait in the store for the export in its post step,
+    // and a build still running has not yet recorded which ones are its own.
+    // Taking them would not make this machine more usable for that job, only
+    // cost it the build it just ran, so they are not part of what a short
+    // disk can claim. `gc.store_reserve_size` still stops the store from
+    // taking the last of the disk.
+    let swept = match store::gc_for_free_space(&store, limit, retention.sessions()) {
+        Ok(swept) => swept,
         Err(error) => {
             log::warn!("the store was not swept: {error}");
             return false;
         }
     };
+    let kept_export_objects = swept.kept_export_objects;
+    let kept_export_bytes = swept.kept_export_bytes;
+    let export_run_active = swept.export_run_active;
+    let export_lock_probe_failed = swept.export_lock_probe_failed;
+    let export_result_unreadable = swept.export_result_unreadable;
+    let outcome = swept.collected;
+    // Worth a line only when keeping them is why the shortfall was not freed.
+    if kept_export_objects > 0
+        && outcome.remaining_bytes > limit
+        && !collection.reported_kept_exports
+    {
+        collection.reported_kept_exports = true;
+        let why = if export_run_active {
+            "while another process holds the export group lease".to_string()
+        } else if export_lock_probe_failed {
+            "because the export group lease could not be checked".to_string()
+        } else if export_result_unreadable {
+            "because a result an export group recorded could not be read".to_string()
+        } else {
+            format!(
+                "that export groups recorded in the last {} hours and have not exported yet",
+                store::PENDING_EXPORT_GRACE.as_secs() / 3600
+            )
+        };
+        collection.lines.push(format!(
+            "kept {} shared cache objects ({} logical) {why}",
+            kept_export_objects,
+            ByteSize::b(kept_export_bytes).display().iec(),
+        ));
+    }
     let freed = outcome.removed_bytes;
     let removed_objects = outcome.removed_objects;
     let removed_action_results = outcome.removed_action_results;
@@ -1677,7 +2043,7 @@ impl LowDisk {
             "collecting"
         };
         format!(
-            "{} free on the disk holding {}, under the {} minimum; {verb} private state and managed targets past their budgets, then shared cache objects if the cache disk is short",
+            "{} free on the disk holding {}, under the {} minimum; {verb} build-server inputs, private state and managed targets past their budgets, then shared cache objects if the cache disk is short",
             ByteSize::b(self.available).display().iec(),
             self.path.display(),
             ByteSize::b(self.min_free).display().iec(),
@@ -1701,15 +2067,177 @@ pub(super) fn low_disk(retention: &RetentionSettings, path: &Path) -> Option<Low
 }
 
 /// How long sweeps wait for one another: `gc.interval`, or less while a disk
-/// the sweep could relieve is short of space.
+/// the sweep could relieve is short of space, or the cache's disks have lost
+/// more than `gc.max_growth_size` of free space since the last collection.
 pub(super) fn sweep_interval(config: &Config, retention: &RetentionSettings) -> Duration {
     let low = low_disk(retention, &config.cache_dir).is_some()
         || (config.target.views && low_disk(retention, &config.target.root).is_some());
-    if low {
+    let early = low
+        || grown_past(config, retention.max_growth_bytes, || {
+            FreeSpace::measure(config, &crate::util::disk_space)
+        });
+    if early {
         config.gc.interval.min(LOW_DISK_INTERVAL)
     } else {
         config.gc.interval
     }
+}
+
+/// What the disks a sweep collects have free: the cache disk, and the managed
+/// target root's when that is a disk of its own.
+///
+/// This is the growth signal behind `gc.max_growth_size`. Nothing counts what
+/// builds write: the store, managed targets, and learned incremental state
+/// are each sized by walking them, which is a sweep's work and not a build's,
+/// and the compiler writes most of it without mbx seeing a byte. The free
+/// space of the disks they are on moves with all three and costs one probe,
+/// which the low-disk check already makes. A collection records it when it
+/// finishes, and a build compares.
+///
+/// It is the disk's measure and not the cache's. Space something else takes
+/// counts as growth, and costs a sweep that finds nothing to collect; space
+/// freed since the last collection hides as much growth until the next
+/// sweep records again. Neither can do worse than a sweep every
+/// [`LOW_DISK_INTERVAL`] or one every `gc.interval`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FreeSpace {
+    /// `None` when the disk could not be measured.
+    pub(super) cache: Option<u64>,
+    /// `None` also when managed targets are off, or not known to be on a
+    /// disk other than the cache's: one disk measured twice would lose every
+    /// byte twice.
+    pub(super) targets: Option<u64>,
+}
+
+impl FreeSpace {
+    pub(super) fn measure(
+        config: &Config,
+        disk_space: &dyn Fn(&Path) -> Option<crate::util::DiskSpace>,
+    ) -> Self {
+        let available = |path: &Path| disk_space(path).map(|space| space.available);
+        Self {
+            cache: available(&config.cache_dir),
+            targets: (config.target.views
+                && crate::util::same_disk_if_known(&config.cache_dir, &config.target.root)
+                    == Some(false))
+            .then(|| available(&config.target.root))
+            .flatten(),
+        }
+    }
+
+    /// The free space lost between `self` and `now`, summed over the disks
+    /// measured both times. A disk with more free space than before has lost
+    /// none, and does not make up for the other.
+    pub(super) fn lost(self, now: Self) -> u64 {
+        let lost = |before: Option<u64>, now: Option<u64>| match (before, now) {
+            (Some(before), Some(now)) => before.saturating_sub(now),
+            _ => 0,
+        };
+        lost(self.cache, now.cache).saturating_add(lost(self.targets, now.targets))
+    }
+
+    /// Fields of a fixed width, so that writing over the last record in
+    /// place leaves nothing of it behind. The third names the target root
+    /// the second was measured at.
+    fn encode(self, target_root: &Path) -> String {
+        let field = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), |b| b.to_string());
+        let root = self
+            .targets
+            .map_or_else(|| "-".to_owned(), |_| root_name(target_root));
+        format!(
+            "{:>20} {:>20} {root:>64}\n",
+            field(self.cache),
+            field(self.targets)
+        )
+    }
+
+    /// The target disk's free space is read only from a record made for
+    /// `target_root`. Every root shares the cache disk, but a build given a
+    /// `target.root` of its own may keep its targets on a disk the last
+    /// collector never measured, and the difference between two disks is not
+    /// growth.
+    fn decode(record: &str, target_root: &Path) -> Self {
+        let mut fields = record.split_whitespace();
+        let mut bytes = || fields.next().and_then(|field| field.parse().ok());
+        let (cache, targets) = (bytes(), bytes());
+        let same_root = fields.next() == Some(root_name(target_root).as_str());
+        Self {
+            cache,
+            targets: targets.filter(|_| same_root),
+        }
+    }
+
+    /// Written over the previous record in place, without truncation or a
+    /// temporary file, like the sweep stamp: it must still be refreshed on a
+    /// disk with no room for one. Collectors are serialized by their lock, so
+    /// there is one writer; a build reads without it, and the worst a read
+    /// that raced this write can cost is one collector that finds no sweep due.
+    pub(super) fn record(self, store: &Path, target_root: &Path) -> std::io::Result<()> {
+        let path = store.join(SWEEP_FREE_SPACE);
+        std::fs::create_dir_all(path.parent().expect("the free-space record has a parent"))?;
+        let mut record = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        std::io::Write::write_all(&mut record, self.encode(target_root).as_bytes())
+    }
+
+    /// What the last finished collection recorded, as far as it compares with
+    /// a measurement taken for `target_root`; `None` when none has, as in a
+    /// store last swept by an mbx that kept no record.
+    pub(super) fn recorded(store: &Path, target_root: &Path) -> Option<Self> {
+        std::fs::read_to_string(store.join(SWEEP_FREE_SPACE))
+            .ok()
+            .map(|record| Self::decode(&record, target_root))
+    }
+}
+
+/// A target root as the free-space record names it: a digest, for its fixed
+/// width.
+///
+/// Of the absolute path, because the processes that read and write the record
+/// spell one root differently. A build and `mbx gc` hold `target.root` as
+/// configuration resolved it, relative when the cache directory is; a compiler
+/// shim is handed the absolute form, and a detached collector is started with
+/// an absolute cache directory. They all resolve it against the directory the
+/// build or `mbx gc` was started in, so the absolute form is the same for
+/// each. Spellings that still differ, such as one through a symbolic link,
+/// name two roots and compare the cache disk alone.
+fn root_name(target_root: &Path) -> String {
+    let absolute = std::path::absolute(target_root);
+    let root = absolute.as_deref().unwrap_or(target_root);
+    mbx_cache_core::CacheDigest::blake3(root.to_string_lossy().as_bytes()).hash
+}
+
+/// Record what the cache's disks have free as a collection finishes.
+///
+/// A failure costs only the early sweep: the older record is removed where
+/// it can be, so growth is not measured until a collection records it again,
+/// and `gc.interval` still brings the next one.
+fn record_free_space(config: &Config) {
+    let free = FreeSpace::measure(config, &crate::util::disk_space);
+    let store = config.store_dir();
+    if let Err(error) = free.record(&store, &config.target.root) {
+        log::debug!("the free space after collection was not recorded: {error}");
+        // An older record would outlive the sweep stamp written beside it.
+        // If it already shows more growth than the limit, every build would
+        // find a sweep due as soon as one is allowed, with nothing new to
+        // collect. Without a record, growth is not measured at all.
+        let _ = std::fs::remove_file(store.join(SWEEP_FREE_SPACE));
+    }
+}
+
+/// Whether the cache's disks have lost more than `max_growth` of free space
+/// since the last collection recorded them. Never without a record to compare
+/// with: a store nothing has swept is due anyway. The disks are measured
+/// only once there is one.
+fn grown_past(config: &Config, max_growth: Option<u64>, free: impl FnOnce() -> FreeSpace) -> bool {
+    let Some(max_growth) = max_growth else {
+        return false;
+    };
+    FreeSpace::recorded(&config.store_dir(), &config.target.root)
+        .is_some_and(|recorded| recorded.lost(free()) > max_growth)
 }
 
 /// A budget lowered far enough that collecting `usage` down to it frees
@@ -1722,17 +2250,76 @@ pub(super) fn relieve(budget: Option<u64>, usage: u64, shortfall: u64) -> Option
     Some(budget.map_or(relieved, |budget| budget.min(relieved)))
 }
 
+/// How many times the first collection of build-server inputs goes back to a
+/// disk that is still short.
+const BUILD_SERVER_RELIEF_ROUNDS: usize = 8;
+
+/// The collection of build-server inputs that comes before every other tier:
+/// to their budget, and on a short disk until the disk has the space or no
+/// input is left to take.
+///
+/// Removing an input a running compilation still links frees nothing, so a
+/// real run measures the disk again after each round rather than trusting
+/// what it removed. A dry run cannot see the disk change and takes one round.
+fn collect_build_server_first(
+    config: &Config,
+    retention: &RetentionSettings,
+    dry_run: bool,
+) -> Option<build_server::PruneOutcome> {
+    let collect =
+        || collect_build_server_with(config, dry_run, |_| build_server_limit(config, retention));
+    let mut total = collect()?;
+    if dry_run {
+        return Some(total);
+    }
+    for _ in 1..BUILD_SERVER_RELIEF_ROUNDS {
+        if total.remaining_inputs == 0 || low_disk(retention, &config.cache_dir).is_none() {
+            break;
+        }
+        let Some(round) = collect() else {
+            break;
+        };
+        let progressed = round.removed_anything();
+        total.add(&round);
+        if !progressed {
+            break;
+        }
+    }
+    Some(total)
+}
+
+/// The budget build-server inputs are collected to, lowered while the cache
+/// disk is short of space. They go before every other tier: losing one costs
+/// a transfer, not a compilation.
+pub(super) fn build_server_limit(config: &Config, retention: &RetentionSettings) -> Option<u64> {
+    let budget = retention.build_server_max_bytes;
+    let Some(disk) = low_disk(retention, &config.cache_dir) else {
+        return budget;
+    };
+    let state = build_server::state_dir(&config.cache_dir);
+    if !state.is_dir() {
+        return budget;
+    }
+    // Unmeasured, the budget alone: no reason to take every input.
+    let Some(usage) = build_server::listable(&state).map(|stats| stats.remaining_bytes) else {
+        return budget;
+    };
+    relieve(budget, usage, disk.shortfall())
+}
+
 /// The budget learned incremental state and generated source trees are
 /// collected to, lowered while the cache disk is short of space.
 ///
 /// Per-checkout state goes first because it is private: a checkout that loses
 /// it recompiles its own crates, while every checkout reads the shared store.
+///
+/// Also returns the budget before that, for the reason a removal records.
 fn incremental_limit(
     config: &Config,
     retention: &RetentionSettings,
     store_reserve: u64,
     low: &mut Option<LowDisk>,
-) -> Option<u64> {
+) -> (Option<u64>, Option<u64>) {
     let budget = incremental_budget(retention, store_reserve);
     warn_if_starved(starved_budget_warning(
         "learned incremental state",
@@ -1743,7 +2330,7 @@ fn incremental_limit(
         "the action store",
     ));
     let Some(disk) = low_disk(retention, &config.cache_dir) else {
-        return budget;
+        return (budget, budget);
     };
     // Measured only on a short disk: a walk ordinary sweeps do not pay for.
     let usage = crate::incremental::stats(&config.cache_dir.join("incremental"))
@@ -1754,7 +2341,37 @@ fn incremental_limit(
         );
     let limit = relieve(budget, usage, disk.shortfall());
     low.get_or_insert(disk);
-    limit
+    (limit, budget)
+}
+
+/// What collection of learned incremental state is told about the disk.
+///
+/// On a short one, that includes where the size settings alone would stop:
+/// `budget`, less the generated sources that share it. A short disk takes more
+/// of those than the budget would, so what the budget would leave is previewed
+/// before any are collected.
+fn incremental_disk(
+    config: &Config,
+    retention: &RetentionSettings,
+    short: bool,
+    budget: Option<u64>,
+) -> crate::incremental::Disk {
+    if !short {
+        return crate::incremental::Disk::Ample;
+    }
+    crate::incremental::Disk::Short {
+        size_limit: budget.map(|budget| {
+            let generated = collect_generated_first(
+                config,
+                Some(budget),
+                retention.target_max_age,
+                true,
+                // The collection itself reports what it cannot measure.
+                &mut true,
+            );
+            budget.saturating_sub(generated.remaining_bytes)
+        }),
+    }
 }
 
 /// The managed-target budget, lowered while the target disk is short of
@@ -1810,8 +2427,16 @@ fn warn_if_still_low(config: &Config, retention: &RetentionSettings) {
         .then(|| low_disk(retention, &config.target.root))
         .flatten();
     for disk in cache.into_iter().chain(target) {
+        // Another account's cache is the usual something else on a shared
+        // machine, and only that account can collect it.
+        let others = crate::shared_disk::root()
+            .map(|root| crate::shared_disk::neighbors(&root, &disk.path))
+            .unwrap_or_default();
+        let others = crate::shared_disk::describe(&others, std::time::SystemTime::now())
+            .map(|others| format!("; {others}"))
+            .unwrap_or_default();
         log::warn!(
-            "the disk holding {} still has {} free after collection, under the {} minimum; collection removed everything it is allowed to remove (active state and explicitly kept targets are retained), so something else may be using the disk",
+            "the disk holding {} still has {} free after collection, under the {} minimum; collection removed everything it is allowed to remove (active state and explicitly kept targets are retained), so something else may be using the disk{others}",
             disk.path.display(),
             ByteSize::b(disk.available).display().iec(),
             ByteSize::b(disk.min_free).display().iec(),

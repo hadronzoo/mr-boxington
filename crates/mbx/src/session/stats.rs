@@ -48,6 +48,8 @@ pub(super) struct StatsReport {
     reused_output_files: u64,
     reused_output_bytes: u64,
     remote_failures: u64,
+    remote_skipped: u64,
+    remote_absent_blobs: u64,
     remote_manifest_lookups: u64,
     remote_action_lookups: u64,
     remote_blob_requests: u64,
@@ -59,6 +61,16 @@ pub(super) struct StatsReport {
     local_cas_write_duration_ns: u64,
     prefetch_duration_ns: u64,
     materialization_duration_ns: u64,
+    shared_state_restored_compilations: u64,
+    private_state_existing_compilations: u64,
+    private_state_cold_compilations: u64,
+    shared_state_fetched_bytes: u64,
+    shared_state_fetch_duration_ns: u64,
+    shared_state_unpacked_bytes: u64,
+    shared_state_unpack_duration_ns: u64,
+    shared_state_packed_units: u64,
+    shared_state_packed_bytes: u64,
+    shared_state_pack_duration_ns: u64,
 }
 
 #[derive(Serialize)]
@@ -76,7 +88,7 @@ struct SlowCompilationReport {
 impl From<&AgentStats> for StatsReport {
     fn from(stats: &AgentStats) -> Self {
         Self {
-            version: 5,
+            version: 7,
             wrapper_phases_ns: stats.wrapper_phases_ns.clone(),
             session_duration_ns: stats.session_duration_ns,
             lookups: stats.lookups,
@@ -131,6 +143,8 @@ impl From<&AgentStats> for StatsReport {
             reused_output_files: stats.reused_output_files,
             reused_output_bytes: stats.reused_output_bytes,
             remote_failures: stats.remote_failures,
+            remote_skipped: stats.remote_skipped,
+            remote_absent_blobs: stats.remote_absent_blobs,
             remote_manifest_lookups: stats.remote_manifest_lookups,
             remote_action_lookups: stats.remote_action_lookups,
             remote_blob_requests: stats.remote_blob_requests,
@@ -142,6 +156,16 @@ impl From<&AgentStats> for StatsReport {
             local_cas_write_duration_ns: stats.local_cas_write_duration_ns,
             prefetch_duration_ns: stats.prefetch_duration_ns,
             materialization_duration_ns: stats.materialization_duration_ns,
+            shared_state_restored_compilations: stats.shared_state_restored_compilations,
+            private_state_existing_compilations: stats.private_state_existing_compilations,
+            private_state_cold_compilations: stats.private_state_cold_compilations,
+            shared_state_fetched_bytes: stats.shared_state_fetched_bytes,
+            shared_state_fetch_duration_ns: stats.shared_state_fetch_duration_ns,
+            shared_state_unpacked_bytes: stats.shared_state_unpacked_bytes,
+            shared_state_unpack_duration_ns: stats.shared_state_unpack_duration_ns,
+            shared_state_packed_units: stats.shared_state_packed_units,
+            shared_state_packed_bytes: stats.shared_state_packed_bytes,
+            shared_state_pack_duration_ns: stats.shared_state_pack_duration_ns,
         }
     }
 }
@@ -196,6 +220,21 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
             stats.remote_failures,
         ));
     }
+    if stats.remote_skipped > 0 {
+        // The outage was reported once, when it was found, and nothing was
+        // printed for what it cost after that. This is where a build that ran
+        // without its remote cache says how much it went without.
+        note(&format!(
+            "mbx[cache]: the remote cache was unreachable; {} lookups and uploads were skipped while it was, and this build ran without them",
+            stats.remote_skipped,
+        ));
+    }
+    if stats.remote_absent_blobs > 0 {
+        note(&format!(
+            "mbx[cache]: the remote cache no longer holds {} blobs that cached results name; the work that needed them ran again (a bucket that expires objects by age does this)",
+            stats.remote_absent_blobs,
+        ));
+    }
     if stats.unconsulted > 0 {
         // A cold target directory hits this for everything it compiles, and
         // reporting only hits and misses there says "0 hits, 0 misses" -- which
@@ -205,7 +244,7 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
             "mbx[cache]: could not look up {} compilations: no usable dep-info from an earlier build and no prediction to derive an action key from",
             stats.unconsulted,
         ));
-        if let Some(explanation) = stale_manifest_note(stats) {
+        if let Some(explanation) = compiler_change_note(stats) {
             note(&explanation);
         }
     }
@@ -322,6 +361,44 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
             stats.verifications, stats.divergences,
         ));
     }
+    if let Some(line) = shared_state_summary(stats) {
+        note(&line);
+    }
+}
+
+/// Where this build's incremental state came from and what it stored: the
+/// compilations that started from state this checkout kept, from state an
+/// earlier result carried, or from nothing, and the units whose state was
+/// packed with their results.
+///
+/// The checkout's own state is counted too. On a persistent CI volume it is
+/// how most compilations start, and a line that named only fetched state read
+/// as though incremental reuse never happened there.
+pub(super) fn shared_state_summary(stats: &AgentStats) -> Option<String> {
+    if stats.shared_state_restored_compilations == 0
+        && stats.private_state_existing_compilations == 0
+        && stats.private_state_cold_compilations == 0
+        && stats.shared_state_packed_units == 0
+    {
+        return None;
+    }
+    Some(format!(
+        "mbx[cache]: incremental state: {} compilations started from this checkout's earlier state, {} from fetched state ({} fetched in {}, {} unpacked in {}), {} started empty; {} units packed ({} in {})",
+        stats.private_state_existing_compilations,
+        stats.shared_state_restored_compilations,
+        ByteSize::b(stats.shared_state_fetched_bytes)
+            .display()
+            .iec(),
+        format_nanos(stats.shared_state_fetch_duration_ns),
+        ByteSize::b(stats.shared_state_unpacked_bytes)
+            .display()
+            .iec(),
+        format_nanos(stats.shared_state_unpack_duration_ns),
+        stats.private_state_cold_compilations,
+        stats.shared_state_packed_units,
+        ByteSize::b(stats.shared_state_packed_bytes).display().iec(),
+        format_nanos(stats.shared_state_pack_duration_ns),
+    ))
 }
 
 /// The one-line result leaves routine compiler probes out of both its bypass
@@ -359,6 +436,18 @@ pub(super) fn short_summary(stats: &AgentStats) -> String {
     if stats.remote_failures > 0 {
         outcomes.push(format!("{} remote failures", stats.remote_failures));
     }
+    if stats.remote_skipped > 0 {
+        outcomes.push(format!(
+            "{} skipped while the remote was unreachable",
+            stats.remote_skipped
+        ));
+    }
+    if stats.remote_absent_blobs > 0 {
+        outcomes.push(format!(
+            "{} blobs gone from the remote",
+            stats.remote_absent_blobs
+        ));
+    }
     format!(
         "mbx[cache]: {}; {} downloaded, {} uploaded, {} stored locally",
         outcomes.join(", "),
@@ -383,7 +472,7 @@ pub(super) fn ci_summary(stats: &AgentStats) -> String {
             "mbx[cache]: {} compilations had no usable prior inputs or matching prediction for a lookup",
             stats.unconsulted,
         ));
-        if let Some(explanation) = stale_manifest_note(stats) {
+        if let Some(explanation) = compiler_change_note(stats) {
             lines.push(explanation);
         }
     }
@@ -405,9 +494,12 @@ pub(super) fn ci_summary(stats: &AgentStats) -> String {
     }
     if stats.background_upload_failures > 0 {
         lines.push(format!(
-            "mbx[cache]: {} background uploads failed; see warnings above",
+            "mbx[cache]: {} background uploads were not published; see warnings above",
             stats.background_upload_failures,
         ));
+    }
+    if let Some(line) = shared_state_summary(stats) {
+        lines.push(line);
     }
     lines.push(
         "mbx[cache]: Cargo artifact reuse and CI cache archive transfers are not included above"
@@ -450,33 +542,54 @@ pub(super) fn should_display_short_stats(stats: &AgentStats) -> bool {
         || unexpected_bypasses(stats) > 0
         || stats.avoided_compiler_duration_ns > 0
         || stats.remote_failures > 0
+        || stats.remote_skipped > 0
 }
 
-/// Explain a session that loaded a full manifest and matched none of it.
+/// Explain compilations that went without a lookup because the compiler
+/// changed since their kind was recorded.
 ///
 /// "No prediction to derive an action key from" reads as an empty store, and
 /// for a warm store that just watched its compiler change underneath it -- a
 /// CI runner image updating its preinstalled toolchain is the common way --
-/// that reading sends people hunting for restore failures. The distinction is
-/// observable: predictions were loaded, and not one lookup was ever made.
+/// that reading sends people hunting for restore failures.
 ///
-/// Only when what compiled is a real share of what was predicted, though. The
-/// manifest is shared by every Cargo command in a workspace, so the first
-/// `cargo test --no-run` after `cargo build` compiles a couple of test
-/// harnesses the manifest has never seen and looks nothing up, while a
-/// toolchain change recompiles everything the manifest predicted. A handful
-/// of new units against hundreds of predictions is the former.
-pub(super) fn stale_manifest_note(stats: &AgentStats) -> Option<String> {
-    (stats.unconsulted > 0
-        && stats.lookups == 0
-        && stats.predictions_loaded > 0
-        && stats.unconsulted.saturating_mul(2) >= stats.predictions_loaded)
-        .then(|| {
-        format!(
-            "mbx[cache]: a manifest predicting {} compilations was loaded, but none matched this build; the compiler or its flags changed since they were recorded (a toolchain update does this)",
-            stats.predictions_loaded,
-        )
-    })
+/// Counted per compilation by the agent, from what earlier builds recorded
+/// each kind of compilation with, rather than guessed from how much of the
+/// manifest matched. The manifest is shared by every Cargo command in a
+/// workspace, so its size says nothing about this build: the first Clippy run
+/// after `cargo test` matches none of it with the compiler unchanged, and a
+/// toolchain change after both have run matches none of a manifest twice the
+/// size of either build.
+pub(super) fn compiler_change_note(stats: &AgentStats) -> Option<String> {
+    let total: u64 = stats.compiler_changes.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut recorded = BTreeMap::<&str, u64>::new();
+    let mut current = BTreeMap::<&str, u64>::new();
+    for ((before, now), count) in &stats.compiler_changes {
+        *recorded.entry(before).or_default() += count;
+        *current.entry(now).or_default() += count;
+    }
+    Some(format!(
+        "mbx[cache]: {total} of them were recorded by earlier builds only with {}, and this build uses {}; predictions do not carry over to another compiler (a toolchain update does this)",
+        compiler_list(recorded),
+        compiler_list(current),
+    ))
+}
+
+/// One compiler by name; several, most frequent first, with their counts.
+fn compiler_list(compilers: BTreeMap<&str, u64>) -> String {
+    if compilers.len() == 1 {
+        return compilers.into_keys().collect();
+    }
+    let mut compilers = compilers.into_iter().collect::<Vec<_>>();
+    compilers.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(right.0)));
+    compilers
+        .into_iter()
+        .map(|(compiler, count)| format!("{compiler} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Whether the cache took part in this build at all.
@@ -504,6 +617,7 @@ pub(super) fn should_display_stats(stats: &AgentStats) -> bool {
         // A session that reached a remote cache and got nothing but failures has
         // nothing else to report, and is the session most worth reporting.
         || stats.remote_failures > 0
+        || stats.remote_skipped > 0
 }
 
 pub(super) fn write_stats_report(path: &Path, stats: &AgentStats) -> Result<()> {

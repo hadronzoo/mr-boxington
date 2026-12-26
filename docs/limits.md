@@ -39,8 +39,29 @@ replay even when an earlier mbx version cached a result for it. A hit restores
 the complete `OUT_DIR` tree and replays the script's stdout directives and stderr
 without starting the script.
 
+The action key also records which of the absolute `rustc-link-search`
+directories that the script printed outside `OUT_DIR` exist. A script can
+download a library into a user cache such as `~/.cache`, which a fresh CI
+container sharing only the mbx store does not have, so mbx runs the script
+again there instead of replaying a run that filled it. A directory that stays
+missing after the script runs does not prevent later hits. mbx checks only that
+each directory exists, not what it holds. A script whose link paths point into
+the target directory outside `OUT_DIR` is not cached at all.
+
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.
+
+The action descriptor stored beside a result, in a shared cache too, holds a
+digest of each environment value, not the value. A short or guessable value can
+still be recovered from its digest by trying candidates. The script's outputs
+are stored as written, so a value that it prints or writes into `OUT_DIR` is in
+the cache.
+
+A checkout path that the script prints becomes the receiving checkout's own
+path when the result is restored, including one printed as a Windows 8.3 short
+name such as `CHECKO~1`. When a file in `OUT_DIR` names the checkout, the result
+is reused only at that path. mbx does not recognize a path that shortens only
+some of the checkout's directory names.
 
 A script that emits neither kind of rerun directive uses Cargo's package-wide
 default. mbx hashes the package tree into the action key, excluding the target
@@ -52,18 +73,148 @@ A script that declares an empty `rerun-if-changed` path, or one inside its own
 time. mbx keeps that contract: the script runs on every build and is recorded
 as a `build-script-always-rerun` bypass.
 
+A package's own rustc compilations are also keyed on the contents of every
+path its script declares with `cargo:rerun-if-changed`, because a proc macro can
+read a declared file without recording it in dep-info. One narrow exception
+exists for git metadata, such as a script that watches `.git/HEAD` and
+`.git/logs/HEAD` to refresh an embedded version: a checkout's reflog differs in
+every clone, which would otherwise keep two clones of one commit from sharing
+the library. A compilation that can run no proc macro keys a watched git path
+by its declared path, not its contents. It can run none when all of these hold:
+
+- it takes no `--extern` at all, since any extern may re-export a proc macro;
+- it has no `-L` path rustc loads crates from. Only `dependency=`, `native=` and
+  `framework=` search paths are allowed, not a plain path or `all=` or `crate=`;
+- it builds only `lib` or `rlib`, since a link argument can name a watched file;
+- it has no `--sysroot`, whose libraries can include a proc macro.
+
+Only a path inside a `.git` entry qualifies, both as spelled and as resolved; a
+bare repository elsewhere, a path with a symlink at or below its `.git`, a
+watched directory holding a symlink, and a path
+that cannot be resolved keep their contents in the key.
+
+Every other declaration is keyed as before: other watched paths by contents,
+the implicit package tree of a script that declares nothing, declared
+`rerun-if-env-changed` values, and the always-changing empty declaration. The
+build script's own compile, and the crates that depend on the library, are not
+affected by the exception. One gap remains: a library that embeds git metadata
+through an assembler directive, such as `.incbin` in `global_asm!`, reads a
+file no dep-info records. If its script watches that file, it can reuse a
+result built from another clone's copy.
+
+Many scripts read the commit with `git rev-parse HEAD` without declaring git
+metadata as an input. Plain Cargo still reruns them in a fresh checkout, so
+mbx checks every run's output for the commit checked out around the package:
+the directives and stderr the script printed and the files it wrote to
+`OUT_DIR`, both their contents and their names, matching the full commit id or any abbreviation of at least seven
+characters. When the output contains it, the result is keyed on the commit,
+and a checkout of another commit runs the script again. A result produced
+with no commit checked out is keyed on that, too. Output that does not contain
+the commit is replayed across commits as before. If `HEAD` moves while a script
+runs, or cannot be read, the result is not stored (`build-script-head-moved`,
+`build-script-unreadable-head`). Results stored by earlier mbx versions are not
+replayed inside a git checkout until a run has checked them for the commit, so
+each such script runs once after upgrading.
+
+This does not cover output that depends on the checkout without naming the
+commit: a commit date or message alone, a `git describe` result made only of a
+tag name, a dirty-tree flag, an abbreviation shorter than seven characters, or
+the time of the build. Declare the git files such a script reads with
+`cargo:rerun-if-changed`, or turn off build-script caching for the workspace.
+
 Cached directives remap `OUT_DIR`, `CARGO_HOME`, and the package, workspace,
 and target roots to the restoring environment. Output trees that contain none
 of those paths can therefore cross target directories. An output file that
-embeds the output directory, the package or workspace root, the target
-directory, or `CARGO_HOME` puts the literal output directory into the action
-key, so the result is reused only at the same location. This includes the
-spelling a script gets from `canonicalize`, which resolves the managed target
-symlink. A symlink that may
-escape `OUT_DIR` makes the execution uncacheable.
+embeds one of them puts that path into the action key, so the result is reused
+only where the path is the same: one that embeds the output directory, the
+target directory, the workspace root, or a workspace package's root stays with
+its checkout, while one that embeds only `CARGO_HOME` or a registry package's source directory is
+shared by every checkout using that Cargo home. This includes the spelling a
+script gets from `canonicalize`, which resolves the managed target symlink. A
+symlink that may escape `OUT_DIR` makes the execution uncacheable.
 
 The launcher mbx leaves in a target directory is transparent when the build
 later runs under plain Cargo, outside a build session.
+
+## Native code stays with its processor
+
+`-C target-cpu=native` in `RUSTFLAGS`, Cargo's `rustflags` settings, or a
+profile compiles for the machine that runs rustc. mbx asks that compiler which
+processor it found and keys the result on the processor and its features, so
+machines with the same processor share results and others compile their own. If
+the compiler does not say, the compilation is not cached (`host-cpu-unknown`).
+
+A build script's result is keyed the same way when those flags, or a variable
+the script declares with `cargo:rerun-if-env-changed`, select native code. This
+covers `CFLAGS="-march=native"` with the `cc` crate. Two cases are not detected:
+
+- A script that adds `-march=native` itself. Its result can be restored on
+  another processor. Move the flag to `CFLAGS`, or set
+  `build_script_execution = false`.
+- Flags that Cargo's fingerprints record only as a hash: a profile's
+  `rustflags`, and arguments to `cargo rustc`. An exported cache restores
+  Cargo's scheduler state for them on any processor. Set the flags in
+  `RUSTFLAGS` or a `rustflags` setting instead.
+
+## SQLx query macros
+
+SQLx's `query!` macros check a crate against a database, and rustc records
+neither the database nor its schema. mbx therefore does not cache a crate that
+depends on `sqlx` while `DATABASE_URL` is set (`live-database`), whether in the
+environment, in a `.env` file, or under the name `sqlx.toml` gives it. Other
+crates in the build are cached as usual.
+
+To cache these crates, save the query data and build offline:
+
+```sh
+cargo sqlx prepare --workspace
+SQLX_OFFLINE=true mbx build
+```
+
+The saved `.sqlx/query-*.json` files, which of them `SQLX_OFFLINE_DIR` selects,
+and `sqlx.toml` are then part of the key. SQLx releases differ in which `.env`
+file wins, so set `SQLX_OFFLINE` in the environment, as above. They also differ
+in how they read a quoted value that spans lines, so mbx does not cache these
+crates where a `.env` file has one. In double quotes, `\n` works instead. A crate that
+renames its `sqlx` dependency and names it back with `extern crate db as sqlx`
+is not recognized, and can restore a result for an older schema.
+
+A registry or git dependency that uses `sqlx` is cached either way unless its
+sources call a query macro by name or import one under another name. Adding a
+file for `sqlx::migrate!` does not change the key unless a build script declares
+`cargo:rerun-if-changed=migrations`, which SQLx recommends for plain Cargo too.
+
+An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
+out Cargo's scheduler state for crates that depend on `sqlx`. The next build
+restores or compiles them under the rules above.
+
+## Cached results can contain environment values
+
+A Rust compilation's key covers each variable it reads, through `env!` or
+`option_env!` for one. The action descriptor stored beside the result, in a
+shared cache too, holds a digest of each value, and the stored dep-info file
+holds no value at all. A restore writes this build's own values back into the
+dep-info that Cargo reads.
+
+That does not make the cache safe for secrets:
+
+- A value the code uses is in the compiled artifact. A library's `.rlib` and
+  `.rmeta` can hold a value that it reads and never uses.
+- A workspace crate's result can carry its
+  [incremental state](/incremental#carry-state-in-the-cache), rustc's own data,
+  which also keeps a value used only while compiling. mbx stores no state that
+  holds a value the crate reads which its outputs do not, so a later build that
+  misses compiles that crate without it. Only variables the crate itself reads
+  are checked: state can still hold a value that arrives through a dependency's
+  constant. Variables Cargo sets itself, such as `CARGO_PKG_NAME` or `OUT_DIR`,
+  are skipped by name, so do not keep a secret under one of those names.
+- A short or guessable value can be recovered from its digest by trying
+  candidates.
+- Compiler arguments, such as a `-D` definition passed to the C compiler, and
+  compiler messages are stored as written.
+- Results stored by earlier mbx versions are not reused, but they keep their
+  values until the cache drops them. Rotate any secret that reached a shared
+  cache.
 
 <span id="incremental-output-reduces-sharing"></span>
 
@@ -72,11 +223,14 @@ later runs under plain Cargo, outside a build session.
 Cargo builds dependencies non-incrementally, so they remain cacheable, and they
 are the bulk of a cold build.
 
-By default mbx forces `CARGO_INCREMENTAL=0`. Instead, it gives a workspace crate
-its own learned incremental state from its first source edit, and any other
-crate after three consecutive misses with changed sources; see
-[learned incremental reuse](/incremental#learned-incremental-reuse). Those
-compilations are never published to the shared cache. See
+By default mbx forces `CARGO_INCREMENTAL=0`, except when it
+[defers to another `RUSTC_WRAPPER`](/incremental#cargo-incremental-mode). Instead, it gives a workspace crate
+its own learned incremental state, and any other crate after three consecutive
+misses with changed sources; see
+[learned incremental reuse](/incremental#learned-incremental-reuse). A local
+build's first compilation of a workspace crate is published without its
+state; compilations of an edited crate are never published to the shared
+cache. See
 [Cargo incremental mode](/incremental#cargo-incremental-mode) for the trade-off
 `MBX_INCREMENTAL=1` makes.
 
@@ -106,6 +260,7 @@ identity. A WebAssembly link still bypasses when it uses:
 - A native library
 - Any `-C linker` override
 - Any `-C link-arg` or `-C link-args`, including `-fuse-ld`
+- Any `-C linker-features`
 - Disabled WASI CRT bundling
 - A non-affirmative `link-self-contained` mode
 
@@ -134,15 +289,25 @@ including `staticlib`, `cdylib`, or `dylib` (such as Tauri's
 compiles it with its own incremental state, as it does a workspace crate that
 keeps changing, so an edit recompiles only what changed. Setting
 [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`)
-to `false` turns that off.
+to `false` turns that off, unless
+[`eager_incremental`](/incremental#eager-incremental-reuse) or
+[`shared_incremental`](/configuration#shared-incremental) is on: either one
+keeps this state by itself. The exception is CI with `shared_incremental` on,
+where nothing would carry it to the next runner.
 
 Some hosts cannot be described. They get no linker identity, so none of their
 native links are cached:
 
 - On Linux, mbx asks the driver to place a startup object and a libc. A host
   where either one does not resolve is refused.
+- On Linux, a host is also refused when rustc does not print its target
+  specification, which says whether it selects a linker.
 - On macOS, a host is refused when `xcrun` cannot report the SDK's version,
-  its build version, or (when `SDKROOT` is unset) its path.
+  its build version, or (when `SDKROOT` is unset) its path. An `SDKROOT` in
+  the Nix store, such as nixpkgs' `apple-sdk` in a `mkShell`, is the one
+  exception: store entries never change, so mbx identifies it by its store
+  path and the version and build in the SDK's own `SDKSettings.json` and
+  `SystemVersion.plist`, and requires only the version.
 - On Windows, a host is refused when mbx cannot identify the MSVC toolset and
   Windows SDK versions, or cannot find both the VC and Universal CRT libraries.
 
@@ -151,6 +316,14 @@ refuses these hosts rather than leaving the missing input out of the key: two
 hosts failing the same probe would otherwise agree on a key without either
 having pinned what it stood for. Those links appear in `mbx explain` like any
 other bypass.
+
+A workspace test, binary, example, or proc macro whose link bypasses for one
+of these reasons, or for any reason in the next section, still compiles with
+its own incremental state, as an uncached library does. Only the link stays
+out of the cache; an edit recompiles only what changed. Build scripts are
+left out. The same settings control this as for an uncached library:
+[`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`) turns it
+off only when `eager_incremental` and `shared_incremental` are off.
 
 ### Linker overrides and link arguments
 
@@ -167,12 +340,47 @@ Even on a host mbx can describe, a link bypasses when it:
   without one links for the host, and that is the only linker mbx identifies
 
 A `-C linker` override is identified rather than refused when its file name is
-`clang` or `clang++` (on Windows, `link.exe` or `lld-link`). Any other
-`-C linker` bypasses. On Linux and macOS, mbx also models
+`cc`, `gcc`, `clang`, or `clang++` (on Windows, `link.exe`, `lld-link`, or rustc's
+bundled `rust-lld`). Any other `-C linker` bypasses, including a versioned name
+such as `gcc-15`. On Linux and macOS, mbx also models
 `-C link-arg=-fuse-ld=<name>`: it resolves the `ld.<name>` the driver would
 run, or takes an absolute path as given, and puts that linker's path and
 version into the key. [Managed linkers](/linkers) route native links this way,
 so those links stay cacheable.
+
+By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
+use the LLD it bundles, which the compiler's identity covers. On other Linux
+hosts, such as `aarch64-unknown-linux-gnu`, with a rustc built without that
+default, as nixpkgs builds it, and with `-C linker=gcc` or `-C linker=clang`,
+rustc selects no linker and the driver runs its own default. For those links mbx asks the driver
+for the link command it would run, and puts the linker's path, version, and
+content and the command's options into the key, so a change to a Clang
+configuration file misses. These links still bypass:
+
+- A configuration adds a linker script, a library, a library directory, or an
+  option mbx does not know to every link.
+- The driver runs a wrapper script as its linker. The exception is nixpkgs'
+  `ld`: the key then holds the linker it runs and the variables it takes options
+  from. `NIX_LDFLAGS` may hold only options that read no file, and library
+  directories in the Nix store, and `NIX_CFLAGS_LINK` has to be empty.
+- GCC finds a `real-ld` or `collect-ld`, for example through `COMPILER_PATH`. It
+  runs that instead of the `ld` it reports.
+- The build also passes `-C default-linker-libraries=yes`, or
+  `-C linker-plugin-lto` without `-fuse-ld`.
+
+On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
+of its LLD, so mbx asks `cc` for the link command in the same way. Libraries
+built with the option are cached on every platform. Any other value bypasses:
+`-lld` is the only one stable rustc accepts.
+
+On Linux, mbx also models `-C link-arg=-B<absolute directory>`, which selects a
+linker GCC does not know by name: GCC 15 and earlier have no `-fuse-ld=wild`,
+but `-B/opt/tools/wild` makes them run `/opt/tools/wild/ld`. The directory goes into
+the key as written, with the content of every linker in it. GCC and Clang also
+take libraries, startup objects, and helper programs from a `-B` directory, so
+the link bypasses if it holds anything but linker executables under their usual
+names (`ld`, `ld.lld`, `lld`, `mold`, `wild`, and similar). A subdirectory or a
+wrapper script counts as something else. A relative `-B` still bypasses.
 
 Most other `-C link-arg` values bypass, because their text cannot say whether
 they name a file the key would need to hash. A few options read no file, so
@@ -182,6 +390,9 @@ they enter the key as text:
   `noexecstack`, `norelro`, `now`, `origin`, or `relro`. Each sets a flag in
   the output and reads nothing. Node-API addons built with napi-build pass
   `-z nodelete` and cache this way.
+- **Linux:** `-C link-arg=-Wl,--threads=<N>`, which limits how many threads
+  lld, mold, or wild use. It is part of the key, so links with different
+  counts are cached separately.
 - **Windows MSVC:** `-C link-arg=/STACK:<size>` (or `/STACK:<reserve>,<commit>`)
   and `/Brepro`. A `rustflags` entry such as `-C link-arg=/STACK:8000000`
   reaches every proc macro, build script, and binary in a workspace, so
@@ -189,6 +400,26 @@ they enter the key as text:
   not reproducible, so each rebuilt proc-macro DLL would hash differently and
   make every crate that uses it miss. Other options, such as `/DEF:` or
   `/LIBPATH:`, can name a file and still bypass.
+- **Windows MSVC, executables linked by `link.exe`:**
+  `-C link-arg=/EXPORT:<symbol>`, with the optional `=<internal name>`,
+  `@<ordinal>`, `NONAME`, `DATA`, and `PRIVATE` parts. A build script that
+  prints `cargo:rustc-link-arg-bin=app=/EXPORT:NvOptimusEnablement,DATA` (so
+  GPU drivers pick the discrete GPU) no longer bypasses the binary. `link.exe`
+  writes `app-<hash>.lib` and `app-<hash>.exp` beside the program, so mbx
+  stores and restores them with it. A proc macro with an export still
+  bypasses, and so does any link through another linker (`-C linker=lld-link`
+  or `rust-lld`): `lld-link` writes the import library but no export file.
+  Any explicit `-C linker-flavor`, including `msvc`, bypasses every native
+  link, exports or not.
+- **Windows MSVC, executables and DLLs:** a `-C link-arg` that is the absolute
+  path of a compiled Windows resource, such as the `.res` that `winresource`
+  prints as `cargo:rustc-link-arg-bin=app=<OUT_DIR>\app_res.res`, or the `.lib`
+  that `embed-resource` prints. A binary whose build script embeds an icon or
+  version block no longer bypasses on every build. mbx hashes the file's
+  content, so a second checkout hits and a changed icon links again. Only a file
+  that starts with the empty entry `rc.exe` writes first qualifies: objects and
+  real archives can name more libraries through `/DEFAULTLIB:`, so they still
+  bypass, as do relative paths and paths outside the mapped roots.
 
 macOS needs one adjustment of its own. A debug-info link records absolute
 object paths and their timestamps in the binary's debug map, so mbx passes
@@ -197,6 +428,13 @@ which lets those links cache and leaves the debug map naming `deps/...` in
 every profile that shares the link. The same prefix covers
 `-Csplit-debuginfo=unpacked`, which keeps debug information in the objects
 rather than beside the binary.
+
+Those relative names only resolve from the profile directory, so mbx stores the
+objects with the link, restores them on a hit, and rewrites the program in your
+target directory to name them by absolute path, signing it again ad hoc. Panic
+backtraces and debuggers then find source lines from any working directory.
+Build scripts and proc macros keep the relative names, because other
+compilations are keyed by their bytes.
 
 ## Native libraries are inputs where nothing links
 
@@ -223,16 +461,24 @@ and to every crate that depends on it, and each of those compilations bypasses
 as `unsupported-search-path`, even when it links nothing. Write the directive
 as `cargo:rustc-link-search=native=PATH` to avoid this bypass.
 
-Explicit external `-L native` directories, including Homebrew installations,
-are tracked by their location and file contents. Predictions rescan those
-directories, so changing, adding, or removing an archive invalidates reuse even
-when the library is named by a source-level `#[link]` attribute. Regular-file
-symlinks within the searched tree are hashed through their referents; directory
-symlinks within the tree, dangling links, and file links escaping it still
-bypass. The search root itself may be a symlink, such as a Homebrew `opt` path.
-Existing directory size and input-count limits still apply. Installation paths
-remain part of the key, so different installations do not share artifacts just
-because their files match.
+Explicit external `-L native` directories, including Homebrew and pixi/conda
+installations, are tracked by their location and direct file contents.
+Predictions rescan those directories, so changing, adding, or removing an
+archive or shared library invalidates reuse even when the library is named by a
+source-level `#[link]` attribute. Regular-file symlinks within the searched tree
+are hashed through their referents under each searched entry name, so
+retargeting or removing a symlink changes the key while each physical file is
+charged only once against the native input byte budget. Subdirectories and directory symlinks under `-L native` are ignored because
+neither `rustc` nor the linker searches them (if a `#[link(..., modifiers = "+verbatim")]`
+attribute names a relative subdirectory path such as `subdir/libfoo.a`, pass
+that subdirectory itself via `-L native=` so its files are tracked). Dangling
+links, regular-file symlinks escaping or hopping outside the searched tree, thin
+archives (`!<thin>\n`), and linker scripts referencing other directories still
+bypass. The search root itself may be a symlink, such as a
+Homebrew `opt` path. A result is not published if an entry was added to,
+removed from, or renamed within a searched directory during compilation. File
+count and total bytes are bounded. Installation paths remain part of the key, so
+different installations do not share artifacts just because their files match.
 
 A workspace crate that bypasses for one of these reasons, such as a dependent of
 a `-sys` crate that found a system library through pkg-config, still gets
@@ -274,6 +520,35 @@ zeros instead. The [`ar_determinism`](/configuration#ar-determinism) setting
 - `always` covers those builds too.
 - `off` leaves the archive tools alone.
 
+MSVC's `lib.exe` stamps the current time into every archive member and ignores
+`ZERO_AR_DATE`, so a build script that archives C code with `cc` hands Cargo a
+new archive on every run, even when each object was restored. For MSVC targets,
+mbx therefore rewrites the member dates of the archives in a build script's
+`OUT_DIR` to the `-1` that `lib /Brepro` writes, under the same `ar_determinism`
+policy and the same rule that a `ZERO_AR_DATE` you set yourself wins. Only the
+member headers are read and changed, and the file is replaced through a copy so
+the cache's copy keeps its bytes. The policy is part of the build script's key.
+A run whose rewrite fails is not cached, and neither is a run that does not
+rewrite while an archive an earlier run rewrote is still in `OUT_DIR`. mbx
+leaves a `.mbx-archive-dates` file beside `OUT_DIR` that says which it did:
+`rewritten`, `kept`, or `pending`. A script that is running, or died, leaves it
+`pending` with the names of archives an earlier run rewrote, so a failed run
+does not make those archives look untouched. A pending record is never used for
+copying. The uncached path rewrites the dates too, but publishes nothing.
+
+When a new checkout starts from another checkout's build, a finished build
+script run is copied only if that file says its archives carry the dates this
+build's policy would make, checked against the archives themselves. A
+`ZERO_AR_DATE` in the environment counts as set. The Cargo configuration files
+that apply, and `--config` arguments, are searched as text: a mention of
+`ZERO_AR_DATE`, or an `include` key, makes the policy uncertain, and no run that
+has archives is copied then, since the text does not say whether it is a
+setting. A build in a custom profile (neither `debug` nor `release`) copies no
+run that has archives either, because its `PROFILE` cannot be told from the
+directory name. Copied build-script launchers on
+Windows also bring the donor's mbx, so they start mbx rather than running the
+script directly.
+
 A `ZERO_AR_DATE` you set yourself always wins. mbx sets the variable through
 its build-script wrapper, so the setting has no effect on build scripts
 compiled while
@@ -281,13 +556,14 @@ compiled while
 is off. Under the default, a macOS release or bench build with CMake-built
 native dependencies can still miss downstream of those archives;
 `mbx settings set ar_determinism always` covers it. The `archives` check in
-`mbx doctor` reports whether this host's archive tools stamp a timestamp.
-It tries `ar` and `ranlib` on `PATH`, falling back independently to `llvm-ar`
-and `llvm-ranlib` when the corresponding unprefixed command is missing,
-including on Windows. A command that runs but fails is reported rather than
-replaced by a fallback. This probes the host tools, not every dependency's
-configured or cross-compilation archiver; it does not control build-script
-tool selection.
+`mbx doctor` reports whether this host's archive tools stamp a timestamp. MSVC
+hosts archive with `lib.exe`, which `ZERO_AR_DATE` does not affect, so the check
+reports itself as not applicable there. Elsewhere it tries `ar` and `ranlib` on
+`PATH`, falling back independently to `llvm-ar` and `llvm-ranlib` when the
+corresponding unprefixed command is missing. A command that runs but fails is
+reported rather than replaced by a fallback. This probes the host tools, not
+every dependency's configured or cross-compilation archiver; it does not control
+build-script tool selection.
 
 Linked programs, tests, and proc macros that name a native library still
 bypass; see [Linker overrides and link arguments](#linker-overrides-and-link-arguments).
@@ -316,11 +592,14 @@ passes the compiler `-fdebug-prefix-map` for that directory, so the object
 records the same placeholder the key does and two target directories produce
 the same bytes.
 
-An object that still embeds a checkout or target path is stored under a
-checkout-specific key by default. `mbx settings set cc_store_path_specific
-false` (or `MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those objects; existing
-entries remain readable. Windows debug information can also record the object
-output path.
+An object that still embeds a path is stored under a key tied to the roots it
+names. One that names only a path outside the checkout, such as a registry
+source through `__FILE__`, is shared by every checkout with the same Cargo home.
+One that names the checkout or its target directory is reused only there.
+`mbx settings set cc_store_path_specific false` (or
+`MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those checkout-specific objects;
+existing entries remain readable. Windows debug information can also record the
+object output path.
 
 These path differences can affect debugging and byte-for-byte comparisons.
 `MBX_VERIFY=1` reports them as divergences, but a divergence alone does not
@@ -361,6 +640,36 @@ compiler a target implies lives in the `cc` crate's own tables, and a wrong
 guess would build the object with the wrong compiler. A value that is a
 command, such as `ccache gcc`, is left alone for the same reason.
 
+### MSVC outside a developer prompt
+
+A Cargo build looks for a C or C++ compiler on `PATH`. On Windows `cl.exe` is
+on `PATH` only inside a Visual Studio developer prompt, but the `cc` crate
+finds MSVC by itself, so a build from an ordinary PowerShell or cmd window
+still compiles native code. When no compiler is on `PATH` and the Rust compiler
+the build selected has an MSVC host, mbx looks up the host `cl.exe` the way the
+`cc` crate does and caches its compilations like those from a developer prompt.
+
+The host comes from the compiler Cargo will run: `RUSTC`, `build.rustc` from
+Cargo's configuration or an inline `--config` value, a `+toolchain` argument,
+or `RUSTUP_TOOLCHAIN`. mbx asks that compiler and never the default `rustc`.
+When Cargo's configuration names a compiler mbx cannot read (a `--config` file
+or an `include`), or when mbx is deferring to another `RUSTC_WRAPPER`, nothing
+is looked up. A `windows-gnu` toolchain is never given `cl.exe`. Windows ARM64
+MSVC hosts (`aarch64-pc-windows-msvc`, `arm64ec-pc-windows-msvc`) also skip
+automatic `cl.exe` discovery because crates with ARM64 `.S` assembly such as
+`aws-lc-sys` cannot be built with `cl.exe` and rely on `HOST_CC` remaining
+unset to auto-select `clang-cl` (set `CC_aarch64_pc_windows_msvc=clang-cl.exe`
+to cache those builds through a targeted shim).
+
+The shim gives the compiler it found the `INCLUDE`, `LIB`, `LIBPATH` and `PATH`
+entries the `cc` crate would, plus the `VCINSTALLDIR`, `WindowsSdkDir` and
+`UniversalCRTSdkDir` roots a developer prompt sets, and only when it runs that
+compiler. Build scripts see the environment they were started with. mbx's CMake
+wrapper receives the same entries unless its `INCLUDE` already lists a
+toolset's or the Windows SDK's headers (in which case only missing roots are
+supplied), or the CMake invocation selects only other compilers.
+[`mbx exec`](/standalone-builds) still looks only on `PATH`.
+
 ### Supported compiler calls
 
 mbx caches single-source object compilations through GCC-, Clang-, and
@@ -378,6 +687,21 @@ discovery and include-directory invalidation still apply.
 With `-E` and `-MD`/`-MMD`, an explicit `-MF` is required. Without it, GCC gives
 `-o` a different meaning and mbx bypasses the invocation.
 
+On Windows, `cl.exe` ignores `/pathmap` unless it is also run with
+`/experimental:deterministic`, so when mbx maps a build script's `OUT_DIR` it
+passes both, plus `/wd5048` so a `/WX` build that uses `__DATE__` still
+compiles (that compilation is not cached). A `/we5048`, `/w15048` or
+`/wd5048` of your own is kept as you wrote it, so `/we5048` still fails a
+compile that expands a timestamp macro. The mapped `OUT_DIR` is spelled
+with backslashes only, because `cl.exe` does not match a forward slash. The
+include directories in the key are folded by case, since `/sourceDependencies`
+reports headers in lower case while `/I` keeps the caller's spelling; two
+spellings count as one directory only when the filesystem resolves them to the
+same place. That is decided when the object is published, so a cache shared
+with a checkout whose filesystem treats the two spellings as different
+directories (a case-sensitive directory on Windows) can see a header in the
+second one that the publishing checkout could not have had.
+
 ### Calls that bypass the cache
 
 mbx leaves these C and C++ calls uncached:
@@ -391,7 +715,9 @@ mbx leaves these C and C++ calls uncached:
 - Assembler-time `.include`, `.sinclude`, and `.incbin` inputs
 - MSVC compiler PDBs, modules, and other unsupported extra outputs
 - Sources or headers that expand `__DATE__`, `__TIME__`, or `__TIMESTAMP__`,
-  because the result depends on when compilation runs
+  because the result depends on when compilation runs. A `-D` or `/D`
+  definition that names one of them, or that pastes tokens (`##`), is refused
+  too, since a pasted name can spell one
 - Host CPU tuning such as `-march=native`, because the cache key does not
   identify the host processor
 - Any other flag or input mbx cannot model
@@ -408,7 +734,11 @@ is a command; see
 Each directory outside the system roots that a C or C++ compilation searches
 for headers adds a manifest of its file names to the key. A header that newly
 shadows one the compilation read therefore changes the key, even when every
-file it read is unchanged.
+file it read is unchanged. That covers directories given on the command line
+and those listed in `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, and
+`OBJC_INCLUDE_PATH`, which also enter the key in the order listed and as they
+are spelled. A directory one of those variables reaches through `..` is not
+modeled, and the compilation bypasses.
 
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
@@ -460,6 +790,43 @@ their contents or paths, preserving sharing after an upgrade.
 
 The literal `OUT_DIR` value remains part of the key. Code that stores the path
 or derives a value from it sees the same value in both checkouts.
+
+### Incremental state and generated files {#out-dir-incremental}
+
+A program or test that reads `OUT_DIR` keeps its [incremental
+state](/incremental) when its build script writes something else, such as a
+version file that changes with every commit. Only code that depends on what
+changed is compiled again. Its panic messages and debug information name
+generated files as `${out_dirs}/<digest>/generated.rs`.
+
+These start from scratch whenever any file in `OUT_DIR` changes, and name
+generated files as `${out_dir}/generated.rs`:
+
+- **Libraries.** Their metadata names the generated files, so with the digest in
+  those names every dependent would miss as well.
+- **Programs that may include a file in assembly.** rustc does not track a file
+  that assembly reads with `.incbin`, and could reuse an object made from the
+  old one. mbx therefore looks for inline assembly (`asm!`, `global_asm!`,
+  `naked_asm!`) in the files the program is compiled from. An `asm!` does not
+  count when its templates are plain string literals that hold no `.`, so no
+  directive, with no escapes other than `\n`, `\t`, `\"` and `\\`, and it has no
+  `sym` operand, in a file of 1 MiB or less. A path to it, in the call or in
+  its `use`, has to start with `core::arch` or `std::arch`, and a bare `asm!`
+  needs such a `use` naming it in the same file:
+
+  ```rust
+  std::arch::asm!("call {0}", in(reg) address, options(noreturn));
+  ```
+  Assembly can also come from a dependency's macro, so mbx looks there, and in
+  the environment, for the name of the build script's directory under `target`,
+  as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even
+  where no file is included.
+  An assembler macro that a dependency defines with `global_asm!`, and that the
+  program then calls by name in its own `asm!`, is not seen. Neither is a
+  dependency's own macro named `asm` that a bare `asm!` resolves to in a file
+  that also imports the real one somewhere else, such as in another module.
+- **Optimized and LTO builds** for which mbx [adds no incremental
+  state](/incremental#learned-incremental-reuse).
 
 ### When sharing is unavailable
 
@@ -533,6 +900,25 @@ now get the same keys in every checkout and can hit the cache. The cost is that
 source paths under the workspace are recorded as the placeholder in debug
 information, `file!()`, and panic locations, which is why the setting is off
 by default.
+
+The same map applies to C and C++ that build scripts compile (for example
+through the `cc` crate). With `cl.exe`, mbx adds `/pathmap:<root>=${workspace}`,
+which also rewrites `__FILE__`, so a failed `assert` prints `${workspace}\...`
+instead of the real path; this keeps the object, and the lambda names `cl.exe`
+derives from source paths, identical in every checkout. With GCC and Clang, mbx
+adds `-fdebug-prefix-map`, which does not touch `__FILE__`: debug information
+is shared, but an object that expands `__FILE__` stays tied to its checkout.
+
+The root map also covers a build script's `OUT_DIR` when it lies under the
+workspace, even with [`share_out_dir`](/configuration#share-out-dir) off: debug
+information then names `${workspace}/...` for generated sources instead of their
+literal path. Such an object stays tied to the checkout's target directory.
+
+For `cl.exe` the root map needs `/experimental:deterministic`, which mbx adds
+(and `/wd5048`, unless you set a policy for C5048 yourself). A compile that
+expands `__DATE__`, `__TIME__` or `__TIMESTAMP__` while you pass `/we5048`
+therefore fails to compile with `share_workspace_root` on, as it would with any
+deterministic build, rather than merely going uncached.
 
 Builds with `-C instrument-coverage` (for example `cargo llvm-cov`) are the
 exception. The coverage mapping records absolute source paths that `llvm-cov`
